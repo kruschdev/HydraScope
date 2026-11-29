@@ -5,11 +5,13 @@ import {
     createApiServer,
     attachGracefulShutdown,
     okEnvelope,
-    errorEnvelope
+    errorEnvelope,
+    createCompositeReadinessCheck
 } from '@krusch/toolkit/http';
 import { sseResponse } from '@krusch/toolkit/streaming';
 import { initDb, exec, query, run, closeDb } from '@krusch/toolkit/db';
 import { createRateLimiter } from '@krusch/toolkit/security';
+import { fuseHeterogeneousRecall, computeRecallDelta } from '@krusch/toolkit/raw-rag';
 import { verifyBearerToken } from '@krusch/toolkit/webhooks';
 import { setupLogging } from '@krusch/toolkit/log';
 import { config } from './config.js';
@@ -144,9 +146,33 @@ export async function buildServer({
         return true;
     }
 
+    let lastStateData = null;
+    const readinessCheck = createCompositeReadinessCheck(
+        [
+            {
+                name: 'runtime',
+                required: true,
+                check: async () => {
+                    const state = await runtime.getState();
+                    lastStateData = state.data;
+                    return { ok: state.ok !== false };
+                }
+            },
+            {
+                name: 'events_db',
+                required: true,
+                check: () => {
+                    query('SELECT 1 AS ok');
+                    return { ok: true };
+                }
+            }
+        ],
+        { tool: 'hydrascope.readiness' }
+    );
+
     const server = createApiServer({
         serviceName: config.serviceName,
-        version: '0.1.0',
+        version: '0.1.2',
         corsOrigins: [
             'http://127.0.0.1:4190',
             'http://localhost:4190',
@@ -155,12 +181,14 @@ export async function buildServer({
         ],
         logger: activeLogger,
         healthCheck: async () => {
-            const state = await runtime.getState();
+            const readiness = await readinessCheck();
+            const stateData = lastStateData || (await runtime.getState()).data;
             return {
-                workspace: state.data.workspaceName,
-                nodes: state.data.nodeCount,
-                edges: state.data.edgeCount,
-                hydraMode: state.data.hydraHealth.mode,
+                ...readiness.data,
+                workspace: stateData.workspaceName,
+                nodes: stateData.nodeCount,
+                edges: stateData.edgeCount,
+                hydraMode: stateData.hydraHealth.mode,
                 selfGraphEngine: '@hydradb/selfgraph@0.2.1'
             };
         },
@@ -446,6 +474,45 @@ export async function buildServer({
                     return;
                 }
                 return res;
+            },
+
+            'POST /api/recall/fuse': (ctx) => {
+                if (!enforceRateLimit(ctx, readLimiter, 'hydrascope.recall_fuse')) return;
+                const rawBody = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
+                const entries = Array.isArray(rawBody.entries) ? rawBody.entries.slice(0, 500) : [];
+                const maxChars = Math.min(32_000, Math.max(64, Number(rawBody.maxChars) || 12_000));
+                const fused = fuseHeterogeneousRecall(entries, {
+                    maxChars,
+                    labels: rawBody.labels && typeof rawBody.labels === 'object' ? rawBody.labels : null,
+                    fenceLabel: typeof rawBody.fenceLabel === 'string' ? rawBody.fenceLabel : 'untrusted-data',
+                    includeAlsoSuffix: rawBody.includeAlsoSuffix === true
+                });
+                return okEnvelope(
+                    'hydrascope.recall_fuse',
+                    `Fused ${fused.selected.length} recall fact(s) across heterogeneous sources`,
+                    fused
+                );
+            },
+
+            'POST /api/recall/delta': (ctx) => {
+                if (!enforceRateLimit(ctx, readLimiter, 'hydrascope.recall_delta')) return;
+                const rawBody = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
+                const currentFacts = Array.isArray(rawBody.currentFacts) ? rawBody.currentFacts.slice(0, 500) : [];
+                const previousSnapshot =
+                    rawBody.previousSnapshot && typeof rawBody.previousSnapshot === 'object'
+                        ? rawBody.previousSnapshot
+                        : null;
+                const delta = computeRecallDelta(currentFacts, previousSnapshot, {
+                    held: rawBody.held && typeof rawBody.held === 'object' ? rawBody.held : undefined,
+                    outcomes: Array.isArray(rawBody.outcomes) ? rawBody.outcomes : [],
+                    labels: rawBody.labels && typeof rawBody.labels === 'object' ? rawBody.labels : null,
+                    fenceLabel: typeof rawBody.fenceLabel === 'string' ? rawBody.fenceLabel : 'untrusted-data'
+                });
+                return okEnvelope(
+                    'hydrascope.recall_delta',
+                    `Computed recall delta (${delta.addedCount} new/updated, unauthorized=${delta.unauthorized})`,
+                    delta
+                );
             },
 
             'POST /api/stream': (ctx) => {
