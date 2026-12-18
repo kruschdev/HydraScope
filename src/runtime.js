@@ -586,7 +586,7 @@ export async function createHydraScopeRuntime(options = {}) {
     }
 
     return Object.freeze({
-        getGraph: () => activeGraph,
+        getGraph: () => scrubSensitiveStrings(activeGraph),
         getState,
         checkAnswerable,
         traverse,

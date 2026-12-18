@@ -528,3 +528,26 @@ test('Python bare sibling import and YAML harness manifest env/entrypoint edges 
         fs.rmSync(tmpHarness, { recursive: true, force: true });
     }
 });
+
+test('runtime.getGraph scrubs sensitive tokens/private hosts and returns an isolated clone', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hs-getgraph-scrub-'));
+    try {
+        fs.writeFileSync(
+            path.join(tmpDir, 'cfg.js'),
+            'export const OLLAMA = "http://100.64.0.42:11434";\nexport const TOKEN = "hdb_liveSecretKey9999";\n'
+        );
+        const runtime = await createHydraScopeRuntime({
+            projectRoot: tmpDir,
+            preferOllama: false,
+            hydraUrl: ''
+        });
+        const g1 = runtime.getGraph();
+        const serialized = JSON.stringify(g1);
+        assert.equal(serialized.includes('100.64.0.42'), false);
+        assert.equal(serialized.includes('hdb_liveSecretKey9999'), false);
+        g1.workspaceName = 'MUTATED_CLIENT';
+        assert.notEqual(runtime.getGraph().workspaceName, 'MUTATED_CLIENT');
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
