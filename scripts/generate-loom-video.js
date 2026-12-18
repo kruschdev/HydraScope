@@ -1099,6 +1099,14 @@ async function main() {
     }
   } finally {
     try {
+      ffmpeg.stdin?.end?.();
+      if (ffmpeg.exitCode === null && !ffmpeg.killed) {
+        ffmpeg.kill('SIGTERM');
+      }
+    } catch {
+      // ignore ffmpeg teardown errors
+    }
+    try {
       await resetDemoWorkspace(page);
     } catch {
       // ignore cleanup errors
