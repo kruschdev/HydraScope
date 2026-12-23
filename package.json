@@ -55,15 +55,25 @@
     "@krusch/toolkit": "https://github.com/kruschdev/toolkit/archive/4a5d227fe80c3129765eafa423c92f8364e4e3b9.tar.gz"
   },
   "peerDependencies": {
-    "kuzu": ">=0.11"
+    "kuzu": ">=0.11",
+    "tree-sitter-wasms": ">=0.1.13",
+    "web-tree-sitter": ">=0.22.6"
   },
   "peerDependenciesMeta": {
     "kuzu": {
       "optional": true
+    },
+    "tree-sitter-wasms": {
+      "optional": true
+    },
+    "web-tree-sitter": {
+      "optional": true
     }
   },
   "devDependencies": {
-    "kuzu": "^0.11.3"
+    "kuzu": "^0.11.3",
+    "tree-sitter-wasms": "^0.1.13",
+    "web-tree-sitter": "^0.22.6"
   },
   "overrides": {
     "hono": "^4.13.19",

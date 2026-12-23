@@ -139,8 +139,8 @@ function checkSyntax() {
 for (const wasm of [false, true]) {
     test('TypeScript graph in ' + (wasm ? 'WASM' : 'fallback') + ' mode', async () => {
         if (wasm) {
-            const sibling = fileURLToPath(new URL('../../deadbolt/', import.meta.url));
-            const init = await initTreeSitterRuntime({ searchRoots: [sibling] });
+            const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+            const init = await initTreeSitterRuntime({ searchRoots: [repoRoot] });
             assert.ok(init.ok, init.summary);
         }
         assert.equal(isTreeSitterReady(), wasm);

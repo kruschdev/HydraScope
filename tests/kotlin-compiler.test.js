@@ -776,9 +776,8 @@ test('Carbon INT regressions: PATH_NOISE, Kotlin filename/camelCase/backtick/env
     };
 
     // INT-11: Verify Kotlin parity explicitly between a fresh fallback process (ready===false)
-    // and WASM mode (ready===true) with import.meta.url-relative deadbolt path.
+    // and WASM mode (ready===true) resolving from this repo's node_modules.
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-    const deadboltDir = path.resolve(repoRoot, '..', 'deadbolt');
     const fbOut = execFileSync(process.execPath, ['--input-type=module', '-e', `
         import assert from 'node:assert/strict';
         import { isTreeSitterReady } from '@krusch/toolkit/treesitter';
@@ -794,17 +793,17 @@ test('Carbon INT regressions: PATH_NOISE, Kotlin filename/camelCase/backtick/env
     `], { cwd: repoRoot, encoding: 'utf8' });
     const fbSpaceEdges = JSON.parse(fbOut);
     await runAssertions();
-    const init = await initTreeSitterRuntime({ searchRoots: [deadboltDir] });
-    if (init.ok && isTreeSitterReady()) {
-        const wasmBt = compileArtifactsToGraph([
-            { id: 'escSpace', path: 'EscSpace.kt', content: 'package com.`my pkg`\nclass Collision\n' },
-            { id: 'plainNoSpace', path: 'PlainNoSpace.kt', content: 'package com.mypkg\nclass Collision\n' },
-            { id: 'callerSpace', path: 'CallerSpace.kt', content: 'package app\nimport com.`my pkg`.Collision\nval x = Collision()\n' },
-            { id: 'ktsCaller', path: 'build.gradle.kts', content: 'import com.`my pkg`.Collision\nval y = Collision()\n' },
-        ]);
-        assert.deepEqual(wasmBt.edges.map(e => e.from + '|' + e.type + '|' + e.to).sort(), fbSpaceEdges);
-        await runAssertions();
-    }
+    const init = await initTreeSitterRuntime({ searchRoots: [repoRoot] });
+    assert.equal(init.ok, true, init.summary);
+    assert.equal(isTreeSitterReady(), true);
+    const wasmBt = compileArtifactsToGraph([
+        { id: 'escSpace', path: 'EscSpace.kt', content: 'package com.`my pkg`\nclass Collision\n' },
+        { id: 'plainNoSpace', path: 'PlainNoSpace.kt', content: 'package com.mypkg\nclass Collision\n' },
+        { id: 'callerSpace', path: 'CallerSpace.kt', content: 'package app\nimport com.`my pkg`.Collision\nval x = Collision()\n' },
+        { id: 'ktsCaller', path: 'build.gradle.kts', content: 'import com.`my pkg`.Collision\nval y = Collision()\n' },
+    ]);
+    assert.deepEqual(wasmBt.edges.map(e => e.from + '|' + e.type + '|' + e.to).sort(), fbSpaceEdges);
+    await runAssertions();
 
     // INT-5: Traversal stays sub-500ms on 2,001-node fan-out graph.
     const big = compileArtifactsToGraph([
@@ -904,8 +903,9 @@ test('Carbon Integration Delta3 regressions: PATH_NOISE compound leak, seed hija
         { id: 'b', path: 'src/B.kt', content: 'package other\nimport com.example.sub.Config.KEY\nval x = KEY\n' },
     ];
     const fb = compileArtifactsToGraph(nestedArt);
-    const sibling = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../deadbolt');
-    await initTreeSitterRuntime({ searchRoots: [sibling] });
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const init = await initTreeSitterRuntime({ searchRoots: [repoRoot] });
+    assert.equal(init.ok, true, init.summary);
     const wasm = compileArtifactsToGraph(nestedArt);
     assert.deepEqual(fb.edges, []);
     assert.deepEqual(wasm.edges, []);

@@ -3,6 +3,7 @@ import os from 'node:os';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { initTreeSitterRuntime, isTreeSitterReady } from '@krusch/toolkit/treesitter';
 import { compileArtifactsToGraph, compileDirectoryToGraph } from '../src/engines/repo-compiler.js';
 import { scanPython } from '../src/engines/python.js';
@@ -104,7 +105,8 @@ function pythonFixture() {
 test('Python packages, stubs, docstrings and environment reads agree with and without WASM', async () => {
     assert.equal(isTreeSitterReady(), false);
     const fallback = pythonFixture();
-    const result = await initTreeSitterRuntime({ searchRoots: [path.resolve('..', 'deadbolt')] });
+    const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+    const result = await initTreeSitterRuntime({ searchRoots: [repoRoot] });
     assert.equal(result.ok, true, result.summary);
     assert.equal(isTreeSitterReady(), true);
     assert.deepEqual(pythonFixture(), fallback);
