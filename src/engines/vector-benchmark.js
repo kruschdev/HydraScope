@@ -232,6 +232,159 @@ export async function buildVectorIndex(
 }
 
 /**
+ * Incrementally patch a dense vector index for added/updated/removed nodes without re-embedding untouched nodes.
+ * Falls back cleanly to a full `buildVectorIndex` if backend/dimensions would become inconsistent.
+ * Returned index objects are treated as immutable; the no-op path returns `prevVectorIndex` verbatim.
+ *
+ * @param {object|null} prevVectorIndex
+ * @param {object} nextGraph
+ * @param {object} [options={}]
+ * @param {object[]} [options.addedNodes=[]]
+ * @param {object[]} [options.updatedNodes=[]]
+ * @param {string[]} [options.removedNodeIds=[]]
+ * @param {boolean} [options.preferOllama]
+ * @param {string} [options.ollamaHost]
+ * @param {string} [options.model]
+ * @returns {Promise<{ chunks: object[], dims: number, embeddingBackend: string, builtAt: string }>}
+ */
+export async function updateVectorIndexDelta(
+    prevVectorIndex,
+    nextGraph,
+    {
+        addedNodes = [],
+        updatedNodes = [],
+        removedNodeIds = [],
+        preferOllama,
+        ollamaHost,
+        model,
+    } = {}
+) {
+    if (!prevVectorIndex || !Array.isArray(prevVectorIndex.chunks)) {
+        return buildVectorIndex(nextGraph, { preferOllama, ollamaHost, model });
+    }
+
+    const runtimeCfg = VECTOR_INDEX_RUNTIME.get(prevVectorIndex) || {};
+    const resolvedHost = ollamaHost ?? runtimeCfg.ollamaHost;
+    const resolvedModel = model ?? runtimeCfg.model;
+
+    const removedSet = new Set(Array.isArray(removedNodeIds) ? removedNodeIds : []);
+    const dirtyMap = new Map();
+    for (const node of [...(Array.isArray(addedNodes) ? addedNodes : []), ...(Array.isArray(updatedNodes) ? updatedNodes : [])]) {
+        if (node && node.id) dirtyMap.set(node.id, node);
+    }
+
+    if (removedSet.size === 0 && dirtyMap.size === 0) {
+        return prevVectorIndex;
+    }
+
+    const keptById = new Map();
+    for (const chunk of prevVectorIndex.chunks) {
+        if (!chunk || !chunk.id) continue;
+        if (removedSet.has(chunk.id) || dirtyMap.has(chunk.id)) continue;
+        keptById.set(chunk.id, chunk);
+    }
+
+    const nodes = Array.isArray(nextGraph?.nodes) ? nextGraph.nodes : [];
+    const nodesToEmbed = [];
+    for (const node of nodes) {
+        if (!node || !node.id) continue;
+        if (dirtyMap.has(node.id) || !keptById.has(node.id)) {
+            nodesToEmbed.push(node);
+        }
+    }
+
+    const newChunksById = new Map();
+    if (nodesToEmbed.length > 0) {
+        const texts = nodesToEmbed.map((node) => formatNodeChunkText(node));
+        let vectors = null;
+
+        if (
+            prevVectorIndex.embeddingBackend === OLLAMA_BACKEND_ID &&
+            preferOllama !== false &&
+            process.env.MOCK_EMBEDDINGS !== '1'
+        ) {
+            try {
+                const candidateVectors = await embedBatch(texts, {
+                    ...(resolvedHost ? { host: resolvedHost } : {}),
+                    model: resolvedModel,
+                    mode: 'document',
+                    timeoutMs: 2500,
+                });
+                if (
+                    isValidDenseBatch(candidateVectors, texts.length) &&
+                    candidateVectors[0].length === prevVectorIndex.dims
+                ) {
+                    vectors = candidateVectors;
+                } else {
+                    return buildVectorIndex(nextGraph, {
+                        preferOllama,
+                        ollamaHost: resolvedHost,
+                        model: resolvedModel,
+                    });
+                }
+            } catch {
+                return buildVectorIndex(nextGraph, {
+                    preferOllama,
+                    ollamaHost: resolvedHost,
+                    model: resolvedModel,
+                });
+            }
+        } else if (prevVectorIndex.embeddingBackend === FALLBACK_BACKEND_ID) {
+            const targetDims = Number.isInteger(prevVectorIndex.dims) && prevVectorIndex.dims > 0
+                ? prevVectorIndex.dims
+                : FALLBACK_DIMS;
+            vectors = texts.map((t) => buildLexicalDenseVector(t, targetDims));
+        } else {
+            return buildVectorIndex(nextGraph, {
+                preferOllama,
+                ollamaHost: resolvedHost,
+                model: resolvedModel,
+            });
+        }
+
+        for (let i = 0; i < nodesToEmbed.length; i++) {
+            const node = nodesToEmbed[i];
+            const chunkText = texts[i];
+            const rawTokens = Number(node.tokens) > 0 ? Number(node.tokens) : estimateStructuralTokens(chunkText);
+            newChunksById.set(node.id, {
+                id: node.id,
+                nodeId: node.id,
+                kind: node.kind || 'file',
+                title: node.title || node.id,
+                path: node.path || null,
+                content: node.content || '',
+                chunkText,
+                tokens: rawTokens,
+                validFrom: node.validFrom || null,
+                retiredAt: node.retiredAt || null,
+                isCurrent: node.isCurrent !== false,
+                supersededBy: node.supersededBy || null,
+                vector: vectors[i],
+            });
+        }
+    }
+
+    const chunks = [];
+    for (const node of nodes) {
+        if (!node || !node.id) continue;
+        const entry = newChunksById.get(node.id) || keptById.get(node.id);
+        if (entry) chunks.push(entry);
+    }
+
+    const nextIndex = {
+        chunks,
+        dims: prevVectorIndex.dims,
+        embeddingBackend: prevVectorIndex.embeddingBackend,
+        builtAt: new Date().toISOString(),
+    };
+    VECTOR_INDEX_RUNTIME.set(nextIndex, {
+        ollamaHost: resolvedHost,
+        model: resolvedModel,
+    });
+    return nextIndex;
+}
+
+/**
  * Query the dense vector index for `topK` nearest neighbors within `tokenBudget`.
  * Mirrors standard vector RAG behavior: always returns nearest neighbors by cosine similarity
  * without pre-flight answerability gating or `:SUPERSEDES` retirement filtering.

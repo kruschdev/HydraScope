@@ -1,0 +1,260 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { extractTsDomAndPayloadContracts as extract } from '../src/engines/html-ts-contracts.js';
+
+const scan = (text, relPath = 'app.ts') => extract([{ text, relPath }]);
+
+test('strings, comments and record IDs neither create nodes nor execute contracts', () => {
+    const c = scan(`
+        const example = "window.__citrusViewer.fake(); document.getElementById('ghost')!";
+        const note = '<div id="ghost" data-vcmd="pretend">';
+        const other = \`<aside id="fake">sendViewerCommand("pretend")</aside>\`;
+        const item = {};
+        item.id = 'ghost';
+        /* sendViewerCommand("bad") */
+        // document.getElementById('missing')!
+        const re = /postMessage('inert')/;
+        const id = 'hud';
+        const hud = document.createElement('aside');
+        hud.id = id;
+        hud.dataset.modeName = 'paper';
+        hud.innerHTML = rows.map(row => '<button id="open" data-vcmd="live"></button>').join('');
+        document.getElementById('ghost')!.focus();
+    `);
+    assert.deepEqual(c.bindings.map(x => x.name), ['#ghost']);
+    assert.deepEqual(c.calls, []);
+    assert.deepEqual(c.sends, ['live']);
+    assert.deepEqual(c.creates, ['tag-aside', '#hud', 'data-mode-name', 'data-mode-name=paper', '#open', 'data-vcmd', 'data-vcmd=live']);
+});
+
+test('typed aliases, nested destructuring and projections read only the container’s top-level keys', () => {
+    const c = scan(`
+        const DATA: Readonly<Payload> = (window as any).__EXAMPLE_DATA__;
+        const { title: label, scene: { node } }: Payload = DATA;
+        const copy: Payload = DATA as Payload;
+        const meta = copy.meta;
+        console.log(meta.internal, DATA?.['sku'], (DATA as any).missing);
+        const script = document.querySelector<HTMLScriptElement>('#boot')!;
+        const boot: Boot = JSON.parse(script.textContent!);
+        const { fromJson } = boot;
+        JSON.parse(document.getElementById('other').textContent).more;
+    `);
+    assert.deepEqual(c.reads.map(x => x.container + '.' + x.key), [
+        '__EXAMPLE_DATA__.', '__EXAMPLE_DATA__.title', '__EXAMPLE_DATA__.scene',
+        '__EXAMPLE_DATA__.meta', '__EXAMPLE_DATA__.sku', '__EXAMPLE_DATA__.missing',
+        'boot.', 'boot.fromJson', 'other.', 'other.more'
+    ]);
+});
+
+test('only command checks in actual message callbacks constitute handlers', () => {
+    const c = scan(`
+        switch (cmd) { case 'outside': break; }
+        if (command === 'outside') return;
+        button.addEventListener('message', () => { if (cmd === 'wrong') return; });
+        function install(host: Window) {
+            host.addEventListener('message', (event: MessageEvent) => {
+                const { command, payload } = event.data;
+                switch (command) {
+                    case 'setPreset':
+                        switch (payload) { case 'roof': break; }
+                        break;
+                }
+                switch (theme) { case 'light': break; }
+            });
+        }
+        window.addEventListener('message', onMessage);
+        function onMessage(ev) {
+            if (ev.data.cmd === 'show') return;
+        }
+        window.onmessage = e => { if (e.data.command === 'hide') return; };
+    `);
+    assert.deepEqual(c.handles, ['setPreset', 'show', 'hide']);
+});
+
+test('global methods must be callable, including shorthand and simple spreads', () => {
+    const c = scan(`
+        function reset() {}
+        const api = { reset, camera: () => 1, name: 'viewer', count: 3, hidden: { internal() {} } };
+        const extra = { api: { draw() {} } };
+        window.__citrusViewer = { ...api, ...extra.api, focus() {}, active: false, disabled: null };
+        (window as any).__citrusViewer?.reset();
+        window.__citrusViewer.name();
+    `);
+    assert.deepEqual(c.exposes, ['reset', 'camera', 'draw', 'focus']);
+    assert.deepEqual(c.calls, ['reset', 'name']);
+});
+
+test('bind sends to their own frame, distinguishing a guarded helper from a required send', () => {
+    const c = scan(`
+        const frame = document.getElementById('primary');
+        frame.contentWindow.postMessage({ nested: { cmd: 'no' }, cmd: 'open' }, '*');
+        document.getElementById('secondary').contentWindow.postMessage({command:'focus'}, '*');
+        viewerFrame.contentWindow.postMessage({command:'hide'}, '*');
+        function postToViewer(payload) {
+            if (!frame || !frame.contentWindow) return false;
+            frame.contentWindow.postMessage(payload, '*');
+        }
+        postToViewer({command: 'show'});
+        sendViewerCommand('unconditional');
+    `);
+    assert.deepEqual(c.sends, ['open', 'focus', 'hide', 'show', 'unconditional']);
+    assert.deepEqual(c.targetedSends, [
+        { cmd: 'open', iframeId: 'primary' }, { cmd: 'focus', iframeId: 'secondary' },
+        { cmd: 'hide', iframeId: 'viewerFrame' }, { cmd: 'show', iframeId: 'primary' }
+    ]);
+    assert.deepEqual(c.guardedSends, ['show']);
+});
+
+test('large escaped literals are inert and scanning resumes at real code', () => {
+    const text = 'const binary = "data:,' + 'a'.repeat(25 * 1024 * 1024) +
+        '\\\" document.getElementById(\'inside\')"; document.getElementById("outside")!.focus();';
+    const c = scan(text);
+    assert.deepEqual(c.bindings, [{ name: '#outside', relPath: 'app.ts', required: true }]);
+});
+
+test('attribute selector operators are preserved and CSS comments in tokens.ts are ignored', () => {
+    const c = scan(
+        'export const css = `/* [data-ignored="ghost"] { color: blue; } */\n' +
+        'body[data-mode="showcase"] .s:not([data-modes~="showcase"]) { display: none; }\n' +
+        '[data-lang|="en"] [data-kind^="card-"] [data-end$="-v2"] [data-part*="mid"] {}`;',
+        'src/design-system/tokens.ts'
+    );
+    assert.deepEqual(c.styles, [
+        'data-mode=showcase',
+        'data-modes~=showcase',
+        'data-lang|=en',
+        'data-kind^=card-',
+        'data-end$=-v2',
+        'data-part*=mid'
+    ]);
+});
+
+test('allowlisted setAttribute wrapper emits only provably accepted literal values', () => {
+    const c = scan(`
+        function setMode(mode) {
+            if (!mode) return;
+            document.body.setAttribute('data-mode', mode);
+        }
+        const initial = new URLSearchParams(location.search).get('mode');
+        if (initial && ['showcase', 'presentation', 'technical'].includes(initial)) {
+            setMode(initial);
+        }
+        if (!['denied'].includes(initial)) {
+            setMode(initial);
+        }
+        function setOther(x) {
+            document.body.setAttribute('data-other', x);
+        }
+        if (['ok', dynamicVar].includes(initial)) {
+            setOther(initial);
+        }
+    `);
+    assert.ok(c.creates.includes('data-mode=showcase'));
+    assert.ok(c.creates.includes('data-mode=presentation'));
+    assert.ok(c.creates.includes('data-mode=technical'));
+    assert.ok(!c.creates.includes('data-mode=denied'));
+    assert.ok(!c.creates.includes('data-other=ok'));
+});
+
+test('dynamic DOM creation covers createElement, id, className, setAttribute, dataset, outerHTML and insertAdjacentHTML', () => {
+    const c = scan(`
+        const box = document.createElement('section');
+        box.id = 'panel';
+        box.className = 'card  active';
+        box.setAttribute('data-state', 'open');
+        box.dataset.viewMode = 'split';
+        box.outerHTML = \`<div class="\${kind}" id="outer-id" data-role="shell"></div>\`;
+        box.insertAdjacentHTML('beforeend', '<span id="adj-id" data-badge="new"></span>');
+    `);
+    for (const expected of [
+        'tag-section', '#panel', '.card', '.active',
+        'data-state', 'data-state=open',
+        'data-view-mode', 'data-view-mode=split',
+        '#outer-id', 'data-role', 'data-role=shell',
+        '#adj-id', 'data-badge', 'data-badge=new'
+    ]) {
+        assert.ok(c.creates.includes(expected), 'missing ' + expected);
+    }
+});
+
+test('P1-2: attrSetters support TS annotations, arrow functions, identifier arrays, nested-body isolation, and negated conditions', () => {
+    const c = scan(`
+        const MODES = ['alpha', 'beta'] as const;
+        function setTyped(mode: string): void {
+            document.body.addEventListener('click', () => {
+                document.body.setAttribute('data-leaked-arrow', mode);
+            });
+            function inner(other: string) {
+                document.body.setAttribute('data-leaked-fn', mode);
+            }
+            document.body.setAttribute('data-typed', mode);
+        }
+        const setBlock = (view: string): void => {
+            const nested = () => document.body.setAttribute('data-leaked-expr', view);
+            document.body.setAttribute('data-block', view);
+        };
+        const setExpr = (tab: string) => document.body.setAttribute('data-tab', tab);
+
+        const raw = new URLSearchParams(location.search).get('m');
+        if (MODES.includes(raw)) {
+            setTyped(raw);
+            setBlock(raw);
+            setExpr(raw);
+        }
+        if (!(MODES.includes(raw))) {
+            setTyped('never-paren-not');
+        }
+        if (!(['excl-a'].includes(raw))) {
+            setTyped(raw);
+        }
+        if (['excl-b'].includes(raw) === false) {
+            setTyped(raw);
+        }
+        if (['excl-c'].includes(raw) !== true) {
+            setTyped(raw);
+        }
+        if (['excl-d'].includes(raw) == false) {
+            setTyped(raw);
+        }
+        if (['excl-e'].includes(raw) != true) {
+            setTyped(raw);
+        }
+        if (false === ['excl-f'].includes(raw)) {
+            setTyped(raw);
+        }
+        if (true !== ['excl-g'].includes(raw)) {
+            setTyped(raw);
+        }
+    `);
+    for (const expected of [
+        'data-typed=alpha', 'data-typed=beta',
+        'data-block=alpha', 'data-block=beta',
+        'data-tab=alpha', 'data-tab=beta'
+    ]) {
+        assert.ok(c.creates.includes(expected), 'missing ' + expected);
+    }
+    for (const forbidden of [
+        'data-leaked-arrow=alpha', 'data-leaked-fn=alpha', 'data-leaked-expr=alpha',
+        'data-typed=excl-a', 'data-typed=excl-b', 'data-typed=excl-c',
+        'data-typed=excl-d', 'data-typed=excl-e', 'data-typed=excl-f', 'data-typed=excl-g'
+    ]) {
+        assert.ok(!c.creates.includes(forbidden), 'unexpected ' + forbidden);
+    }
+});
+
+test('P1-3: create preserves empty data-* values and >256-char values up to 4096 chars', () => {
+    const longVal = 'abc-' + 'x'.repeat(400) + '-end';
+    const hugeVal = 'z'.repeat(4100);
+    const c = scan(`
+        const el = document.createElement('div');
+        el.setAttribute('data-empty', '');
+        el.dataset.flag = '';
+        el.setAttribute('data-long', '${longVal}');
+        el.setAttribute('data-huge', '${hugeVal}');
+    `);
+    assert.ok(c.creates.includes('data-empty='));
+    assert.ok(c.creates.includes('data-flag='));
+    assert.ok(c.creates.includes('data-long=' + longVal));
+    assert.ok(c.creates.includes('data-huge'));
+    assert.ok(!c.creates.includes('data-huge=' + hugeVal));
+});

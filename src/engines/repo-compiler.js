@@ -21,7 +21,7 @@ try {
 }
 
 const TOOL_NAME = 'hydrascope.compile_dir';
-const MAX_FILE_BYTES = 131072; // 128 KiB
+export const MAX_FILE_BYTES = 131072; // 128 KiB
 
 
 // Configuration is compiler input only. Never follow a user-provided path to disk.
@@ -86,7 +86,7 @@ function readWorkspaceScope(root, budget, boundary) {
     return '';
 }
 
-const SKIPPED_DIRS = new Set([
+export const SKIPPED_DIRS = Object.freeze(new Set([
     '.git',
     'node_modules',
     'dist',
@@ -100,7 +100,7 @@ const SKIPPED_DIRS = new Set([
     'venv',
     'vendor',
     'logs',
-]);
+]));
 
 const CODE_EXTENSIONS = new Set([
     '.js',
@@ -198,7 +198,7 @@ const DATA_BUILD_MANIFESTS = new Set([
     'tsconfig.json',
 ]);
 
-function shouldSkipDataDirectory(absDirPath, relDirPath = '') {
+export function shouldSkipDataDirectory(absDirPath, relDirPath = '') {
     const posixRel = String(relDirPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
     if (posixRel && KOTLIN_SOURCE_ROOT_RE.test(posixRel)) {
         return false;
@@ -2588,12 +2588,186 @@ export function compileDirectoryToGraph(
 
     walkDirectory(resolvedRoot);
 
+    const graph = compileDiscoveredFilesToGraph(discoveredFiles, {
+        workspaceName: effectiveWorkspace,
+        metadata,
+        workspacePrefix,
+    });
+    return okEnvelope(
+        TOOL_NAME,
+        `Compiled ${graph.nodes.length} artifacts and ${graph.edges.length} structural edges (${graph.totalRepoTokens} tokens) from ${effectiveWorkspace}`,
+        graph
+    );
+}
+
+/**
+ * Determine whether a workspace-relative path is a compiler metadata manifest
+ * whose modification invalidates resolution across sibling files.
+ *
+ * @param {unknown} relPath - Candidate workspace-relative path
+ * @returns {boolean}
+ */
+export function isCompilerMetadataFile(relPath) {
+    const clean = String(relPath ?? '').replace(/\\/g, '/').trim();
+    if (!clean) return false;
+    const base = path.posix.basename(clean);
+    return METADATA_NAME.test(base);
+}
+
+/**
+ * Classify a workspace-relative file path using HydraScope's exact skip and extension rules.
+ * Hidden directories (dot-segments) are rejected while `.env.example`/`.sample`/`.template` files
+ * and Kotlin/package `data` source directories are preserved.
+ *
+ * @param {unknown} rawRelPath - Candidate workspace-relative path
+ * @param {object} [options={}]
+ * @param {string} [options.resolvedRoot] - Optional resolved workspace root for inspecting `data/` dirs
+ * @returns {{ supported: boolean, isCode: boolean, isMarkdown: boolean, isEnvTemplate: boolean, relPath: string }}
+ */
+export function classifyWorkspaceFile(rawRelPath, { resolvedRoot } = {}) {
+    const relPath = String(rawRelPath ?? '')
+        .replace(/\\/g, '/')
+        .replace(/^\.\//, '')
+        .replace(/^\/+/, '')
+        .trim();
+    const empty = { supported: false, isCode: false, isMarkdown: false, isEnvTemplate: false, relPath };
+    if (!relPath) return empty;
+
+    const segments = relPath.split('/').filter(Boolean);
+    if (segments.length === 0) return empty;
+    if (segments.some((seg) => seg === '..' || seg === '.')) return empty;
+
+    const dirSegments = segments.slice(0, -1);
+    let dirPrefix = '';
+    for (const seg of dirSegments) {
+        dirPrefix = dirPrefix ? `${dirPrefix}/${seg}` : seg;
+        if (SKIPPED_DIRS.has(seg) || seg.startsWith('.')) {
+            return empty;
+        }
+        if (seg === 'data') {
+            if (resolvedRoot) {
+                if (shouldSkipDataDirectory(path.join(resolvedRoot, dirPrefix), dirPrefix)) {
+                    return empty;
+                }
+            } else if (!KOTLIN_SOURCE_ROOT_RE.test(`${dirPrefix}/`)) {
+                return empty;
+            }
+        }
+    }
+
+    const name = segments[segments.length - 1];
+    const lowerName = name.toLowerCase();
+    if (SKIPPED_FILENAMES.has(lowerName)) return empty;
+
+    const ext = path.posix.extname(lowerName);
+    const isEnvTemplate =
+        ENV_TEMPLATE_NAMES.has(lowerName) ||
+        lowerName.endsWith('.env.example') ||
+        lowerName.endsWith('.env.sample') ||
+        lowerName.endsWith('.env.template');
+    const isCode = CODE_EXTENSIONS.has(ext);
+    const isMarkdown = MARKDOWN_EXTENSIONS.has(ext);
+    const supported = isEnvTemplate || isCode || isMarkdown;
+
+    return { supported, isCode, isMarkdown, isEnvTemplate, relPath };
+}
+
+/**
+ * Collect bounded compiler metadata (`package.json`, `tsconfig*.json`, `pyproject.toml`)
+ * and repository scope prefix for a resolved workspace root, matching `compileDirectoryToGraph`.
+ *
+ * @param {string} resolvedRoot
+ * @param {object} [options={}]
+ * @param {boolean} [options.rejectSymlinkRoot=false]
+ * @param {string} [options.workspaceRoot]
+ * @returns {{ metadata: Map<string, string>, workspacePrefix: string }}
+ */
+export function collectWorkspaceCompilerMetadata(
+    resolvedRoot,
+    { rejectSymlinkRoot = false, workspaceRoot } = {}
+) {
+    const metadata = new Map();
+    const budget = { metadata, files: 0, bytes: 0 };
+    let boundary = null;
+    if (rejectSymlinkRoot) {
+        if (workspaceRoot) {
+            let realBoundary;
+            try {
+                realBoundary = fs.realpathSync(path.resolve(String(workspaceRoot)));
+            } catch {
+                realBoundary = path.resolve(String(workspaceRoot));
+            }
+            if (resolvedRoot === realBoundary || resolvedRoot.startsWith(realBoundary + path.sep)) {
+                boundary = realBoundary;
+            } else {
+                boundary = resolvedRoot;
+            }
+        } else {
+            boundary = resolvedRoot;
+        }
+    }
+    const workspacePrefix = readWorkspaceScope(resolvedRoot, budget, boundary);
+
+    const walkMetadata = (currentAbsDir) => {
+        if (budget.files >= MAX_METADATA_FILES || budget.bytes >= MAX_METADATA_BYTES) return;
+        let entries;
+        try {
+            entries = fs.readdirSync(currentAbsDir, { withFileTypes: true });
+        } catch {
+            return;
+        }
+        entries.sort((a, b) => a.name.localeCompare(b.name));
+        readCompilerMetadata(currentAbsDir, resolvedRoot, entries, budget);
+
+        for (const entry of entries) {
+            if (budget.files >= MAX_METADATA_FILES || budget.bytes >= MAX_METADATA_BYTES) break;
+            if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+            const name = entry.name;
+            const fullPath = path.join(currentAbsDir, name);
+            const relDirPath = path.relative(resolvedRoot, fullPath).split(path.sep).join('/');
+            if (
+                SKIPPED_DIRS.has(name) ||
+                name.startsWith('.') ||
+                (name === 'data' && shouldSkipDataDirectory(fullPath, relDirPath))
+            ) {
+                continue;
+            }
+            walkMetadata(fullPath);
+        }
+    };
+
+    walkMetadata(resolvedRoot);
+    return { metadata, workspacePrefix };
+}
+
+/**
+ * Compile pre-discovered workspace file entries into a deterministic HydraScope property graph.
+ * Shared by `compileDirectoryToGraph` and incremental delta updates so both stay 1:1.
+ *
+ * @param {Array<{ relPath: string, isEnvTemplate?: boolean, isCode?: boolean, isMarkdown?: boolean, text: string }>} discoveredFiles
+ * @param {object} [options={}]
+ * @param {string} [options.workspaceName='local-workspace']
+ * @param {Map<string, string>} [options.metadata=new Map()]
+ * @param {string} [options.workspacePrefix='']
+ * @returns {object}
+ */
+export function compileDiscoveredFilesToGraph(
+    discoveredFiles = [],
+    { workspaceName = 'local-workspace', metadata = new Map(), workspacePrefix = '' } = {}
+) {
+    const safeFiles = Array.isArray(discoveredFiles)
+        ? [...discoveredFiles].sort((a, b) => {
+              const pa = String(a?.relPath || '');
+              const pb = String(b?.relPath || '');
+              return pa < pb ? -1 : pa > pb ? 1 : 0;
+          })
+        : [];
     const stagedArtifacts = [];
     const deferredMarkdownLinks = [];
     const knownCodeRelPaths = new Set();
     const envKeyPrimaryNode = new Map();
 
-    for (const item of discoveredFiles) {
+    for (const item of safeFiles) {
         if (item.isCode) {
             knownCodeRelPaths.add(item.relPath);
             stagedArtifacts.push({
@@ -2684,10 +2858,5 @@ export function compileDirectoryToGraph(
         artifact.tunedInIds = uniqueStrings(mdMeta.rawTunedIn.map(resolveDocReferenceToId).filter(Boolean));
     }
 
-    const graph = compileGraph(stagedArtifacts, effectiveWorkspace, metadata, workspacePrefix);
-    return okEnvelope(
-        TOOL_NAME,
-        `Compiled ${graph.nodes.length} artifacts and ${graph.edges.length} structural edges (${graph.totalRepoTokens} tokens) from ${effectiveWorkspace}`,
-        graph
-    );
+    return compileGraph(stagedArtifacts, workspaceName, metadata, workspacePrefix);
 }

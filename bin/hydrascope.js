@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineCli } from '@krusch/toolkit/cli';
 import { errorEnvelope } from '@krusch/toolkit/http';
+import { compileHtmlSurfaceGraph, verifyHtmlSurfaceParity } from '../src/engines/html-surface-graph.js';
 import { createHydraScopeRuntime } from '../src/runtime.js';
 import { createHydraScopeMcp, loadSealedBricksFromSqlite } from '../src/mcp/hydrascope-mcp.js';
 
@@ -12,6 +13,28 @@ export const cli = defineCli({
     version: '0.1.0',
     description: 'HydraScope: Structural Context Layer & Proof-Over-Vectors Benchmark on HydraDB',
     commands: {
+        'verify-html': {
+            summary: 'Verify TS and exported HTML parity against local provenance',
+            options: { html: { type: 'string' }, strict: { type: 'boolean' } },
+            async run({ positionals, values, io }) {
+                try {
+                    if (positionals.length !== 1) throw new Error('Expected project directory');
+                    const graph = compileHtmlSurfaceGraph({
+                        workspaceRoot: resolve(positionals[0]), htmlPaths: values.html ? [values.html] : []
+                    });
+                    const result = verifyHtmlSurfaceParity(graph, { strict: !!values.strict });
+                    if (!values.json) {
+                        io.stdout(result.summary);
+                        for (const finding of [...result.data.errors, ...result.data.warnings])
+                            io.stdout([finding.severity, finding.code, finding.detail].join(' '));
+                    }
+                    return result;
+                } catch {
+                    return errorEnvelope('INVALID_HTML_SURFACE', 'Check project directory, manifest and workspace paths',
+                        null, 'hydrascope.verify_html');
+                }
+            }
+        },
         bench: {
             summary: 'Run the 8-scenario Vector Store vs HydraDB Structural Graph benchmark',
             options: {},
@@ -74,7 +97,9 @@ export const cli = defineCli({
         ingest: {
             summary: 'Compile a local repository directory into HydraDB',
             options: {
-                'max-files': { type: 'string' }
+                'max-files': { type: 'string' },
+                watch: { type: 'boolean' },
+                'debounce-ms': { type: 'string' }
             },
             async run({ positionals, values, io }) {
                 const targetDir = positionals[0] === 'reset' ? 'reset' : resolve(positionals[0] || '.');
@@ -93,12 +118,32 @@ export const cli = defineCli({
                     maxFiles = parsedMax;
                 }
                 const runtime = await createHydraScopeRuntime();
+                const rawDebounce = values['debounce-ms'];
+                const parsedDebounce = rawDebounce !== undefined ? Number(rawDebounce) : NaN;
+                const debounceMs = Number.isFinite(parsedDebounce) && parsedDebounce >= 0 ? parsedDebounce : 250;
                 const res = await runtime.ingestDirectory(targetDir, {
                     allowExternalPaths: true,
-                    ...(maxFiles !== undefined ? { maxFiles } : {})
+                    ...(maxFiles !== undefined ? { maxFiles } : {}),
+                    watch: Boolean(values.watch),
+                    debounceMs
                 });
                 if (!values.json && res.ok) {
                     io.stdout(res.summary);
+                }
+                if (res.ok && values.watch) {
+                    io.stdout(`Watching ${res.data?.watcher?.targetDirName || targetDir} (Ctrl+C to stop)...`);
+                    await new Promise((resolveDone) => {
+                        let closing = false;
+                        const shutdown = () => {
+                            if (closing) return;
+                            closing = true;
+                            process.off('SIGINT', shutdown);
+                            process.off('SIGTERM', shutdown);
+                            Promise.resolve(runtime.stopWatching()).finally(() => resolveDone());
+                        };
+                        process.once('SIGINT', shutdown);
+                        process.once('SIGTERM', shutdown);
+                    });
                 }
                 return res;
             }

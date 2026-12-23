@@ -1,0 +1,666 @@
+/**
+ * @module engines/delta-compiler
+ * @description Incremental workspace snapshot and per-file delta compiler for HydraScope.
+ * Avoids re-reading untouched files on disk and falls back deterministically to a full snapshot
+ * when compiler metadata manifests (`package.json`, `tsconfig*.json`, `pyproject.toml`) change
+ * or when a burst exceeds `maxDeltaBatch`.
+ */
+
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { okEnvelope, errorEnvelope } from '@krusch/toolkit/http';
+import { scrubSensitiveText } from '../utils/scrubber.js';
+import {
+    MAX_FILE_BYTES,
+    SKIPPED_DIRS,
+    classifyWorkspaceFile,
+    isCompilerMetadataFile,
+    compileDiscoveredFilesToGraph,
+    shouldSkipDataDirectory,
+    collectWorkspaceCompilerMetadata,
+} from './repo-compiler.js';
+
+const TOOL_SNAPSHOT = 'hydrascope.delta_snapshot';
+const TOOL_DELTA = 'hydrascope.delta_compile';
+export const DEFAULT_MAX_DELTA_BATCH = 200;
+const MAX_DELTA_BATCH_CAP = 5000;
+
+function isInsideRoot(resolvedRoot, candidateAbs) {
+    if (candidateAbs === resolvedRoot) return true;
+    const prefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : resolvedRoot + path.sep;
+    return candidateAbs.startsWith(prefix);
+}
+
+function sha256Hex(buffer) {
+    return crypto.createHash('sha256').update(buffer).digest('hex');
+}
+
+function sanitizeSafeLabel(raw) {
+    const cleaned = scrubSensitiveText(String(raw ?? '')).trim();
+    return cleaned || 'unknown';
+}
+
+function normalizeCandidatePath(resolvedRoot, rawPath) {
+    if (typeof rawPath !== 'string') return { ok: false, reason: 'invalid_type', label: 'invalid' };
+    const trimmed = rawPath.trim();
+    if (!trimmed) return { ok: false, reason: 'empty', label: 'empty' };
+    if (trimmed.includes('\0')) return { ok: false, reason: 'nul_byte', label: 'invalid' };
+
+    const candidateAbs = path.isAbsolute(trimmed)
+        ? path.resolve(trimmed)
+        : path.resolve(resolvedRoot, trimmed);
+
+    if (!isInsideRoot(resolvedRoot, candidateAbs)) {
+        return {
+            ok: false,
+            reason: 'path_outside_workspace',
+            label: sanitizeSafeLabel(path.basename(trimmed)),
+        };
+    }
+
+    const relPosix = path.relative(resolvedRoot, candidateAbs).split(path.sep).join('/');
+    if (!relPosix || relPosix === '.' || relPosix.split('/').includes('..')) {
+        return {
+            ok: false,
+            reason: 'path_outside_workspace',
+            label: sanitizeSafeLabel(path.basename(trimmed)),
+        };
+    }
+
+    return { ok: true, candidateAbs, relPath: relPosix };
+}
+
+function hasSymlinkInChain(resolvedRoot, relPath) {
+    const parts = relPath.split('/').filter(Boolean);
+    let current = resolvedRoot;
+    for (const part of parts) {
+        current = path.join(current, part);
+        let st;
+        try {
+            st = fs.lstatSync(current);
+        } catch {
+            return { exists: false, isSymlink: false, stat: null };
+        }
+        if (st.isSymbolicLink()) {
+            return { exists: true, isSymlink: true, stat: st };
+        }
+    }
+    try {
+        const finalStat = fs.lstatSync(current);
+        return { exists: true, isSymlink: finalStat.isSymbolicLink(), stat: finalStat };
+    } catch {
+        return { exists: false, isSymlink: false, stat: null };
+    }
+}
+
+function canonicalSymbols(symbols) {
+    if (!Array.isArray(symbols)) return [];
+    return [...symbols].map((s) => String(s)).sort();
+}
+
+function nodesEqual(a, b) {
+    if (!a || !b) return false;
+    if (
+        a.kind !== b.kind ||
+        a.title !== b.title ||
+        a.path !== b.path ||
+        a.tokens !== b.tokens ||
+        a.isCurrent !== b.isCurrent ||
+        (a.retiredAt || null) !== (b.retiredAt || null) ||
+        (a.supersededBy || null) !== (b.supersededBy || null) ||
+        (a.content || '') !== (b.content || '')
+    ) {
+        return false;
+    }
+    const symA = canonicalSymbols(a.symbols);
+    const symB = canonicalSymbols(b.symbols);
+    if (symA.length !== symB.length) return false;
+    for (let i = 0; i < symA.length; i++) {
+        if (symA[i] !== symB[i]) return false;
+    }
+    return true;
+}
+
+function edgeKey(edge) {
+    return `${edge?.from || ''}|${edge?.type || ''}|${edge?.to || ''}`;
+}
+
+/**
+ * Compute a deterministic structural diff between two compiled HydraScope graphs.
+ *
+ * @param {object|null} prevGraph
+ * @param {object|null} nextGraph
+ * @returns {{ addedNodes: object[], updatedNodes: object[], removedNodeIds: string[], addedEdges: object[], removedEdges: object[], hasChanges: boolean }}
+ */
+export function diffGraphs(prevGraph, nextGraph) {
+    const prevNodes = new Map();
+    for (const node of Array.isArray(prevGraph?.nodes) ? prevGraph.nodes : []) {
+        if (node && node.id) prevNodes.set(node.id, node);
+    }
+    const nextNodes = new Map();
+    for (const node of Array.isArray(nextGraph?.nodes) ? nextGraph.nodes : []) {
+        if (node && node.id) nextNodes.set(node.id, node);
+    }
+
+    const addedNodes = [];
+    const updatedNodes = [];
+    const removedNodeIds = [];
+
+    for (const [id, nextNode] of nextNodes.entries()) {
+        if (!prevNodes.has(id)) {
+            addedNodes.push(nextNode);
+        } else if (!nodesEqual(prevNodes.get(id), nextNode)) {
+            updatedNodes.push(nextNode);
+        }
+    }
+    for (const id of prevNodes.keys()) {
+        if (!nextNodes.has(id)) {
+            removedNodeIds.push(id);
+        }
+    }
+
+    const prevEdges = new Map();
+    for (const edge of Array.isArray(prevGraph?.edges) ? prevGraph.edges : []) {
+        if (edge) prevEdges.set(edgeKey(edge), edge);
+    }
+    const nextEdges = new Map();
+    for (const edge of Array.isArray(nextGraph?.edges) ? nextGraph.edges : []) {
+        if (edge) nextEdges.set(edgeKey(edge), edge);
+    }
+
+    const addedEdges = [];
+    const removedEdges = [];
+    for (const [k, edge] of nextEdges.entries()) {
+        if (!prevEdges.has(k)) addedEdges.push(edge);
+    }
+    for (const [k, edge] of prevEdges.entries()) {
+        if (!nextEdges.has(k)) removedEdges.push(edge);
+    }
+
+    const hasChanges =
+        addedNodes.length > 0 ||
+        updatedNodes.length > 0 ||
+        removedNodeIds.length > 0 ||
+        addedEdges.length > 0 ||
+        removedEdges.length > 0;
+
+    return {
+        addedNodes,
+        updatedNodes,
+        removedNodeIds,
+        addedEdges,
+        removedEdges,
+        hasChanges,
+    };
+}
+
+function emptyGraphDiff() {
+    return {
+        addedNodes: [],
+        updatedNodes: [],
+        removedNodeIds: [],
+        addedEdges: [],
+        removedEdges: [],
+        hasChanges: false,
+    };
+}
+
+/**
+ * Scan a directory once and create an in-memory snapshot usable for fast incremental delta updates.
+ *
+ * @param {string} targetDir
+ * @param {object} [options={}]
+ * @param {number} [options.maxFiles=120]
+ * @param {string} [options.workspaceName]
+ * @param {boolean} [options.rejectSymlinkRoot=false]
+ * @param {string} [options.workspaceRoot]
+ * @returns {{ ok: boolean, tool: string, summary: string, data?: object, error?: object }}
+ */
+export function createWorkspaceSnapshot(
+    targetDir,
+    { maxFiles = 120, workspaceName, rejectSymlinkRoot = false, workspaceRoot } = {}
+) {
+    if (!targetDir || typeof targetDir !== 'string' || !targetDir.trim()) {
+        return errorEnvelope(
+            'INVALID_TARGET_DIR',
+            'A non-empty target directory path is required.',
+            null,
+            TOOL_SNAPSHOT
+        );
+    }
+
+    const candidateRoot = path.resolve(targetDir.trim());
+    let lstat;
+    try {
+        lstat = fs.lstatSync(candidateRoot);
+    } catch {
+        return errorEnvelope(
+            'DIRECTORY_NOT_FOUND',
+            'Target directory does not exist or cannot be accessed.',
+            { directory: sanitizeSafeLabel(path.basename(candidateRoot)) },
+            TOOL_SNAPSHOT
+        );
+    }
+
+    if (rejectSymlinkRoot && lstat.isSymbolicLink()) {
+        return errorEnvelope(
+            'SYMLINK_ROOT_REJECTED',
+            'Symbolic link directories cannot be compiled via restricted workspace endpoints.',
+            { target: sanitizeSafeLabel(path.basename(candidateRoot)) },
+            TOOL_SNAPSHOT
+        );
+    }
+
+    let resolvedRoot;
+    let rootStat;
+    try {
+        resolvedRoot = fs.realpathSync(candidateRoot);
+        rootStat = fs.statSync(resolvedRoot);
+    } catch {
+        return errorEnvelope(
+            'DIRECTORY_NOT_FOUND',
+            'Target directory does not exist or cannot be accessed.',
+            { directory: sanitizeSafeLabel(path.basename(candidateRoot)) },
+            TOOL_SNAPSHOT
+        );
+    }
+
+    if (!rootStat.isDirectory()) {
+        return errorEnvelope(
+            'NOT_A_DIRECTORY',
+            'Target path must be a directory.',
+            { target: sanitizeSafeLabel(path.basename(resolvedRoot)) },
+            TOOL_SNAPSHOT
+        );
+    }
+
+    if (rejectSymlinkRoot && workspaceRoot) {
+        let realBoundary;
+        try {
+            realBoundary = fs.realpathSync(path.resolve(String(workspaceRoot)));
+        } catch {
+            realBoundary = path.resolve(String(workspaceRoot));
+        }
+        if (!isInsideRoot(realBoundary, resolvedRoot)) {
+            return errorEnvelope(
+                'SYMLINK_ROOT_REJECTED',
+                'Target directory resolves outside the allowed workspace root.',
+                { target: sanitizeSafeLabel(path.basename(resolvedRoot)) },
+                TOOL_SNAPSHOT
+            );
+        }
+    }
+
+    let boundedMaxFiles = 120;
+    if (maxFiles !== undefined) {
+        const parsedMax = Number(maxFiles);
+        if (
+            maxFiles === null ||
+            typeof maxFiles === 'boolean' ||
+            typeof maxFiles === 'object' ||
+            !Number.isInteger(parsedMax) ||
+            parsedMax < 1 ||
+            parsedMax > 4000
+        ) {
+            return errorEnvelope(
+                'INVALID_MAX_FILES',
+                'maxFiles must be an integer between 1 and 4000.',
+                null,
+                TOOL_SNAPSHOT
+            );
+        }
+        boundedMaxFiles = parsedMax;
+    }
+    const effectiveWorkspace =
+        scrubSensitiveText(workspaceName || path.basename(resolvedRoot) || 'local-workspace').trim() ||
+        'local-workspace';
+
+    const discoveredFilesByRelPath = new Map();
+    const sha256ByRelPath = new Map();
+
+    const walkDirectory = (currentAbsDir) => {
+        if (discoveredFilesByRelPath.size >= boundedMaxFiles) return;
+        let entries;
+        try {
+            entries = fs.readdirSync(currentAbsDir, { withFileTypes: true });
+        } catch {
+            return;
+        }
+        entries.sort((a, b) => a.name.localeCompare(b.name));
+
+        for (const entry of entries) {
+            if (discoveredFilesByRelPath.size >= boundedMaxFiles) break;
+            if (entry.isSymbolicLink()) continue;
+
+            const name = entry.name;
+            const fullPath = path.join(currentAbsDir, name);
+
+            if (entry.isDirectory()) {
+                const relDirPath = path.relative(resolvedRoot, fullPath).split(path.sep).join('/');
+                if (
+                    SKIPPED_DIRS.has(name) ||
+                    name.startsWith('.') ||
+                    (name === 'data' && shouldSkipDataDirectory(fullPath, relDirPath))
+                ) {
+                    continue;
+                }
+                walkDirectory(fullPath);
+                continue;
+            }
+
+            if (!entry.isFile()) continue;
+
+            const relPath = path.relative(resolvedRoot, fullPath).split(path.sep).join('/');
+            const cls = classifyWorkspaceFile(relPath, { resolvedRoot });
+            if (!cls.supported) continue;
+
+            let fileStat;
+            try {
+                fileStat = fs.statSync(fullPath);
+            } catch {
+                continue;
+            }
+            if ((!fileStat.size && !/^__init__\.pyi?$/i.test(name)) || fileStat.size > MAX_FILE_BYTES) continue;
+
+            let buf;
+            try {
+                buf = fs.readFileSync(fullPath);
+            } catch {
+                continue;
+            }
+            if (buf.includes(0)) continue;
+
+            discoveredFilesByRelPath.set(cls.relPath, {
+                relPath: cls.relPath,
+                isEnvTemplate: cls.isEnvTemplate,
+                isCode: cls.isCode,
+                isMarkdown: cls.isMarkdown,
+                text: buf.toString('utf8'),
+            });
+            sha256ByRelPath.set(cls.relPath, sha256Hex(buf));
+        }
+    };
+
+    walkDirectory(resolvedRoot);
+
+    const { metadata, workspacePrefix } = collectWorkspaceCompilerMetadata(resolvedRoot, {
+        rejectSymlinkRoot,
+        workspaceRoot,
+    });
+    const graph = compileDiscoveredFilesToGraph([...discoveredFilesByRelPath.values()], {
+        workspaceName: effectiveWorkspace,
+        metadata,
+        workspacePrefix,
+    });
+
+    const snapshot = {
+        resolvedRoot,
+        workspaceName: effectiveWorkspace,
+        maxFiles: boundedMaxFiles,
+        rejectSymlinkRoot: Boolean(rejectSymlinkRoot),
+        workspaceRoot: workspaceRoot ? path.resolve(String(workspaceRoot)) : null,
+        metadata,
+        workspacePrefix,
+        discoveredFilesByRelPath,
+        sha256ByRelPath,
+        graph,
+        updatedAt: new Date().toISOString(),
+    };
+
+    return okEnvelope(
+        TOOL_SNAPSHOT,
+        `Snapshotted ${discoveredFilesByRelPath.size} files (${graph.nodes.length} nodes, ${graph.edges.length} edges) from ${effectiveWorkspace}`,
+        { snapshot, graph }
+    );
+}
+
+/**
+ * Incrementally apply file changes and deletions to an existing workspace snapshot.
+ * Falls back automatically to a full snapshot when compiler metadata manifests change
+ * or when unique valid delta paths exceed `maxDeltaBatch`.
+ *
+ * @param {object} snapshot
+ * @param {object} [options={}]
+ * @param {string[]} [options.changedPaths=[]]
+ * @param {string[]} [options.deletedPaths=[]]
+ * @param {number} [options.maxDeltaBatch=200]
+ * @returns {{ ok: boolean, tool: string, summary: string, data?: object, error?: object }}
+ */
+export function applyFileDeltas(
+    snapshot,
+    { changedPaths = [], deletedPaths = [], maxDeltaBatch = DEFAULT_MAX_DELTA_BATCH } = {}
+) {
+    if (
+        !snapshot ||
+        typeof snapshot !== 'object' ||
+        !snapshot.resolvedRoot ||
+        !(snapshot.discoveredFilesByRelPath instanceof Map) ||
+        !(snapshot.sha256ByRelPath instanceof Map)
+    ) {
+        return errorEnvelope(
+            'INVALID_SNAPSHOT',
+            'A valid workspace snapshot is required before applying file deltas.',
+            null,
+            TOOL_DELTA
+        );
+    }
+
+    const resolvedRoot = snapshot.resolvedRoot;
+    const prevGraph = snapshot.graph;
+    const effectiveBatchLimit = Math.max(
+        1,
+        Math.min(Number(maxDeltaBatch) || DEFAULT_MAX_DELTA_BATCH, MAX_DELTA_BATCH_CAP)
+    );
+
+    const rejectedPaths = [];
+    const validChanged = new Set();
+    const validDeleted = new Set();
+
+    for (const raw of Array.isArray(deletedPaths) ? deletedPaths : []) {
+        const norm = normalizeCandidatePath(resolvedRoot, raw);
+        if (!norm.ok) {
+            rejectedPaths.push({ path: norm.label, reason: norm.reason });
+            continue;
+        }
+        const chain = hasSymlinkInChain(resolvedRoot, norm.relPath);
+        if (chain.isSymlink) {
+            rejectedPaths.push({ path: sanitizeSafeLabel(norm.relPath), reason: 'symlink_rejected' });
+            continue;
+        }
+        validDeleted.add(norm.relPath);
+    }
+
+    for (const raw of Array.isArray(changedPaths) ? changedPaths : []) {
+        const norm = normalizeCandidatePath(resolvedRoot, raw);
+        if (!norm.ok) {
+            rejectedPaths.push({ path: norm.label, reason: norm.reason });
+            continue;
+        }
+        const chain = hasSymlinkInChain(resolvedRoot, norm.relPath);
+        if (chain.isSymlink) {
+            rejectedPaths.push({ path: sanitizeSafeLabel(norm.relPath), reason: 'symlink_rejected' });
+            continue;
+        }
+        if (chain.exists) {
+            try {
+                const realEntry = fs.realpathSync(norm.candidateAbs);
+                if (!isInsideRoot(resolvedRoot, realEntry)) {
+                    rejectedPaths.push({ path: sanitizeSafeLabel(norm.relPath), reason: 'symlink_escape' });
+                    continue;
+                }
+            } catch {
+                // Disappeared concurrently; fall through to deletion handling below.
+            }
+        }
+        validChanged.add(norm.relPath);
+        validDeleted.delete(norm.relPath);
+    }
+
+    const uniqueValidPaths = new Set([...validChanged, ...validDeleted]);
+    const triggersMetadataFallback = [...uniqueValidPaths].some((rel) => isCompilerMetadataFile(rel));
+    const triggersBatchFallback = uniqueValidPaths.size > effectiveBatchLimit;
+
+    if (triggersMetadataFallback || triggersBatchFallback) {
+        const fallbackReason = triggersMetadataFallback ? 'metadata_changed' : 'batch_limit_exceeded';
+        const rebuilt = createWorkspaceSnapshot(resolvedRoot, {
+            maxFiles: snapshot.maxFiles,
+            workspaceName: snapshot.workspaceName,
+            rejectSymlinkRoot: snapshot.rejectSymlinkRoot,
+            workspaceRoot: snapshot.workspaceRoot || undefined,
+        });
+        if (!rebuilt.ok) {
+            return rebuilt;
+        }
+        const nextSnap = rebuilt.data.snapshot;
+        snapshot.discoveredFilesByRelPath = nextSnap.discoveredFilesByRelPath;
+        snapshot.sha256ByRelPath = nextSnap.sha256ByRelPath;
+        snapshot.metadata = nextSnap.metadata;
+        snapshot.workspacePrefix = nextSnap.workspacePrefix;
+        snapshot.graph = nextSnap.graph;
+        snapshot.updatedAt = nextSnap.updatedAt;
+
+        const diff = diffGraphs(prevGraph, snapshot.graph);
+        return okEnvelope(
+            TOOL_DELTA,
+            `Full snapshot fallback triggered (${fallbackReason}): +${diff.addedNodes.length}/~${diff.updatedNodes.length}/-${diff.removedNodeIds.length} nodes.`,
+            {
+                mode: 'full_fallback',
+                fallbackReason,
+                graph: snapshot.graph,
+                diff,
+                changedFiles: [...validChanged].sort(),
+                deletedFiles: [...validDeleted].sort(),
+                rejectedPaths,
+                snapshot,
+            }
+        );
+    }
+
+    const appliedChanged = [];
+    const appliedDeleted = [];
+
+    for (const relPath of [...validDeleted].sort()) {
+        if (snapshot.discoveredFilesByRelPath.delete(relPath)) {
+            snapshot.sha256ByRelPath.delete(relPath);
+            appliedDeleted.push(relPath);
+        }
+    }
+
+    for (const relPath of [...validChanged].sort()) {
+        const cls = classifyWorkspaceFile(relPath, { resolvedRoot });
+        if (!cls.supported) continue;
+
+        const absPath = path.join(resolvedRoot, relPath);
+        const chain = hasSymlinkInChain(resolvedRoot, relPath);
+        if (chain.isSymlink) {
+            rejectedPaths.push({ path: sanitizeSafeLabel(relPath), reason: 'symlink_rejected' });
+            continue;
+        }
+        if (!chain.exists) {
+            if (snapshot.discoveredFilesByRelPath.delete(relPath)) {
+                snapshot.sha256ByRelPath.delete(relPath);
+                appliedDeleted.push(relPath);
+            }
+            continue;
+        }
+        if (!chain.stat || !chain.stat.isFile()) continue;
+
+        let realEntry;
+        try {
+            realEntry = fs.realpathSync(absPath);
+        } catch {
+            if (snapshot.discoveredFilesByRelPath.delete(relPath)) {
+                snapshot.sha256ByRelPath.delete(relPath);
+                appliedDeleted.push(relPath);
+            }
+            continue;
+        }
+        if (!isInsideRoot(resolvedRoot, realEntry)) {
+            rejectedPaths.push({ path: sanitizeSafeLabel(relPath), reason: 'symlink_escape' });
+            continue;
+        }
+
+        if ((!chain.stat.size && !/^__init__\.pyi?$/i.test(path.posix.basename(relPath))) || chain.stat.size > MAX_FILE_BYTES) {
+            if (snapshot.discoveredFilesByRelPath.delete(relPath)) {
+                snapshot.sha256ByRelPath.delete(relPath);
+                appliedDeleted.push(relPath);
+            }
+            continue;
+        }
+
+        let buf;
+        try {
+            buf = fs.readFileSync(realEntry);
+        } catch {
+            continue;
+        }
+        if (buf.includes(0)) {
+            if (snapshot.discoveredFilesByRelPath.delete(relPath)) {
+                snapshot.sha256ByRelPath.delete(relPath);
+                appliedDeleted.push(relPath);
+            }
+            continue;
+        }
+
+        const digest = sha256Hex(buf);
+        if (snapshot.sha256ByRelPath.get(relPath) === digest) {
+            continue;
+        }
+
+        const isNewFile = !snapshot.discoveredFilesByRelPath.has(relPath);
+        if (isNewFile && snapshot.discoveredFilesByRelPath.size >= snapshot.maxFiles) {
+            rejectedPaths.push({ path: sanitizeSafeLabel(relPath), reason: 'max_files_reached' });
+            continue;
+        }
+
+        snapshot.discoveredFilesByRelPath.set(cls.relPath, {
+            relPath: cls.relPath,
+            isEnvTemplate: cls.isEnvTemplate,
+            isCode: cls.isCode,
+            isMarkdown: cls.isMarkdown,
+            text: buf.toString('utf8'),
+        });
+        snapshot.sha256ByRelPath.set(cls.relPath, digest);
+        appliedChanged.push(cls.relPath);
+    }
+
+    if (appliedChanged.length === 0 && appliedDeleted.length === 0) {
+        return okEnvelope(
+            TOOL_DELTA,
+            'No content changes detected.',
+            {
+                mode: 'noop',
+                graph: prevGraph,
+                diff: emptyGraphDiff(),
+                changedFiles: [],
+                deletedFiles: [],
+                rejectedPaths,
+                snapshot,
+            }
+        );
+    }
+
+    const nextGraph = compileDiscoveredFilesToGraph([...snapshot.discoveredFilesByRelPath.values()], {
+        workspaceName: snapshot.workspaceName,
+        metadata: snapshot.metadata,
+        workspacePrefix: snapshot.workspacePrefix,
+    });
+    const diff = diffGraphs(prevGraph, nextGraph);
+    snapshot.graph = nextGraph;
+    snapshot.updatedAt = new Date().toISOString();
+
+    return okEnvelope(
+        TOOL_DELTA,
+        `Applied delta (${appliedChanged.length} changed, ${appliedDeleted.length} deleted): +${diff.addedNodes.length}/~${diff.updatedNodes.length}/-${diff.removedNodeIds.length} nodes.`,
+        {
+            mode: 'delta',
+            graph: nextGraph,
+            diff,
+            changedFiles: appliedChanged,
+            deletedFiles: appliedDeleted,
+            rejectedPaths,
+            snapshot,
+        }
+    );
+}
