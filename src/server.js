@@ -11,7 +11,14 @@ import {
 import { sseResponse } from '@krusch/toolkit/streaming';
 import { initDb, exec, query, run, closeDb } from '@krusch/toolkit/db';
 import { createRateLimiter } from '@krusch/toolkit/security';
-import { fuseHeterogeneousRecall, computeRecallDelta } from '@krusch/toolkit/raw-rag';
+import {
+    fuseHeterogeneousRecall,
+    computeRecallDelta,
+    buildDocumentFrequencyIndex,
+    evaluatePremiseGate,
+    applyEpistemicPostproc,
+    proposeEntityMerges
+} from '@krusch/toolkit/raw-rag';
 import { verifyBearerToken } from '@krusch/toolkit/webhooks';
 import { setupLogging } from '@krusch/toolkit/log';
 import { config } from './config.js';
@@ -512,6 +519,76 @@ export async function buildServer({
                     'hydrascope.recall_delta',
                     `Computed recall delta (${delta.addedCount} new/updated, unauthorized=${delta.unauthorized})`,
                     delta
+                );
+            },
+
+            'POST /api/recall/premise-gate': (ctx) => {
+                if (!enforceRateLimit(ctx, readLimiter, 'hydrascope.recall_premise_gate')) return;
+                const rawBody = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
+                if (typeof rawBody.question !== 'string' || !rawBody.question.trim()) {
+                    ctx.sendJson(
+                        400,
+                        errorEnvelope('VALIDATION_ERROR', 'question must be a non-empty string', { field: 'question' }, 'hydrascope.recall_premise_gate')
+                    );
+                    return;
+                }
+                const dfIndex = Array.isArray(rawBody.documents)
+                    ? buildDocumentFrequencyIndex(rawBody.documents.slice(0, 2000))
+                    : (rawBody.dfIndex && typeof rawBody.dfIndex === 'object' && !Array.isArray(rawBody.dfIndex) ? rawBody.dfIndex : { docCount: 0, byToken: {} });
+                const premiseGate = evaluatePremiseGate(rawBody.question, dfIndex, {
+                    intent: typeof rawBody.intent === 'string' ? rawBody.intent : ''
+                });
+                let postproc = null;
+                if (typeof rawBody.answer === 'string') {
+                    try {
+                        postproc = applyEpistemicPostproc(
+                            {
+                                question: rawBody.question,
+                                answer: rawBody.answer,
+                                premiseGate,
+                                allowRefusal: rawBody.allowRefusal !== false
+                            },
+                            {
+                                rules: rawBody.rules,
+                                canonicalRefusal: typeof rawBody.canonicalRefusal === 'string' ? rawBody.canonicalRefusal : undefined
+                            }
+                        );
+                    } catch (err) {
+                        ctx.sendJson(
+                            400,
+                            errorEnvelope('VALIDATION_ERROR', err?.message || 'Invalid postproc rules', { field: 'rules' }, 'hydrascope.recall_premise_gate')
+                        );
+                        return;
+                    }
+                }
+                return okEnvelope(
+                    'hydrascope.recall_premise_gate',
+                    premiseGate.premiseRisk
+                        ? `Premise gate flagged ${premiseGate.absentSubjects.length} unseen subject(s)`
+                        : 'Premise gate passed',
+                    { premiseGate, postproc }
+                );
+            },
+
+            'POST /api/ontology/entity-merges': (ctx) => {
+                if (!enforceRateLimit(ctx, readLimiter, 'hydrascope.ontology_entity_merges')) return;
+                const rawBody = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
+                if (!Array.isArray(rawBody.entityCodes)) {
+                    ctx.sendJson(
+                        400,
+                        errorEnvelope('VALIDATION_ERROR', 'entityCodes array is required', { field: 'entityCodes' }, 'hydrascope.ontology_entity_merges')
+                    );
+                    return;
+                }
+                const proposals = proposeEntityMerges(rawBody.entityCodes.slice(0, 1000), {
+                    minLen: typeof rawBody.minLen === 'number' ? rawBody.minLen : undefined,
+                    minContainLen: typeof rawBody.minContainLen === 'number' ? rawBody.minContainLen : undefined,
+                    minHammingLen: typeof rawBody.minHammingLen === 'number' ? rawBody.minHammingLen : undefined
+                });
+                return okEnvelope(
+                    'hydrascope.ontology_entity_merges',
+                    `Proposed ${proposals.length} digit-guarded entity alias merge(s)`,
+                    { proposals }
                 );
             },
 

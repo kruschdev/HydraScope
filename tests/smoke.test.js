@@ -108,4 +108,37 @@ test('hydrascope metrics + SSE stream smoke flow', async (t) => {
     assert.deepEqual(delta2Body.data.withdrawnByScope, {});
     assert.ok(delta2Body.data.text.includes('Deploy target is production'));
     assert.ok(delta2Body.data.text.includes('no longer included'));
+
+    // KITE zero-LLM premise gate + epistemic postproc route
+    const premRes = await fetch(`${baseUrl}/api/recall/premise-gate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            question: 'When did Zephyrus migrate to HydraDB?',
+            documents: ['Service auth depends on db-primary.'],
+            answer: 'Zephyrus migrated in April.'
+        })
+    });
+    assert.equal(premRes.status, 200);
+    const premBody = await premRes.json();
+    assert.equal(premBody.ok, true);
+    assert.equal(premBody.data.premiseGate.premiseRisk, true);
+    assert.equal(premBody.data.postproc.refusedByPostproc, true);
+    assert.equal(premBody.data.postproc.answer, 'No information');
+
+    // KITE digit-guarded entity alias merge proposals route
+    const mergeRes = await fetch(`${baseUrl}/api/ontology/entity-merges`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            entityCodes: ['rtx_3060', 'rtx_3070', 'hydradb', 'hydradb_cluster', 'acmedev', 'acmedav']
+        })
+    });
+    assert.equal(mergeRes.status, 200);
+    const mergeBody = await mergeRes.json();
+    assert.equal(mergeBody.ok, true);
+    const pairKeys = mergeBody.data.proposals.map((p) => `${p.pair[0]}:${p.pair[1]}:${p.reason}`);
+    assert.ok(pairKeys.includes('acmedav:acmedev:hamming_1'));
+    assert.ok(pairKeys.includes('hydradb:hydradb_cluster:containment'));
+    assert.ok(!pairKeys.some((k) => k.includes('3060') || k.includes('3070')));
 });
