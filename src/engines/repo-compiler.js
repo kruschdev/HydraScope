@@ -264,7 +264,6 @@ function stripKotlinCommentsAndStrings(src) {
     const stack = [];
     let i = 0;
     let blockDepth = 0;
-    let lineHasToken = false;
     let canStartHeader = true;
     let fileAnnoPhase = 0; // 0: none, 1: after @file:, 2: inside @file:[...], 3: after @file:Name
     let parenDepth = 0;
@@ -272,7 +271,6 @@ function stripKotlinCommentsAndStrings(src) {
     let braceDepth = 0;
     let inHeaderLine = false;
     const pushNewline = () => {
-        lineHasToken = false;
         canStartHeader = parenDepth === 0 && bracketDepth === 0 && braceDepth === 0;
         if (fileAnnoPhase !== 2) fileAnnoPhase = 0;
         inHeaderLine = false;
@@ -386,7 +384,6 @@ function stripKotlinCommentsAndStrings(src) {
         // package/import header segments while blanking multi-word JUnit/Kotest titles
         // and backticked body expressions (even when adjacent to `.`).
         if (ch === '`') {
-            lineHasToken = true;
             const start = i + 1;
             let end = start;
             while (end < len && text[end] !== '`' && text[end] !== '\n') {
@@ -416,7 +413,6 @@ function stripKotlinCommentsAndStrings(src) {
             continue;
         }
         if (ch === ';' && stack.length === 0) {
-            lineHasToken = false;
             if (parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
                 canStartHeader = true;
                 fileAnnoPhase = 0;
@@ -428,7 +424,6 @@ function stripKotlinCommentsAndStrings(src) {
         }
         if (stack.length === 0 && canStartHeader && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0 && text.startsWith('@file:', i)) {
             fileAnnoPhase = 1;
-            lineHasToken = true;
             out.push('@file:');
             i += 6;
             continue;
@@ -450,7 +445,6 @@ function stripKotlinCommentsAndStrings(src) {
                     canStartHeader = false;
                 }
             }
-            lineHasToken = true;
             out.push(word);
             continue;
         }
@@ -475,9 +469,6 @@ function stripKotlinCommentsAndStrings(src) {
             } else if (ch !== ' ' && ch !== '\t' && ch !== '\r' && ch !== '.' && ch !== ':' && fileAnnoPhase === 0 && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
                 canStartHeader = false;
             }
-        }
-        if (stack.length === 0 && ch !== ' ' && ch !== '\t' && ch !== '\r') {
-            lineHasToken = true;
         }
 
         // Triple-quoted raw string
