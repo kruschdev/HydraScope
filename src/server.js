@@ -302,6 +302,27 @@ export async function buildServer({
                 return res;
             },
 
+            'POST /api/workspace/ingest-html': async (ctx) => {
+                if (!enforceRateLimit(ctx, mutationLimiter, 'hydrascope.html')) return;
+                if (!enforceOptionalAdminBearer(ctx, 'hydrascope.html')) return;
+                const res = await runtime.ingestHtmlSurface(ctx.body ?? {});
+                if (!res.ok) return ctx.sendJson(400, res);
+                return res;
+            },
+            'POST /api/workspace/verify-html': async (ctx) => {
+                if (!enforceRateLimit(ctx, mutationLimiter, 'hydrascope.html')) return;
+                if (!enforceOptionalAdminBearer(ctx, 'hydrascope.html')) return;
+                const res = await runtime.verifyHtmlSurface(ctx.body ?? {});
+                if (!res.ok) return ctx.sendJson(400, res);
+                return res;
+            },
+            'POST /api/workspace/trace-html': async (ctx) => {
+                if (!enforceRateLimit(ctx, mutationLimiter, 'hydrascope.html')) return;
+                if (!enforceOptionalAdminBearer(ctx, 'hydrascope.html')) return;
+                const res = await runtime.traceHtmlImpact(ctx.body ?? {});
+                if (!res.ok) return ctx.sendJson(400, res);
+                return res;
+            },
             'POST /api/workspace/ingest-dir': async (ctx) => {
                 if (!enforceRateLimit(ctx, mutationLimiter, 'hydrascope.ingest_dir')) return;
                 if (!enforceOptionalAdminBearer(ctx, 'hydrascope.ingest_dir')) return;
@@ -316,12 +337,43 @@ export async function buildServer({
                 const rawTarget = String(ctx.body.targetDir ?? '').trim();
                 const normalizedTarget = rawTarget === '' || rawTarget === 'reset' ? 'reset' : rawTarget;
                 recordBoundedEvent(`workspace:ingest:${normalizedTarget.slice(0, 64)}`);
-                const res = await runtime.ingestDirectory(normalizedTarget);
+                if (Array.isArray(ctx.body?.changedPaths) && ctx.body.changedPaths.length > 500) {
+                    ctx.sendJson(
+                        400,
+                        errorEnvelope('INVALID_ARGUMENTS', 'Field "changedPaths" cannot exceed 500 items.', null, 'hydrascope.ingest_dir')
+                    );
+                    return;
+                }
+                if (Array.isArray(ctx.body?.deletedPaths) && ctx.body.deletedPaths.length > 500) {
+                    ctx.sendJson(
+                        400,
+                        errorEnvelope('INVALID_ARGUMENTS', 'Field "deletedPaths" cannot exceed 500 items.', null, 'hydrascope.ingest_dir')
+                    );
+                    return;
+                }
+                const res = await runtime.ingestDirectory(normalizedTarget, {
+                    watch: Boolean(ctx.body?.watch),
+                    ...(Array.isArray(ctx.body?.changedPaths) ? { changedPaths: ctx.body.changedPaths } : {}),
+                    ...(Array.isArray(ctx.body?.deletedPaths) ? { deletedPaths: ctx.body.deletedPaths } : {})
+                });
                 if (!res.ok) {
                     ctx.sendJson(400, res);
                     return;
                 }
                 return res;
+            },
+
+            'GET /api/workspace/watch-status': (ctx) => {
+                if (!enforceRateLimit(ctx, readLimiter, 'hydrascope.watch_status')) return;
+                return okEnvelope('hydrascope.watch_status', 'Loaded workspace watcher status.', {
+                    watcher: runtime.getWatchStatus()
+                });
+            },
+
+            'POST /api/workspace/watch-stop': async (ctx) => {
+                if (!enforceRateLimit(ctx, mutationLimiter, 'hydrascope.watch_stop')) return;
+                if (!enforceOptionalAdminBearer(ctx, 'hydrascope.watch_stop')) return;
+                return runtime.stopWatching();
             },
 
             'GET /api/metrics': () => {
@@ -609,6 +661,7 @@ export async function buildServer({
         server,
         runtime,
         close: async () => {
+            await runtime.stopWatching();
             await runtime.closeSelfGraph();
             closeDb();
         }

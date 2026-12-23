@@ -1,0 +1,565 @@
+import { scrubSensitiveStrings } from '../utils/scrubber.js';
+
+// Keep literals out of the token stream. Jump to escapes and delimiters instead
+// of backtracking through (potentially multi-megabyte) embedded model strings.
+function tokenize(src) {
+    const t = [], pair = [], scope = [], literals = new Map(), stack = [];
+    const end = { '(': ')', '[': ']', '{': '}' };
+    const atom = /\s+|[\w$]+|\.\.\.|\?\.|===?|!==?|=>|\+=|&&|\|\||\?\?|./gy;
+    const stops = { '"': /["\\\r\n]/g, "'": /['\\\r\n]/g, '\x60': /[\x60\\]|\$\{/g, '/': /[/\\[\]\r\n]/g };
+    let offset = 0, block = -1;
+    function push(word) {
+        const i = t.length;
+        if (i >= 1_000_000) throw new Error('Script token limit exceeded');
+        scope.push(block);
+        t.push(word);
+        if (Object.hasOwn(end, word)) {
+            if (stack.length >= 512) throw new Error('Script nesting limit exceeded');
+            stack.push(i);
+            if (word === '{') block = i;
+        } else if (stack.length && end[t[stack.at(-1)]] === word) {
+            const open = stack.pop();
+            pair[open] = i;
+            pair[i] = open;
+            if (word === '}') block = scope[open];
+        }
+        return i;
+    }
+    const templates = new Set();
+    function literal(quote) {
+        let inClass = false;
+        const start = offset, stop = stops[quote];
+        while (offset < src.length) {
+            stop.lastIndex = offset;
+            const m = stop.exec(src);
+            if (!m) break;
+            offset = stop.lastIndex;
+            if (m[0] === '\\') { offset++; continue; }
+            if (quote === '/') {
+                if (m[0] === '[') inClass = true;
+                if (m[0] === ']') inClass = false;
+                if (inClass || m[0] === ']') continue;
+                break;
+            }
+            const part = m[0] === '${';
+            const i = push(part ? 'chunk"' : '"');
+            if (m.index - start <= 131072 && (part || m[0] === quote)) {
+                literals.set(i, src.slice(start, m.index).replace(/\\(["'\\\x60])/g, '$1'));
+            }
+            if (part) templates.add(push('{'));
+            return;
+        }
+        if (quote !== '/') offset = src.length;
+        push('/');
+    }
+    while (offset < src.length) {
+        atom.lastIndex = offset;
+        const word = atom.exec(src)[0];
+        offset = atom.lastIndex;
+        if (/\s/.test(word[0])) continue;
+        if (word === '/' && src[offset] === '/') {
+            const newline = src.slice(offset).search(/[\n\r\u2028\u2029]/);
+            offset = newline < 0 ? src.length : offset + newline;
+        } else if (word === '/' && src[offset] === '*') {
+            const close = src.indexOf('*/', offset + 1);
+            offset = close < 0 ? src.length : close + 2;
+        } else if (word === '/' && (!t.length || /^(?:[=(,:;!{[]|return|=>|&&|\|\|)$/.test(t.at(-1)))) {
+            literal('/');
+        } else if (word === '"' || word === "'" || word === '\x60') {
+            literal(word);
+        } else {
+            const i = push(word);
+            if (word === '}' && templates.delete(pair[i])) literal('\x60');
+        }
+    }
+    return { t, pair, scope, literals };
+}
+
+const identifier = word => !!word && /^[a-zA-Z_$][\w$]*$/.test(word);
+const isDot = word => word === '.' || word === '?.';
+const validCommand = value => value && /^[\w.-]{1,128}$/.test(value);
+const DATA_SELECTOR_RE = /\[\s*(data-[\w-]+)(?:\s*([*^$~|]?=)\s*(?:"([^"]*)"|'([^']*)'|([^"'\]\s]+)))?\s*\]/g;
+const dataSelectors = text => Array.from(text.matchAll(DATA_SELECTOR_RE),
+    ([, name, op, dq, sq, uq]) => op ? name + op + (dq ?? sq ?? uq ?? '') : name);
+
+function scan(src, relPath, c, unguarded) {
+    if (/\.css$/i.test(relPath)) {
+        for (const name of dataSelectors(src.replace(/\/\*[\s\S]*?\*\//g, ''))) c.styles.push(name);
+        return;
+    }
+    const { t, pair, scope, literals } = tokenize(src);
+    const at = i => t[i] === '"' ? literals.get(i) : undefined;
+    const next = i => pair[i] > i ? pair[i] + 1 : i + 1;
+    const declarations = new Map(), functions = new Map(), fnStarts = new Map(), windows = new Set(['window', 'self', 'globalThis']);
+    const aliases = new Map(), elements = new Map(), nodes = new Set(), sources = new Map();
+    const senders = new Map(), receivers = new Set();
+    const read = (container, key = '') => c.reads.push({ container, key, relPath });
+
+    // Step over balanced expressions when looking for top-level fields, never
+    // treating a value's nested object as part of the outer contract.
+    function* fields(open) {
+        for (let i = open + 1; i < pair[open];) {
+            if (t[i] !== ',') yield i;
+            while (i < pair[open] && t[i] !== ',') i = next(i);
+            i++;
+        }
+    }
+    function call(i) {
+        if (t[i] === '?.') i++;
+        if (t[i] === '<') {
+            const limit = i + 48;
+            let depth = 1;
+            while (++i < limit && depth) {
+                if (t[i] === '<') depth++;
+                if (t[i] === '>') depth--;
+            }
+        }
+        return t[i] === '(' && pair[i] ? i : -1;
+    }
+    function body(start) {
+        if (t[start] === 'async') start++;
+        if (t[start] === 'function') start += identifier(t[start + 1]) ? 2 : 1;
+        let i = next(start);
+        if (t[i] === ':') {
+            for (let n = 0; n < 40 && t[i] && !['{', '=>', ';'].includes(t[i]); n++) i = next(i);
+        }
+        if (t[i] === '=>') return i + 1;
+        return t[start] === '(' && t[i] === '{' ? i : -1;
+    }
+    function member(i) {
+        if (t[i] === '!') i++;
+        if (t[i] === 'as' && identifier(t[i + 1])) i += 2;
+        if (t[i] === ')') i++;
+        if (isDot(t[i])) i++;
+        else if (t[i] !== '[') return;
+        return t[i] === '[' ? at(i + 1) : identifier(t[i]) ? t[i] : undefined;
+    }
+    function assigned(i) {
+        if (isDot(t[i - 1])) i -= 2;
+        if (t[i - 1] === '(') i--;
+        if (t[i - 1] === '=') return declarations.get(i - 1) ?? i - 2;
+    }
+    function globalAt(i) {
+        return isDot(t[i - 1]) && (windows.has(t[i - 2]) ||
+            (t[i - 2] === ')' && windows.has(t[pair[i - 2] + 1])));
+    }
+    function hasGuard(i, name) {
+        for (let n = 0; n < 5 && i >= 0; n++, i = scope[i]) {
+            const open = scope[i];
+            const cond = pair[open - 1];
+            if (t[cond - 1] === 'if' && t[cond + 1] === name &&
+                [')', '&&', '.', '?.'].includes(t[cond + 2])) return true;
+        }
+        return false;
+    }
+    function send(cmd, iframeId, guarded = false) {
+        if (!validCommand(cmd)) return;
+        c.sends.push(cmd);
+        if (iframeId) c.targetedSends.push({ cmd, iframeId });
+        if (guarded) c.guardedSends.push(cmd);
+        else unguarded.add(cmd);
+    }
+    function create(name, value) {
+        if (name === 'id' && value && /^[\w:.-]+$/.test(value)) c.creates.push('#' + value);
+        if (name === 'class' && value) {
+            for (const word of value.split(/\s+/)) if (word) c.creates.push('.' + word);
+        }
+        if (!name?.startsWith('data-')) return;
+        c.creates.push(name);
+        if (typeof value === 'string' && value.length <= 4096) c.creates.push(name + '=' + value);
+        if (name === 'data-vcmd' || name === 'data-viewer-cmd') send(value);
+    }
+    function markup(value) {
+        if (!value?.includes('<')) return;
+        for (const tag of value.matchAll(/<[\w-]+\s+([^<>]{1,4096})(?:>|$)/g)) {
+            for (const attr of tag[1].matchAll(/([\w:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g)) {
+                create(attr[1].toLowerCase(), attr[2] ?? attr[3] ?? attr[4]);
+            }
+        }
+    }
+    if (/(?:^|\/)tokens\.ts$/.test(relPath)) {
+        for (const text of literals.values()) {
+            for (const name of dataSelectors(text.replace(/\/\*[\s\S]*?\*\//g, ''))) c.styles.push(name);
+        }
+    }
+
+    // Index declarations before visiting uses so named listeners and function
+    // declarations are visible even if declared after their registration.
+    for (let i = 0; i < t.length; i++) {
+        const name = t[i];
+        if (name === 'const' || name === 'var' || name === 'let') {
+            let eq = next(i + 1);
+            if (t[eq] === ':') {
+                for (let n = 0; n < 80 && t[eq] && !['=', ';'].includes(t[eq]); n++) eq = next(eq);
+            }
+            if (t[eq] === '=') {
+                declarations.set(eq, i + 1);
+                if (identifier(t[i + 1])) {
+                    aliases.set(t[i + 1], eq + 1);
+                    const fn = body(eq + 1);
+                    if (fn >= 0) { functions.set(t[i + 1], fn); fnStarts.set(t[i + 1], eq + 1); }
+                }
+            }
+        }
+        if (name === 'function' && identifier(t[i + 1])) {
+            const fn = body(i);
+            if (fn >= 0) { functions.set(t[i + 1], fn); fnStarts.set(t[i + 1], i); }
+        }
+        if (t[i + 1] === ':' && t[i + 2] === 'Window') windows.add(name);
+        if ((name === 'innerHTML' || name === 'outerHTML' || name === 'setAttribute') && isDot(t[i - 1])) {
+            nodes.add(t[i - 2]);
+        }
+        const byId = name === 'getElementById';
+        if (!byId && name !== 'querySelector' && name !== 'querySelectorAll' && name !== 'createElement') continue;
+        const open = call(i + 1);
+        if (open < 0) continue;
+        const value = at(open + 1);
+        const variable = t[assigned(i)];
+        if (variable) nodes.add(variable);
+        if (!value || ![',', ')'].includes(t[open + 2])) continue;
+        if (name === 'createElement') {
+            c.creates.push('tag-' + value);
+            continue;
+        }
+        const names = byId ? ['#' + value] :
+            [...(value.replace(/\[[^\]]*\]/g, '').match(/[#.][\w-]+/g) || []), ...dataSelectors(value)];
+        const after = pair[open] + 1;
+        const required = t[after] === '!' || t[after] === '.' ||
+            (t[after] === 'as' && /^HTML\w+/.test(t[after + 1]) && t[after + 2] !== '|');
+        for (const key of names) c.bindings.push({ name: key, required, relPath });
+        if (names[0]?.startsWith('#')) {
+            elements.set(pair[open], names[0].slice(1));
+            if (variable) elements.set(variable, names[0].slice(1));
+        }
+    }
+    function frameAt(i) {
+        if (t[i] === '!') i--;
+        if (t[i] === ')' && !elements.has(i)) i -= t[i - 2] === 'as' ? 3 : 1;
+        return elements.get(i) ?? elements.get(t[i]) ?? (identifier(t[i]) ? t[i] : undefined);
+    }
+    function wrapper(fn) {
+        let guard;
+        for (let j = fn + 1; j < pair[fn]; j++) {
+            if (t[j] === 'if' && t[j + 2] === '!') {
+                const branch = pair[j + 1] + 1;
+                if (t[branch] === 'return' || (t[branch] === '{' && t[branch + 1] === 'return')) guard = t[j + 3];
+            }
+            if (t[j] === 'postMessage' && t[j - 2] === 'contentWindow') {
+                const name = t[j - 4];
+                return { iframeId: elements.get(name), guarded: guard === name || hasGuard(j, name) };
+            }
+        }
+    }
+    for (const name of ['postToViewer', 'sendViewerCommand']) {
+        if (functions.has(name)) senders.set(name, wrapper(functions.get(name)));
+    }
+    function singleParam(start) {
+        if (start === undefined) return undefined;
+        if (t[start] === 'async') start++;
+        if (t[start] === 'function') start += identifier(t[start + 1]) ? 2 : 1;
+        if (identifier(t[start]) && t[start + 1] === '=>') return t[start];
+        if (t[start] !== '(' || !pair[start]) return undefined;
+        const close = pair[start];
+        const paramName = t[start + 1];
+        if (!identifier(paramName)) return undefined;
+        let i = start + 2;
+        if (t[i] === '?' && (t[i + 1] === ':' || t[i + 1] === ')')) i++;
+        if (i === close) return paramName;
+        if (t[i] === ':') {
+            let angle = 0;
+            for (i++; i < close; i = next(i)) {
+                if (t[i] === '<') angle++;
+                else if (t[i] === '>' && angle > 0) angle--;
+                else if (t[i] === ',' && angle === 0) return undefined;
+            }
+            return i === close ? paramName : undefined;
+        }
+        return undefined;
+    }
+    // Map single-parameter functions that forward their parameter to setAttribute('data-*', param)
+    // so call sites guarded by literal allowlists (`['a', 'b'].includes(x)` or `MODES.includes(x)`) emit exact dynamic states.
+    const attrSetters = new Map();
+    for (const [fnName, fnBody] of functions.entries()) {
+        const paramName = singleParam(fnStarts.get(fnName));
+        if (!paramName) continue;
+        const isBlock = t[fnBody] === '{' && Boolean(pair[fnBody]);
+        let endBody;
+        if (isBlock) {
+            endBody = pair[fnBody];
+        } else {
+            endBody = fnBody;
+            while (endBody < t.length && endBody < fnBody + 256) {
+                const w = t[endBody];
+                if (w === ';' || w === '}' || w === ')' || w === ']' || w === ',') break;
+                if (endBody > fnBody && ['const', 'let', 'var', 'function', 'if', 'for', 'while', 'return', 'export', 'import'].includes(w)) break;
+                endBody = next(endBody);
+            }
+        }
+        const targets = [];
+        for (let j = isBlock ? fnBody + 1 : fnBody; j < endBody; j++) {
+            if (t[j] === 'function') {
+                const nested = body(j);
+                if (nested >= 0 && t[nested] === '{' && pair[nested]) { j = pair[nested]; continue; }
+                if (nested >= 0) { j = nested; continue; }
+            }
+            if (t[j] === '=>') {
+                if (t[j + 1] === '{' && pair[j + 1]) { j = pair[j + 1]; continue; }
+                let k = j + 1;
+                while (k < endBody && ![';', ',', ')', ']', '}'].includes(t[k])) k = next(k);
+                j = k;
+                continue;
+            }
+            if (t[j] === 'setAttribute' && isDot(t[j - 1]) && t[j + 1] === '(' && t[j + 3] === ',') {
+                const attrName = at(j + 2);
+                if (attrName?.startsWith('data-') && t[j + 4] === paramName && t[j + 5] === ')') {
+                    targets.push(attrName);
+                }
+            }
+        }
+        if (targets.length) attrSetters.set(fnName, targets);
+    }
+    function isNegatedIncludes(exprStart, callClose, condOpen, condClose) {
+        let left = exprStart;
+        let right = callClose;
+        for (;;) {
+            let bangs = 0;
+            while (left - 1 - bangs > condOpen && t[left - 1 - bangs] === '!') bangs++;
+            if (bangs % 2 === 1) return true;
+            if ((t[right + 1] === '===' || t[right + 1] === '==') && t[right + 2] === 'false') return true;
+            if ((t[right + 1] === '!==' || t[right + 1] === '!=') && t[right + 2] === 'true') return true;
+            if ((t[left - 1] === '===' || t[left - 1] === '==') && t[left - 2] === 'false') return true;
+            if ((t[left - 1] === '!==' || t[left - 1] === '!=') && t[left - 2] === 'true') return true;
+            let foundOuter = false;
+            for (let p = left - 1; p > condOpen; p--) {
+                if (t[p] === '(' && pair[p] > right && pair[p] <= condClose) {
+                    let pb = 0;
+                    while (p - 1 - pb > condOpen && t[p - 1 - pb] === '!') pb++;
+                    if (pb % 2 === 1) return true;
+                    left = p;
+                    right = pair[p];
+                    foundOuter = true;
+                    break;
+                }
+            }
+            if (!foundOuter) break;
+        }
+        return false;
+    }
+    function allowlistedValues(i, argName) {
+        const values = [];
+        for (let n = 0; n < 4 && i >= 0; n++, i = scope[i]) {
+            const open = scope[i];
+            if (open === undefined || open < 0) break;
+            const condClose = open - 1;
+            const condOpen = pair[condClose];
+            if (t[condOpen - 1] !== 'if') continue;
+            for (let j = condOpen + 1; j < condClose; j++) {
+                let arrOpen = -1, incDot = -1;
+                if (t[j] === '[' && pair[j]) {
+                    arrOpen = j;
+                    incDot = pair[j] + 1;
+                    if (t[incDot] === 'as' && t[incDot + 1] === 'const') incDot += 2;
+                } else if (identifier(t[j]) && !isDot(t[j - 1]) && isDot(t[j + 1]) && t[j + 2] === 'includes') {
+                    const resolved = resolve(j);
+                    if (t[resolved] === '[' && pair[resolved]) {
+                        arrOpen = resolved;
+                        incDot = j + 1;
+                    }
+                }
+                if (arrOpen < 0) continue;
+                const arrClose = pair[arrOpen];
+                if (!isDot(t[incDot]) || t[incDot + 1] !== 'includes' || t[incDot + 2] !== '(') continue;
+                if (t[incDot + 3] !== argName || t[incDot + 4] !== ')') continue;
+                if (isNegatedIncludes(j, incDot + 4, condOpen, condClose)) continue;
+                const cand = [];
+                for (let k = arrOpen + 1; k < arrClose; k += 2) {
+                    const lit = at(k);
+                    if (lit !== undefined && lit.length <= 128 && (t[k + 1] === ',' || t[k + 1] === ']')) {
+                        cand.push(lit);
+                    } else {
+                        cand.length = 0;
+                        break;
+                    }
+                }
+                for (const lit of cand) values.push(lit);
+            }
+        }
+        return values;
+    }
+
+    // Restrict command evidence to a registered callback and a command
+    // comparison or command switch inside it, excluding nested switch cases.
+    function listener(i) {
+        const fn = functions.get(t[i]) ?? body(i);
+        if (fn < 0 || receivers.has(fn)) return;
+        receivers.add(fn);
+        const limit = t[fn] === '{' ? pair[fn] : Math.min(pair[i - 3] || t.length, fn + 80);
+        const command = new Set(['cmd', 'command']);
+        const switches = new Set();
+        for (let j = fn; j < limit; j++) {
+            if (t[fn] !== '{' && [';', ','].includes(t[j])) break;
+            if (t[j] === 'function' || t[j] === '=>') {
+                const nested = t[j] === 'function' ? body(j) : j + 1;
+                if (t[nested] === '{') { j = pair[nested]; continue; }
+            }
+            if (command.has(t[j]) && t[j + 1] === ':' && identifier(t[j + 2])) command.add(t[j + 2]);
+            if (command.has(t[j]) && t[j - 1] === '.' && t[j - 3] === '=') command.add(t[j - 4]);
+            if (t[j] === 'switch' && t[j + 1] === '(' && command.has(t[pair[j + 1] - 1])) {
+                switches.add(pair[j + 1] + 1);
+            }
+            let value;
+            if (t[j] === 'case' && switches.has(scope[j]) && t[j + 2] === ':') value = at(j + 1);
+            if (t[j] === '===' || t[j] === '==') {
+                if (command.has(t[j - 1])) value = at(j + 1);
+                if (command.has(t[j + 1])) value = at(j - 1);
+            }
+            if (validCommand(value)) c.handles.push(value);
+        }
+    }
+    function resolve(i) {
+        for (let n = 0; n < 12 && aliases.has(t[i]); n++) i = aliases.get(t[i]);
+        return i;
+    }
+    function expose(start) {
+        const methods = new Set(), visited = new Set();
+        function spread(i, depth) {
+            if (t[i] !== '{' || visited.has(i) || depth > 16) return;
+            visited.add(i);
+            for (let j of fields(i)) {
+                if (t[j] === '...') {
+                    let obj = resolve(j + 1);
+                    if (isDot(t[j + 2]) && t[obj] === '{') {
+                        const prop = Array.from(fields(obj)).find(k => t[k] === t[j + 3]);
+                        obj = prop === undefined ? -1 : resolve(t[prop + 1] === ':' ? prop + 2 : prop);
+                    }
+                    spread(obj, depth + 1);
+                    continue;
+                }
+                if (t[j] === 'async' && identifier(t[j + 1])) j++;
+                const key = at(j) ?? t[j];
+                const value = t[j + 1] === ':' ? j + 2 : j;
+                if (t[j + 1] === '(' || functions.has(t[value]) || body(resolve(value)) >= 0) methods.add(key);
+                else methods.delete(key);
+            }
+        }
+        spread(resolve(start), 0);
+        for (const name of methods) c.exposes.push(name);
+    }
+    function payload(i, after, container) {
+        const key = member(after);
+        if (key) read(container, key);
+        const variable = assigned(i);
+        if (variable === undefined || key || t[after] === '[') return;
+        if (t[variable] === '{') {
+            for (const field of fields(variable)) {
+                if (t[field] !== '...') read(container, at(field) ?? t[field]);
+            }
+        } else if (identifier(t[variable])) {
+            sources.set(t[variable], container);
+        }
+    }
+
+    for (let i = 0; i < t.length; i++) {
+        const name = t[i];
+        if (name.startsWith('__') && /^__[A-Z0-9_]+_DATA__$/.test(name) && globalAt(i) && t[i + 1] !== '=') {
+            read(name);
+            payload(t[i - 2] === ')' ? pair[i - 2] : i - 2, i + 1, name);
+        }
+        if (name === 'JSON' && t[i + 2] === 'parse' && t[i + 3] === '(') {
+            const close = pair[i + 3];
+            for (let j = i + 4; j < Math.min(close, i + 40); j++) {
+                if (t[j] !== 'textContent' || !isDot(t[j - 1])) continue;
+                const index = t[j - 2] === '!' ? j - 3 : j - 2;
+                const container = elements.get(index) ?? elements.get(t[index]);
+                if (!container) break;
+                if (!hasGuard(i, t[index])) read(container);
+                payload(i, close + 1, container);
+                break;
+            }
+        }
+        if (sources.has(name) && !isDot(t[i - 1]) && t[i + 1] !== '=') {
+            payload(i, i + 1, sources.get(name));
+        }
+        if (name === '__citrusViewer' && globalAt(i)) {
+            if (t[i + 1] === '=') expose(i + 2);
+            else {
+                let k = t[i + 1] === '!' ? i + 2 : i + 1;
+                if (isDot(t[k])) k++;
+                const method = t[k] === '[' ? at(k + 1) : t[k];
+                if (method && call(next(k)) >= 0) c.calls.push(method);
+            }
+        }
+        if (!isDot(t[i - 1]) || globalAt(i)) {
+            if (name === 'addEventListener' && t[i + 1] === '(' && at(i + 2) === 'message' && t[i + 3] === ',') listener(i + 4);
+            if (name === 'onmessage' && t[i + 1] === '=') listener(i + 2);
+        }
+        if (['postMessage', 'sendViewerCommand', 'postToViewer'].includes(name) && t[i + 1] === '(' && t[i - 1] !== 'function') {
+            const argument = resolve(i + 2);
+            let cmd = at(argument);
+            if (t[argument] === '{') {
+                for (const j of fields(argument)) {
+                    if (['cmd', 'command'].includes(at(j) ?? t[j])) cmd = at(resolve(t[j + 1] === ':' ? j + 2 : j));
+                }
+            }
+            if (name === 'postMessage' && t[i - 2] === 'contentWindow') {
+                send(cmd, frameAt(i - 4), t[i - 3] === '?.' || hasGuard(i, t[i - 4]));
+            } else {
+                const sender = senders.get(name);
+                send(cmd, sender?.iframeId, sender?.guarded);
+            }
+        }
+        if (attrSetters.has(name) && !isDot(t[i - 1]) && t[i + 1] === '(' && identifier(t[i + 2]) && t[i + 3] === ')') {
+            for (const val of allowlistedValues(i, t[i + 2])) {
+                for (const attrName of attrSetters.get(name)) create(attrName, val);
+            }
+        }
+        if (!isDot(t[i - 1])) continue;
+        if ((name === 'id' || name === 'className') && t[i + 1] === '=' && (nodes.has(t[i - 2]) || elements.has(i - 2))) {
+            create(name === 'id' ? 'id' : 'class', at(resolve(i + 2)));
+        }
+        if (name === 'setAttribute' && t[i + 1] === '(' && t[i + 3] === ',') {
+            create(at(i + 2), at(resolve(i + 4)));
+        }
+        if (name === 'dataset' && isDot(t[i + 1]) && identifier(t[i + 2]) && t[i + 3] === '=') {
+            create('data-' + t[i + 2].replace(/[A-Z]/g, letter => '-' + letter.toLowerCase()), at(resolve(i + 4)));
+        }
+        if ((name === 'innerHTML' || name === 'outerHTML') && ['=', '+='].includes(t[i + 1])) {
+            const start = i + 2;
+            if (aliases.has(t[start])) markup(literals.get(resolve(start)));
+            let stop = start;
+            // Include markup returned by map callbacks in the RHS, but stop
+            // before the next statement even in semicolon-free TypeScript.
+            while (stop < t.length && stop < start + 4096 && ![';', '}', 'const', 'let', 'var'].includes(t[stop])) {
+                if (stop > start && identifier(t[stop]) && !isDot(t[stop - 1]) && !['+', '?', ':'].includes(t[stop - 1])) break;
+                stop = next(stop);
+            }
+            for (let j = start; j < stop; j++) {
+                if (t[j] !== 'chunk"') { markup(literals.get(j)); continue; }
+                // Keep the static parts of a template tag together. Holes never supply a literal ID.
+                const pieces = [];
+                let k = j;
+                while (k < stop && t[k] === 'chunk"' && pair[k + 1] > k) {
+                    pieces.push(literals.get(k));
+                    k = pair[k + 1] + 1;
+                }
+                pieces.push(literals.get(k));
+                markup(pieces.join('~'));
+                if (k > j) j = k;
+            }
+        }
+        if (name === 'insertAdjacentHTML' && t[i + 3] === ',') markup(literals.get(resolve(i + 4)));
+    }
+}
+
+export function extractTsDomAndPayloadContracts(fileEntries) {
+    const c = { bindings: [], creates: [], styles: [], reads: [], sends: [], handles: [], exposes: [], calls: [],
+        targetedSends: [], guardedSends: [] };
+    const unguarded = new Set();
+    for (const { relPath, text, content } of fileEntries) {
+        const raw = text ?? content ?? '';
+        if (!/getElementById|querySelector|createElement|setAttribute|\.id\s*=|innerHTML|outerHTML|insertAdjacentHTML|data-|dataset|_DATA__|__citrusViewer|JSON|postMessage|sendViewerCommand|postToViewer|onmessage|addEventListener/.test(raw)) continue;
+        scan(raw, relPath, c, unguarded);
+    }
+    c.guardedSends = [...new Set(c.guardedSends)].filter(cmd => !unguarded.has(cmd));
+    return scrubSensitiveStrings(c);
+}

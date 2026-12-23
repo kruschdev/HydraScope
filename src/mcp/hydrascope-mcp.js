@@ -245,6 +245,22 @@ export const HYDRASCOPE_MCP_TOOLS = Object.freeze([
                     minimum: 1,
                     maximum: 4000,
                     description: 'Maximum files to compile (1 to 4000, default 120).'
+                },
+                watch: {
+                    type: 'boolean',
+                    description: 'Optional flag to attach a live debounced filesystem watcher after ingest.'
+                },
+                changedPaths: {
+                    type: 'array',
+                    items: { type: 'string' },
+                    description:
+                        'Optional workspace-relative paths to incrementally recompile against the active snapshot instead of rescanning the full directory.'
+                },
+                deletedPaths: {
+                    type: 'array',
+                    items: { type: 'string' },
+                    description:
+                        'Optional workspace-relative paths removed since the previous ingest.'
                 }
             },
             required: ['targetDir']
@@ -379,7 +395,18 @@ export function createHydraScopeMcp({ runtime, connect = false } = {}) {
                         }
                         ingestOpts = { maxFiles: parsed };
                     }
-                    const res = await runtime.ingestDirectory(targetDir, ingestOpts);
+                    if (Array.isArray(args.changedPaths) && args.changedPaths.length > 500) {
+                        return errorMcpResult(name, 'INVALID_ARGUMENTS', 'changedPaths cannot exceed 500 items.');
+                    }
+                    if (Array.isArray(args.deletedPaths) && args.deletedPaths.length > 500) {
+                        return errorMcpResult(name, 'INVALID_ARGUMENTS', 'deletedPaths cannot exceed 500 items.');
+                    }
+                    const res = await runtime.ingestDirectory(targetDir, {
+                        ...ingestOpts,
+                        watch: Boolean(args.watch),
+                        ...(Array.isArray(args.changedPaths) ? { changedPaths: args.changedPaths } : {}),
+                        ...(Array.isArray(args.deletedPaths) ? { deletedPaths: args.deletedPaths } : {})
+                    });
                     return res.ok
                         ? okMcpResult(name, res.summary, res.data)
                         : errorMcpResult(name, res.error?.code || 'INGEST_FAILED', res.error?.message || 'Ingest failed');

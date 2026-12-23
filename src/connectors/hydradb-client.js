@@ -1318,6 +1318,341 @@ export function createHydraOpenCypherClient(options = {}) {
         );
     }
 
+    /**
+     * Incrementally upsert changed nodes/edges and write HydraDB v0.4.0-compatible tombstone
+     * `MERGE` markers (`isCurrent: false`) for removed logical node IDs.
+     *
+     * @param {object} [delta={}]
+     * @param {Array<Record<string, any>>} [delta.upsertNodes=[]]
+     * @param {Array<Record<string, any>>} [delta.upsertEdges=[]]
+     * @param {string[]} [delta.removeNodeIds=[]]
+     * @param {Array<Record<string, any>>} [delta.removeNodes=[]]
+     * @param {string} [delta.namespace]
+     * @returns {Promise<ReturnType<typeof okEnvelope>>}
+     */
+    async function syncGraphDelta({
+        upsertNodes = [],
+        upsertEdges = [],
+        removeNodeIds = [],
+        removeNodes = [],
+        namespace: deltaNamespace,
+    } = {}) {
+        const safeUpsertNodes = Array.isArray(upsertNodes) ? upsertNodes : [];
+        const safeUpsertEdges = Array.isArray(upsertEdges) ? upsertEdges : [];
+        const precomputedRemovedIdByLogicalId = new Map();
+        const combinedRemoveIds = [];
+        for (const rawNode of Array.isArray(removeNodes) ? removeNodes : []) {
+            if (!rawNode || typeof rawNode !== 'object') continue;
+            const logicalId = String(rawNode.logicalId ?? rawNode.id ?? '').trim();
+            if (!logicalId) continue;
+            combinedRemoveIds.push(logicalId);
+            const effectiveNsForNode =
+                typeof deltaNamespace === 'string' && deltaNamespace.trim()
+                    ? deltaNamespace.trim()
+                    : safeNamespace;
+            const matchesNs = !rawNode.namespace || String(rawNode.namespace).trim() === effectiveNsForNode;
+            if (matchesNs) {
+                if (
+                    Number.isSafeInteger(rawNode.surrogateId) &&
+                    rawNode.surrogateId >= 1000 &&
+                    rawNode.surrogateId <= Number.MAX_SAFE_INTEGER
+                ) {
+                    precomputedRemovedIdByLogicalId.set(logicalId, rawNode.surrogateId);
+                } else if (
+                    Number.isSafeInteger(rawNode.vertexId) &&
+                    rawNode.vertexId >= 1000 &&
+                    rawNode.vertexId <= Number.MAX_SAFE_INTEGER
+                ) {
+                    precomputedRemovedIdByLogicalId.set(logicalId, rawNode.vertexId);
+                }
+            }
+        }
+        for (const id of Array.isArray(removeNodeIds) ? removeNodeIds : []) {
+            const clean = String(id || '').trim();
+            if (clean) combinedRemoveIds.push(clean);
+        }
+        const safeRemoveIds = [...new Set(combinedRemoveIds)];
+        const effectiveNamespace =
+            typeof deltaNamespace === 'string' && deltaNamespace.trim()
+                ? deltaNamespace.trim()
+                : safeNamespace;
+
+        const rootVertexId = surrogateVertexId(effectiveNamespace, 'workspace:root');
+        const vertexIdByLogicalId = new Map();
+        const nodeOps = [];
+        const nodeCypherSet = new Set();
+
+        for (const rawNode of safeUpsertNodes) {
+            if (!rawNode || typeof rawNode !== 'object') continue;
+            const logicalId = String(rawNode.logicalId ?? rawNode.id ?? '').trim();
+            if (!logicalId) continue;
+            const hasMatchingPrecomputedId =
+                (!rawNode.namespace || String(rawNode.namespace).trim() === effectiveNamespace) &&
+                effectiveNamespace === safeNamespace;
+            const vertexId =
+                hasMatchingPrecomputedId &&
+                Number.isSafeInteger(rawNode.surrogateId) &&
+                rawNode.surrogateId >= 1000 &&
+                rawNode.surrogateId <= Number.MAX_SAFE_INTEGER
+                    ? rawNode.surrogateId
+                    : hasMatchingPrecomputedId &&
+                        Number.isSafeInteger(rawNode.vertexId) &&
+                        rawNode.vertexId >= 1000 &&
+                        rawNode.vertexId <= Number.MAX_SAFE_INTEGER
+                      ? rawNode.vertexId
+                      : surrogateVertexId(effectiveNamespace, logicalId);
+            vertexIdByLogicalId.set(logicalId, vertexId);
+
+            const kind = String(rawNode.kind ?? rawNode.type ?? rawNode.label ?? 'Artifact').trim() || 'Artifact';
+            const title = String(rawNode.title ?? rawNode.name ?? logicalId).trim() || logicalId;
+            const nodePath = String(rawNode.path ?? rawNode.filePath ?? logicalId).trim() || logicalId;
+            const isCurrent =
+                typeof rawNode.isCurrent === 'boolean' ? rawNode.isCurrent : !rawNode.retiredAt;
+
+            const propEntries = [
+                'id: $id',
+                'namespace: $ns',
+                'logicalId: $logicalId',
+                'kind: $kind',
+                'title: $title',
+                'path: $path',
+                'isCurrent: $isCurrent',
+            ];
+            /** @type {Record<string, unknown>} */
+            const parameters = {
+                rootId: rootVertexId,
+                ns: effectiveNamespace,
+                id: vertexId,
+                logicalId,
+                kind,
+                title,
+                path: nodePath,
+                isCurrent,
+            };
+
+            const summaryText =
+                typeof rawNode.summary === 'string' && rawNode.summary.trim()
+                    ? rawNode.summary.trim()
+                    : '';
+            if (summaryText) {
+                propEntries.push('summary: $summary');
+                parameters.summary = summaryText;
+            }
+            const retiredAtText =
+                typeof rawNode.retiredAt === 'string' && rawNode.retiredAt.trim()
+                    ? rawNode.retiredAt.trim()
+                    : '';
+            if (retiredAtText) {
+                propEntries.push('retiredAt: $retiredAt');
+                parameters.retiredAt = retiredAtText;
+            }
+            const supersededByText =
+                typeof rawNode.supersededBy === 'string' && rawNode.supersededBy.trim()
+                    ? rawNode.supersededBy.trim()
+                    : '';
+            if (supersededByText) {
+                propEntries.push('supersededBy: $supersededBy');
+                parameters.supersededBy = supersededByText;
+            }
+
+            const statementCypher = `MERGE (root:WorkspaceRoot {id: $rootId, namespace: $ns})-[:CONTAINS]->(n:GraphNode {${propEntries.join(', ')}})`;
+            nodeCypherSet.add(statementCypher);
+            nodeOps.push({ cypher: statementCypher, parameters });
+        }
+
+        const edgeOps = [];
+        const distinctEdgeTypes = new Set();
+        for (const rawEdge of safeUpsertEdges) {
+            if (!rawEdge || typeof rawEdge !== 'object') continue;
+            const fromLogicalId = String(
+                rawEdge.fromLogicalId ?? rawEdge.from ?? rawEdge.source ?? ''
+            ).trim();
+            const toLogicalId = String(
+                rawEdge.toLogicalId ?? rawEdge.to ?? rawEdge.target ?? ''
+            ).trim();
+            const safeType = normalizeSafeEdgeType(
+                rawEdge.type ?? rawEdge.kind ?? rawEdge.relation ?? rawEdge.label
+            );
+            if (!fromLogicalId || !toLogicalId || !safeType) continue;
+            distinctEdgeTypes.add(safeType);
+
+            edgeOps.push({
+                cypher: `MERGE (a:GraphNode {id: $fromId, namespace: $ns, logicalId: $fromLogicalId})-[:${safeType}]->(b:GraphNode {id: $toId, namespace: $ns, logicalId: $toLogicalId})`,
+                parameters: {
+                    ns: effectiveNamespace,
+                    fromId:
+                        vertexIdByLogicalId.get(fromLogicalId) ??
+                        surrogateVertexId(effectiveNamespace, fromLogicalId),
+                    fromLogicalId,
+                    toId:
+                        vertexIdByLogicalId.get(toLogicalId) ??
+                        surrogateVertexId(effectiveNamespace, toLogicalId),
+                    toLogicalId,
+                },
+            });
+        }
+
+        // HydraDB v0.4.0 dialect uses standalone MERGE property maps (no trailing SET or DETACH DELETE).
+        const tombstoneCypher =
+            "MERGE (root:WorkspaceRoot {id: $rootId, namespace: $ns})-[:CONTAINS]->(n:GraphNode {id: $id, namespace: $ns, logicalId: $logicalId, kind: 'tombstone', title: $logicalId, path: $logicalId, isCurrent: false, retiredAt: $retiredAt})";
+        const retiredAtIso = new Date().toISOString();
+        const tombstoneOps = safeRemoveIds.map((logicalId) => ({
+            cypher: tombstoneCypher,
+            parameters: {
+                rootId: rootVertexId,
+                ns: effectiveNamespace,
+                id:
+                    precomputedRemovedIdByLogicalId.get(logicalId) ??
+                    vertexIdByLogicalId.get(logicalId) ??
+                    surrogateVertexId(effectiveNamespace, logicalId),
+                logicalId,
+                retiredAt: retiredAtIso,
+            },
+        }));
+
+        const cypherStatements = [
+            ...(nodeCypherSet.size > 0 ? [...nodeCypherSet] : []),
+            ...[...distinctEdgeTypes].map(
+                (t) =>
+                    `MERGE (a:GraphNode {id: $fromId, namespace: $ns, logicalId: $fromLogicalId})-[:${t}]->(b:GraphNode {id: $toId, namespace: $ns, logicalId: $toLogicalId})`
+            ),
+            ...(tombstoneOps.length > 0 ? [tombstoneCypher] : []),
+        ];
+
+        if (!isConfigured()) {
+            return okEnvelope(
+                TOOL_NAME,
+                'HydraDB unconfigured; delta retained in embedded_graph_fallback mode',
+                {
+                    liveSynced: false,
+                    mode: 'embedded_graph_fallback',
+                    graphId: safeGraphId,
+                    nodesUpserted: 0,
+                    edgesUpserted: 0,
+                    nodesTombstoned: 0,
+                    cypherStatements,
+                    lastBookmark,
+                    lastReadEpoch,
+                    latencyMs: 0,
+                }
+            );
+        }
+
+        const startedAt = performance.now();
+        const allOps = [
+            ...nodeOps.map((op) => ({ kind: 'node', op })),
+            ...edgeOps.map((op) => ({ kind: 'edge', op })),
+            ...tombstoneOps.map((op) => ({ kind: 'tombstone', op })),
+        ];
+
+        if (allOps.length === 0) {
+            return okEnvelope(TOOL_NAME, 'Empty delta; no HydraDB operations executed', {
+                liveSynced: true,
+                mode: 'hydradb_opencypher_live',
+                graphId: safeGraphId,
+                nodesUpserted: 0,
+                edgesUpserted: 0,
+                nodesTombstoned: 0,
+                cypherStatements,
+                lastBookmark,
+                lastReadEpoch,
+                latencyMs: Number((performance.now() - startedAt).toFixed(2)),
+            });
+        }
+
+        let nodesUpserted = 0;
+        let edgesUpserted = 0;
+        let nodesTombstoned = 0;
+        const recordKind = (kind) => {
+            if (kind === 'node') nodesUpserted += 1;
+            else if (kind === 'edge') edgesUpserted += 1;
+            else if (kind === 'tombstone') nodesTombstoned += 1;
+        };
+
+        const first = allOps[0];
+        const firstRes = await queryCypher(first.op.cypher, first.op.parameters);
+        if (!firstRes.ok) {
+            return okEnvelope(
+                TOOL_NAME,
+                'HydraDB delta probe failed; operating in embedded_graph_fallback mode',
+                {
+                    liveSynced: false,
+                    mode: 'embedded_graph_fallback',
+                    graphId: safeGraphId,
+                    nodesUpserted: 0,
+                    edgesUpserted: 0,
+                    nodesTombstoned: 0,
+                    cypherStatements,
+                    lastBookmark,
+                    lastReadEpoch,
+                    fallbackReason: /** @type {string} */ (
+                        scrubSensitiveStrings(firstRes.error?.message || 'Initial delta probe failed')
+                    ),
+                    latencyMs: Number((performance.now() - startedAt).toFixed(2)),
+                }
+            );
+        }
+        recordKind(first.kind);
+
+        let trippedError = null;
+        const remaining = allOps.slice(1);
+        for (let i = 0; i < remaining.length; i += DEFAULT_SYNC_CONCURRENCY) {
+            const chunk = remaining.slice(i, i + DEFAULT_SYNC_CONCURRENCY);
+            const results = await Promise.all(
+                chunk.map((item) => queryCypher(item.op.cypher, item.op.parameters))
+            );
+            for (let j = 0; j < results.length; j++) {
+                const res = results[j];
+                if (res.ok) {
+                    recordKind(chunk[j].kind);
+                } else if (!trippedError && isTransportTripError(res.error?.code)) {
+                    trippedError = res.error;
+                }
+            }
+            if (trippedError) break;
+        }
+
+        const latencyMs = Number((performance.now() - startedAt).toFixed(2));
+        if (trippedError) {
+            return okEnvelope(
+                TOOL_NAME,
+                'HydraDB connection interrupted mid-delta; switched to embedded_graph_fallback',
+                {
+                    liveSynced: false,
+                    mode: 'embedded_graph_fallback',
+                    graphId: safeGraphId,
+                    nodesUpserted,
+                    edgesUpserted,
+                    nodesTombstoned,
+                    cypherStatements,
+                    lastBookmark,
+                    lastReadEpoch,
+                    fallbackReason: /** @type {string} */ (
+                        scrubSensitiveStrings(trippedError.message || 'Transport interrupted')
+                    ),
+                    latencyMs,
+                }
+            );
+        }
+
+        return okEnvelope(
+            TOOL_NAME,
+            `Synced delta to HydraDB (${nodesUpserted} upserted, ${edgesUpserted} edges, ${nodesTombstoned} tombstoned)`,
+            {
+                liveSynced: true,
+                mode: 'hydradb_opencypher_live',
+                graphId: safeGraphId,
+                nodesUpserted,
+                edgesUpserted,
+                nodesTombstoned,
+                cypherStatements,
+                lastBookmark,
+                lastReadEpoch,
+                latencyMs,
+            }
+        );
+    }
+
     return {
         namespace: safeNamespace,
         graphId: safeGraphId,
@@ -1326,6 +1661,7 @@ export function createHydraOpenCypherClient(options = {}) {
         healthz,
         queryCypher,
         syncGraphSnapshot,
+        syncGraphDelta,
         traverseMultiHop,
     };
 }
