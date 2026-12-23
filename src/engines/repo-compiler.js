@@ -6,6 +6,9 @@
  */
 
 import fs from 'node:fs';
+import { scanTypeScript } from './typescript.js';
+import { createTypeScriptResolver } from './typescript-resolution.js';
+import { scanPython, createPythonResolver } from './python.js';
 import path from 'node:path';
 import { okEnvelope, errorEnvelope } from '@krusch/toolkit/http';
 import { FORBIDDEN_OBJECT_KEYS, scrubSensitiveText } from '../utils/scrubber.js';
@@ -19,6 +22,69 @@ try {
 
 const TOOL_NAME = 'hydrascope.compile_dir';
 const MAX_FILE_BYTES = 131072; // 128 KiB
+
+
+// Configuration is compiler input only. Never follow a user-provided path to disk.
+const MAX_METADATA_FILES = 1024;
+const MAX_METADATA_BYTES = 16 * 1024 * 1024;
+const METADATA_NAME = /^(?:[jt]sconfig[^/]*\.json|package\.json|pyproject\.toml)$/i;
+const JS_SOURCE = /\.[cm]?[jt]sx?$/i;
+const PY_SOURCE = /\.pyi?$/i;
+
+function readCompilerMetadata(dir, root, entries, budget) {
+    const { metadata } = budget;
+    for (const entry of entries) {
+        if (budget.files >= MAX_METADATA_FILES || budget.bytes >= MAX_METADATA_BYTES) break;
+        if (!entry.isFile() || !METADATA_NAME.test(entry.name)) continue;
+        budget.files++;
+        const name = path.join(dir, entry.name);
+        let fd;
+        try {
+            fd = fs.openSync(name, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+            const stat = fs.fstatSync(fd);
+            if (!stat.isFile() || stat.size > MAX_FILE_BYTES) continue;
+            budget.bytes += stat.size;
+            if (budget.bytes > MAX_METADATA_BYTES) break;
+            const key = path.relative(root, name).split(path.sep).join('/');
+            metadata.set(key, entry.name.toLowerCase() === 'pyproject.toml' ? '' : fs.readFileSync(fd, 'utf8'));
+        } catch {
+            // Optional unreadable config cannot prevent compilation.
+        } finally {
+            if (fd !== undefined) fs.closeSync(fd);
+        }
+    }
+}
+
+// Only inspect ancestor manifests after locating the nearest actual repository.
+// Never follow a gitdir pointer, symlink, extends or references path.
+function readWorkspaceScope(root, budget, boundary) {
+    const ancestors = [];
+    let dir = root;
+    for (let depth = 0; depth <= 8; depth++) {
+        const parent = path.dirname(dir);
+        if (dir === parent) break;
+        try {
+            const git = fs.lstatSync(path.join(dir, '.git'), { throwIfNoEntry: false });
+            if (git) {
+                if (!git.isDirectory() && !git.isFile()) break;
+                for (const ancestor of ancestors) {
+                    try {
+                        readCompilerMetadata(ancestor, root, fs.readdirSync(ancestor, { withFileTypes: true }), budget);
+                    } catch {
+                        // Tolerate unreadable ancestor directories (e.g. 0711).
+                    }
+                }
+                return path.relative(dir, root).split(path.sep).join('/');
+            }
+        } catch {
+            break;
+        }
+        if (dir === boundary) break;
+        ancestors.push(parent);
+        dir = parent;
+    }
+    return '';
+}
 
 const SKIPPED_DIRS = new Set([
     '.git',
@@ -34,7 +100,6 @@ const SKIPPED_DIRS = new Set([
     'venv',
     'vendor',
     'logs',
-    'data',
 ]);
 
 const CODE_EXTENSIONS = new Set([
@@ -42,9 +107,13 @@ const CODE_EXTENSIONS = new Set([
     '.mjs',
     '.cjs',
     '.ts',
+    '.mts',
+    '.cts',
+    '.d.ts',
     '.tsx',
     '.jsx',
     '.py',
+    '.pyi',
     '.php',
     '.java',
     '.cs',
@@ -52,23 +121,906 @@ const CODE_EXTENSIONS = new Set([
     '.rb',
     '.rs',
     '.kt',
+    '.kts',
     '.yaml',
     '.yml',
 ]);
-const MARKDOWN_EXTENSIONS = new Set(['.md', '.mdx']);
-const ENV_TEMPLATE_NAMES = new Set(['.env.example', '.env.sample', '.env.template']);
-const SKIPPED_FILENAMES = new Set(['pnpm-lock.yaml', 'yarn.lock', 'docker-compose.override.yml']);
-
-const CODE_PROBE_EXTS = [
-    '',
+const SOURCE_CODE_EXTENSIONS = new Set([
+    '.kt',
+    '.kts',
+    '.java',
     '.ts',
+    '.mts',
+    '.cts',
+    '.d.ts',
     '.tsx',
     '.js',
     '.jsx',
     '.mjs',
     '.cjs',
     '.py',
+    '.pyi',
+    '.go',
+    '.rs',
+    '.cs',
+    '.rb',
+    '.php',
+]);
+const MARKDOWN_EXTENSIONS = new Set(['.md', '.mdx']);
+const ENV_TEMPLATE_NAMES = new Set(['.env.example', '.env.sample', '.env.template']);
+const SKIPPED_FILENAMES = new Set(['pnpm-lock.yaml', 'yarn.lock', 'docker-compose.override.yml']);
+
+const KOTLIN_KEYWORD_BLOCKLIST = new Set([
+    'class', 'interface', 'object', 'enum', 'data', 'sealed', 'value', 'inline',
+    'inner', 'annotation', 'abstract', 'open', 'final', 'companion', 'constructor',
+    'init', 'where', 'get', 'set', 'private', 'public', 'internal', 'protected',
+    'override', 'suspend', 'infix', 'operator', 'tailrec', 'external', 'expect',
+    'actual', 'fun', 'val', 'var', 'const', 'lateinit', 'by', 'import', 'package',
+    'typealias', 'return', 'throw', 'when', 'if', 'else', 'for', 'while', 'try',
+    'break', 'continue', 'do', 'super', 'this', 'typeof',
+    'catch', 'finally', 'true', 'false', 'null', 'in', 'is', 'as', 'out',
+]);
+
+const KOTLIN_BOILERPLATE_SYMBOLS = new Set([
+    'main', 'toString', 'equals', 'hashCode', 'copy', 'invoke', 'get', 'set',
+    'id', 'of', 'from', 'empty', 'default', 'create', 'update', 'delete', 'list',
+    'find', 'save', 'build', 'validate', 'parse', 'format', 'apply', 'run',
+    'start', 'stop', 'close', 'init', 'value', 'name', 'type', 'status', 'size',
+    'count', 'items', 'data', 'result', 'error', 'config', 'module',
+]);
+
+const KOTLIN_SOURCE_ROOT_RE = /(?:^|\/)(?:src\/[^/]+\/(?:kotlin|java)|kotlin|java|com|org)\//;
+
+/**
+ * Determine whether a file path refers to Kotlin source code (`.kt` or `.kts`).
+ *
+ * @param {string} filePath
+ * @returns {boolean}
+ */
+function isKotlinPath(filePath) {
+    const ext = path.posix.extname(String(filePath || '')).toLowerCase();
+    return ext === '.kt' || ext === '.kts';
+}
+
+/**
+ * Decide whether a directory named `data` should be skipped (runtime DB/artifact folder)
+ * or traversed (source package like `com/tradesview/data` or `:data` Gradle submodule).
+ *
+ * @param {string} absDirPath
+ * @param {string} [relDirPath='']
+ * @returns {boolean}
+ */
+const DATA_BUILD_MANIFESTS = new Set([
+    'build.gradle',
+    'build.gradle.kts',
+    'package.json',
+    'pyproject.toml',
+    'tsconfig.json',
+]);
+
+function shouldSkipDataDirectory(absDirPath, relDirPath = '') {
+    const posixRel = String(relDirPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (posixRel && KOTLIN_SOURCE_ROOT_RE.test(posixRel)) {
+        return false;
+    }
+    let scanned = 0;
+    const queue = [{ dir: absDirPath, depth: 0 }];
+    while (queue.length > 0 && scanned < 200) {
+        const { dir, depth } = queue.shift();
+        let entries;
+        try {
+            entries = fs.readdirSync(dir, { withFileTypes: true });
+        } catch {
+            continue;
+        }
+        entries.sort((a, b) => a.name.localeCompare(b.name));
+        for (const entry of entries) {
+            if (scanned >= 200) break;
+            scanned += 1;
+            if (entry.isSymbolicLink()) continue;
+            if (entry.isFile()) {
+                if (DATA_BUILD_MANIFESTS.has(entry.name)) {
+                    return false;
+                }
+                const ext = path.extname(entry.name.toLowerCase());
+                if (SOURCE_CODE_EXTENSIONS.has(ext)) {
+                    return false;
+                }
+            } else if (
+                entry.isDirectory() &&
+                depth < 12 &&
+                !SKIPPED_DIRS.has(entry.name) &&
+                !entry.name.startsWith('.')
+            ) {
+                const childAbs = path.join(dir, entry.name);
+                const childRel = path.posix.join(posixRel, path.relative(absDirPath, childAbs).split(path.sep).join('/'));
+                if (KOTLIN_SOURCE_ROOT_RE.test(`${childRel}/`)) {
+                    return false;
+                }
+                const nextItem = { dir: childAbs, depth: depth + 1 };
+                if (entry.name === 'src' || entry.name === 'main' || entry.name === 'kotlin' || entry.name === 'java') {
+                    queue.unshift(nextItem);
+                } else {
+                    queue.push(nextItem);
+                }
+            }
+        }
+    }
+    return true;
+}
+
+/**
+ * Strip Kotlin line comments, nested block comments, and string/char literal text
+ * while keeping interpolation expressions (`${...}` and `$ident`), newlines, and
+ * backticked identifiers safe from quote/comment desynchronization.
+ *
+ * @param {string} src
+ * @returns {string}
+ */
+function stripKotlinCommentsAndStrings(src) {
+    const text = String(src || '').replace(/\r\n?/g, '\n');
+    const out = [];
+    const len = text.length;
+    const stack = [];
+    let i = 0;
+    let blockDepth = 0;
+    let lineHasToken = false;
+    let canStartHeader = true;
+    let fileAnnoPhase = 0; // 0: none, 1: after @file:, 2: inside @file:[...], 3: after @file:Name
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    let braceDepth = 0;
+    let inHeaderLine = false;
+    const pushNewline = () => {
+        lineHasToken = false;
+        canStartHeader = parenDepth === 0 && bracketDepth === 0 && braceDepth === 0;
+        if (fileAnnoPhase !== 2) fileAnnoPhase = 0;
+        inHeaderLine = false;
+        out.push('\n');
+    };
+
+    while (i < len) {
+        const ch = text[i];
+        const next = text[i + 1];
+        const top = stack.length > 0 ? stack[stack.length - 1] : null;
+
+        // Inside a regular or triple-quoted string literal (outside `${...}`)
+        if (top && (top.type === 'line' || top.type === 'raw')) {
+            if (ch === '$' && next === '{') {
+                stack.push({ type: 'interp', depth: 1 });
+                out.push('  ');
+                i += 2;
+                continue;
+            }
+            if (ch === '$' && /[A-Za-z_]/.test(next || '')) {
+                out.push(' ');
+                i += 1;
+                while (i < len && /[A-Za-z0-9_]/.test(text[i])) {
+                    out.push(text[i]);
+                    i += 1;
+                }
+                continue;
+            }
+            if (top.type === 'raw') {
+                if (ch === '"' && next === '"' && text[i + 2] === '"') {
+                    while (i + 3 < len && text[i + 3] === '"') {
+                        out.push(' ');
+                        i += 1;
+                    }
+                    stack.pop();
+                    out.push('   ');
+                    i += 3;
+                    continue;
+                }
+                if (ch === '\n') pushNewline();
+                else out.push(' ');
+                i += 1;
+                continue;
+            }
+            // top.type === 'line'
+            if (ch === '\\' && i + 1 < len) {
+                if (next === '\n') {
+                    stack.pop();
+                    out.push(' ');
+                    pushNewline();
+                } else {
+                    out.push(' ', ' ');
+                }
+                i += 2;
+                continue;
+            }
+            if (ch === '"') {
+                stack.pop();
+                out.push(' ');
+                i += 1;
+                continue;
+            }
+            if (ch === '\n') {
+                stack.pop();
+                pushNewline();
+                i += 1;
+                continue;
+            }
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+
+        if (blockDepth > 0) {
+            if (ch === '/' && next === '*') {
+                blockDepth += 1;
+                out.push('  ');
+                i += 2;
+            } else if (ch === '*' && next === '/') {
+                blockDepth -= 1;
+                out.push('  ');
+                i += 2;
+            } else if (ch === '\n') {
+                pushNewline();
+                i += 1;
+            } else {
+                out.push(' ');
+                i += 1;
+            }
+            continue;
+        }
+
+        // Line comment
+        if (ch === '/' && next === '/') {
+            while (i < len && text[i] !== '\n') {
+                out.push(' ');
+                i += 1;
+            }
+            continue;
+        }
+
+        // Nested block comment start
+        if (ch === '/' && next === '*') {
+            blockDepth = 1;
+            out.push('  ');
+            i += 2;
+            continue;
+        }
+
+        // Backticked identifier: preserve single-token names (e.g. `` `in` ``) and
+        // package/import header segments while blanking multi-word JUnit/Kotest titles
+        // and backticked body expressions (even when adjacent to `.`).
+        if (ch === '`') {
+            lineHasToken = true;
+            const start = i + 1;
+            let end = start;
+            while (end < len && text[end] !== '`' && text[end] !== '\n') {
+                end += 1;
+            }
+            const rawInner = text.slice(start, end);
+            const hasClose = end < len && text[end] === '`';
+            if (hasClose && inHeaderLine) {
+                out.push('`', rawInner, '`');
+            } else if (hasClose && /^[A-Za-z_]\w*$/.test(rawInner)) {
+                if (KOTLIN_KEYWORD_BLOCKLIST.has(rawInner)) {
+                    out.push('`', rawInner, '`');
+                } else {
+                    out.push(' ', rawInner, ' ');
+                }
+            } else {
+                out.push(' ', ' '.repeat(rawInner.length));
+                if (hasClose) out.push(' ');
+            }
+            i = hasClose ? end + 1 : end;
+            continue;
+        }
+
+        if (ch === '\n') {
+            pushNewline();
+            i += 1;
+            continue;
+        }
+        if (ch === ';' && stack.length === 0) {
+            lineHasToken = false;
+            if (parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+                canStartHeader = true;
+                fileAnnoPhase = 0;
+            }
+            inHeaderLine = false;
+            out.push(';');
+            i += 1;
+            continue;
+        }
+        if (stack.length === 0 && canStartHeader && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0 && text.startsWith('@file:', i)) {
+            fileAnnoPhase = 1;
+            lineHasToken = true;
+            out.push('@file:');
+            i += 6;
+            continue;
+        }
+        if (stack.length === 0 && /[A-Za-z_]/.test(ch)) {
+            const ws = i;
+            while (i < len && /\w/.test(text[i])) i += 1;
+            const word = text.slice(ws, i);
+            if (fileAnnoPhase === 1) {
+                fileAnnoPhase = 3;
+            } else {
+                if (fileAnnoPhase === 3 && parenDepth === 0 && bracketDepth === 0) {
+                    fileAnnoPhase = 0;
+                }
+                if (canStartHeader && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0 && (word === 'package' || word === 'import')) {
+                    inHeaderLine = true;
+                    canStartHeader = false;
+                } else if (fileAnnoPhase === 0 && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+                    canStartHeader = false;
+                }
+            }
+            lineHasToken = true;
+            out.push(word);
+            continue;
+        }
+        if (stack.length === 0) {
+            if (ch === '(') {
+                parenDepth += 1;
+            } else if (ch === ')') {
+                parenDepth = Math.max(0, parenDepth - 1);
+                if (fileAnnoPhase === 3 && parenDepth === 0) fileAnnoPhase = 0;
+            } else if (ch === '[') {
+                bracketDepth += 1;
+                if (fileAnnoPhase === 1) fileAnnoPhase = 2;
+            } else if (ch === ']') {
+                bracketDepth = Math.max(0, bracketDepth - 1);
+                if (fileAnnoPhase === 2 && bracketDepth === 0) fileAnnoPhase = 0;
+            } else if (ch === '{') {
+                braceDepth += 1;
+                canStartHeader = false;
+                fileAnnoPhase = 0;
+            } else if (ch === '}') {
+                braceDepth = Math.max(0, braceDepth - 1);
+            } else if (ch !== ' ' && ch !== '\t' && ch !== '\r' && ch !== '.' && ch !== ':' && fileAnnoPhase === 0 && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+                canStartHeader = false;
+            }
+        }
+        if (stack.length === 0 && ch !== ' ' && ch !== '\t' && ch !== '\r') {
+            lineHasToken = true;
+        }
+
+        // Triple-quoted raw string
+        if (ch === '"' && next === '"' && text[i + 2] === '"') {
+            stack.push({ type: 'raw' });
+            out.push('   ');
+            i += 3;
+            continue;
+        }
+
+        // Regular double-quoted string
+        if (ch === '"') {
+            stack.push({ type: 'line' });
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+
+        // Single-quoted char literal
+        if (ch === "'") {
+            out.push(' ');
+            i += 1;
+            while (i < len) {
+                if (text[i] === '\\' && i + 1 < len) {
+                    if (text[i + 1] === '\n') {
+                        out.push(' ');
+                        pushNewline();
+                        i += 2;
+                        break;
+                    }
+                    out.push(' ', ' ');
+                    i += 2;
+                    continue;
+                }
+                if (text[i] === "'") {
+                    out.push(' ');
+                    i += 1;
+                    break;
+                }
+                if (text[i] === '\n') {
+                    pushNewline();
+                    i += 1;
+                    break;
+                }
+                out.push(' ');
+                i += 1;
+            }
+            continue;
+        }
+
+        // Interpolation brace tracking
+        if (top && top.type === 'interp') {
+            if (ch === '{') {
+                top.depth += 1;
+            } else if (ch === '}') {
+                top.depth -= 1;
+                if (top.depth === 0) {
+                    stack.pop();
+                    out.push(' ');
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+
+        out.push(ch);
+        i += 1;
+    }
+
+    return out.join('');
+}
+
+/**
+ * Strip line and block comments while preserving string literals verbatim (for env-var scanning).
+ *
+ * @param {string} src
+ * @param {boolean} [nestedBlockComments=false]
+ * @returns {string}
+ */
+function stripCommentsPreservingStrings(src, nestedBlockComments = false) {
+    const text = String(src || '').replace(/\r\n?/g, '\n');
+    const out = [];
+    const len = text.length;
+    const stack = [];
+    let i = 0;
+    let blockDepth = 0;
+
+    while (i < len) {
+        const ch = text[i];
+        const next = text[i + 1];
+        const top = stack.length > 0 ? stack[stack.length - 1] : null;
+
+        if (blockDepth > 0) {
+            if (nestedBlockComments && ch === '/' && next === '*') {
+                blockDepth += 1;
+                out.push('  ');
+                i += 2;
+            } else if (ch === '*' && next === '/') {
+                blockDepth -= 1;
+                out.push('  ');
+                i += 2;
+            } else {
+                out.push(ch === '\n' ? '\n' : ' ');
+                i += 1;
+            }
+            continue;
+        }
+
+        if (top && (top.type === 'line' || top.type === 'raw' || top.type === 'single')) {
+            if (nestedBlockComments && (top.type === 'line' || top.type === 'raw') && ch === '$' && next === '{') {
+                stack.push({ type: 'interp', depth: 1 });
+                out.push('${');
+                i += 2;
+                continue;
+            }
+            if (top.type === 'raw') {
+                if (ch === '"' && next === '"' && text[i + 2] === '"') {
+                    while (i + 3 < len && text[i + 3] === '"') {
+                        out.push('"');
+                        i += 1;
+                    }
+                    stack.pop();
+                    out.push('"""');
+                    i += 3;
+                    continue;
+                }
+                out.push(ch);
+                i += 1;
+                continue;
+            }
+            if (ch === '\\' && i + 1 < len) {
+                out.push(ch, next);
+                if (nestedBlockComments && next === '\n') {
+                    stack.pop();
+                }
+                i += 2;
+                continue;
+            }
+            out.push(ch);
+            if ((top.type === 'line' && ch === '"') || (top.type === 'single' && ch === "'") || ch === '\n') {
+                stack.pop();
+            }
+            i += 1;
+            continue;
+        }
+
+        if (ch === '/' && next === '/') {
+            while (i < len && text[i] !== '\n') {
+                out.push(' ');
+                i += 1;
+            }
+            continue;
+        }
+        if (ch === '/' && next === '*') {
+            blockDepth = 1;
+            out.push('  ');
+            i += 2;
+            continue;
+        }
+        if (nestedBlockComments && ch === '`') {
+            out.push('`');
+            i += 1;
+            while (i < len && text[i] !== '`' && text[i] !== '\n') {
+                out.push(text[i]);
+                i += 1;
+            }
+            if (i < len && text[i] === '`') {
+                out.push('`');
+                i += 1;
+            }
+            continue;
+        }
+        if (ch === '"' && next === '"' && text[i + 2] === '"') {
+            stack.push({ type: 'raw' });
+            out.push('"""');
+            i += 3;
+            continue;
+        }
+        if (ch === '"') {
+            stack.push({ type: 'line' });
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if (ch === "'") {
+            stack.push({ type: 'single' });
+            out.push("'");
+            i += 1;
+            continue;
+        }
+        if (top && top.type === 'interp') {
+            if (ch === '{') {
+                top.depth += 1;
+            } else if (ch === '}') {
+                top.depth -= 1;
+                if (top.depth === 0) {
+                    stack.pop();
+                }
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+
+    return out.join('');
+}
+
+/**
+ * Run Tree-sitter analysis once if the WASM runtime is loaded.
+ *
+ * @param {string} content
+ * @param {string} filePath
+ * @returns {object|null}
+ */
+function runTreeSitterIfReady(content, filePath) {
+    if (!toolkitTreeSitter?.isTreeSitterReady?.()) return null;
+    const tsRes = toolkitTreeSitter.analyzeFileWithTreeSitter(content, filePath);
+    if (tsRes?.ok && tsRes.data?.supported) {
+        return tsRes.data;
+    }
+    return null;
+}
+
+/**
+ * Extract the Kotlin package declaration using Tree-sitter when ready or regex fallback.
+ *
+ * @param {string} content
+ * @param {string} filePath
+ * @param {object|null} [tsData]
+ * @param {string} [strippedOverride]
+ * @returns {string}
+ */
+function splitKotlinSegments(raw) {
+    const segs = [];
+    const re = /`([^`\r\n]+)`|([A-Za-z_]\w*|\*)/g;
+    let m;
+    while ((m = re.exec(String(raw || ''))) !== null) {
+        segs.push(m[1] !== undefined ? m[1] : m[2]);
+    }
+    return segs;
+}
+
+function normalizeKotlinQualifiedName(raw) {
+    const segs = splitKotlinSegments(raw);
+    if (!segs.length) return '';
+    return segs.map((s) => (s === '*' || /^[A-Za-z_]\w*$/.test(s) ? s : `\`${s}\``)).join('.');
+}
+
+const KT_ANNO_PAREN = '\\((?:[^()\\r\\n]|\\((?:[^()\\r\\n]|\\([^()\\r\\n]{0,60}\\)){0,60}\\)){0,120}\\)';
+const KT_ANNO_GEN = '(?:<[^<>\\r\\n]{1,120}>)?';
+const KT_FILE_ANNO_PREFIX = `(?:[ \\t]*@file:(?:[A-Za-z_][\\w.:]*${KT_ANNO_GEN}(?:${KT_ANNO_PAREN})?|\\[[^\\]\\r\\n]*\\]))*`;
+const KT_PKG_RE = new RegExp(
+    '`[^`\\r\\n]*`|(?:^|;)' + KT_FILE_ANNO_PREFIX + '[ \\t]*package(?:[ \\t]+|(?=`))((?:[A-Za-z_]\\w*|`[^`\\r\\n]+`)(?:\\.(?:[A-Za-z_]\\w*|`[^`\\r\\n]+`))*)',
+    'gm'
+);
+const KT_HEADER_STRIP_RE = new RegExp(
+    `(?:^|;)${KT_FILE_ANNO_PREFIX}[ \\t]*(?:package|import)(?:[ \\t]+|(?=\`))(?:\`[^\`\\r\\n]*\`|[^\\r\\n;\`])*`,
+    'gm'
+);
+
+function extractKotlinPackage(_content, _filePath = '', _tsData = undefined, strippedOverride = undefined) {
+    // Parse Kotlin package solely from the lossless stripped source so WASM whitespace stripping
+    // cannot collapse backticked segments containing spaces (e.g. ``com.`my pkg` ``).
+    const stripped = strippedOverride !== undefined ? strippedOverride : stripKotlinCommentsAndStrings(_content);
+    KT_PKG_RE.lastIndex = 0;
+    let pm;
+    while ((pm = KT_PKG_RE.exec(stripped)) !== null) {
+        if (pm[1]) return normalizeKotlinQualifiedName(pm[1]);
+    }
+    return '';
+}
+
+const KT_MODIFIER_LINE_RE = new RegExp(
+    `^(?:(?:@(?:[A-Za-z_]+:)?\\[(?:[A-Za-z_][\\w.:]*${KT_ANNO_GEN}(?:${KT_ANNO_PAREN})?[ \\t]*)+\\]|@[A-Za-z_][\\w.:]*${KT_ANNO_GEN}(?:${KT_ANNO_PAREN}|(?![\\w.:<]))|(?:public|internal|private|protected|open|abstract|final|sealed|data|value|enum|inner|annotation|expect|actual|override|inline|infix|operator|suspend|tailrec|external|const|lateinit)\\b)[ \\t]*)+$`
+);
+const KT_PRIVATE_MOD_RE = /(?<![@.\w:])private\b/;
+
+function createKotlinLineScopeInspector(stripped) {
+    let cursor = 0;
+    let lineStart = 0;
+    let lastSemi = -1;
+    let braceDepth = 0;
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    let stmtHasPrivate = false;
+    let cachedLookbackLineStart = -1;
+    let cachedPrevLinesPrivate = false;
+
+    return (matchIndex) => {
+        if (matchIndex < cursor) {
+            // Reset only if a caller scans out of order.
+            cursor = 0;
+            lineStart = 0;
+            lastSemi = -1;
+            braceDepth = 0;
+            parenDepth = 0;
+            bracketDepth = 0;
+            stmtHasPrivate = false;
+            cachedLookbackLineStart = -1;
+            cachedPrevLinesPrivate = false;
+        }
+        while (cursor < matchIndex) {
+            const ch = stripped[cursor];
+            if (ch === '\n') {
+                lineStart = cursor + 1;
+                lastSemi = -1;
+                if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+                    stmtHasPrivate = false;
+                }
+            } else if (ch === '{') {
+                braceDepth += 1;
+            } else if (ch === '}') {
+                const wasDepthOne = braceDepth === 1 && parenDepth === 0 && bracketDepth === 0;
+                braceDepth = Math.max(0, braceDepth - 1);
+                if (wasDepthOne) {
+                    lastSemi = cursor;
+                    stmtHasPrivate = false;
+                }
+            } else if (ch === '(') {
+                parenDepth += 1;
+            } else if (ch === ')') {
+                parenDepth = Math.max(0, parenDepth - 1);
+            } else if (ch === '[') {
+                bracketDepth += 1;
+            } else if (ch === ']') {
+                bracketDepth = Math.max(0, bracketDepth - 1);
+            } else if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+                if (ch === ';') {
+                    lastSemi = cursor;
+                    stmtHasPrivate = false;
+                } else if (
+                    !stmtHasPrivate &&
+                    ch === 'p' &&
+                    stripped.startsWith('private', cursor) &&
+                    (cursor === 0 || !/[@.\w:]/.test(stripped[cursor - 1])) &&
+                    !/\w/.test(stripped[cursor + 7] || '')
+                ) {
+                    stmtHasPrivate = true;
+                }
+            }
+            cursor += 1;
+        }
+        const isTopLevel = braceDepth === 0 && parenDepth === 0 && bracketDepth === 0;
+        if (!isTopLevel) {
+            return { isTopLevel: false, isPrivate: false };
+        }
+        const hasSemi = lastSemi >= lineStart;
+        let isPrivate = stmtHasPrivate;
+        if (!isPrivate && !hasSemi) {
+            if (cachedLookbackLineStart !== lineStart) {
+                cachedLookbackLineStart = lineStart;
+                cachedPrevLinesPrivate = false;
+                // Check preceding modifier/annotation lines attached to this declaration (once per line).
+                let back = lineStart - 1;
+                let checked = 0;
+                let blanks = 0;
+                while (back > 0 && checked < 6 && blanks < 16) {
+                    const prevEnd = stripped[back] === '\n' ? back : back + 1;
+                    const prevStart = stripped.lastIndexOf('\n', prevEnd - 1) + 1;
+                    const prevLine = stripped.slice(prevStart, prevEnd).trim();
+                    if (!prevLine) {
+                        blanks += 1;
+                        back = prevStart - 1;
+                        continue;
+                    }
+                    if (KT_MODIFIER_LINE_RE.test(prevLine)) {
+                        if (KT_PRIVATE_MOD_RE.test(prevLine)) {
+                            cachedPrevLinesPrivate = true;
+                            break;
+                        }
+                        back = prevStart - 1;
+                        checked += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            isPrivate = cachedPrevLinesPrivate;
+        }
+        return { isTopLevel: true, isPrivate };
+    };
+}
+
+/**
+ * Extract Kotlin symbols separated into `allSymbols`, public top-level `typeSymbols`,
+ * public `topLevelSymbols`, and `ownTopLevelSymbols` (including private top-level declarations
+ * so same-package matching can subtract a file's own declarations).
+ *
+ * @param {string} content
+ * @param {string} filePath
+ * @param {object|null} [tsData]
+ * @param {string} [strippedOverride]
+ * @returns {{ allSymbols: string[], typeSymbols: string[], topLevelSymbols: string[], ownTopLevelSymbols: string[] }}
+ */
+function extractKotlinSymbolsDetailed(content, filePath = '', tsData = undefined, strippedOverride = undefined) {
+    const rawStripped = strippedOverride !== undefined ? strippedOverride : stripKotlinCommentsAndStrings(content);
+    const stripped = rawStripped.includes('`')
+        ? rawStripped.replace(/`[^`\r\n]*`/g, (m) => ' '.repeat(m.length))
+        : rawStripped;
+    const allSymbols = [];
+    const typeSymbols = [];
+    const topLevelSymbols = [];
+    const ownTopLevelSymbols = [];
+    const privateTopLevelSet = new Set();
+
+    const isValidSym = (name) => Boolean(name && /^[A-Za-z_]\w*$/.test(name) && !KOTLIN_KEYWORD_BLOCKLIST.has(name));
+
+    const inspectTypeScope = createKotlinLineScopeInspector(stripped);
+    const typeRe = /(?<!::)(?<!`)\b(?:class|interface|object)[ \t]+([A-Za-z_]\w*)\b/g;
+    let m;
+    while ((m = typeRe.exec(stripped)) !== null) {
+        const name = m[1];
+        if (!isValidSym(name)) continue;
+        allSymbols.push(name);
+        const { isTopLevel, isPrivate } = inspectTypeScope(m.index);
+        if (isTopLevel) {
+            ownTopLevelSymbols.push(name);
+            if (isPrivate) {
+                privateTopLevelSet.add(name);
+            } else {
+                typeSymbols.push(name);
+            }
+        }
+    }
+
+    const inspectAliasScope = createKotlinLineScopeInspector(stripped);
+    const typealiasRe = /\btypealias[ \t]+([A-Za-z_]\w*)\b/g;
+    while ((m = typealiasRe.exec(stripped)) !== null) {
+        const name = m[1];
+        if (!isValidSym(name)) continue;
+        allSymbols.push(name);
+        const { isTopLevel, isPrivate } = inspectAliasScope(m.index);
+        if (isTopLevel) {
+            ownTopLevelSymbols.push(name);
+            if (isPrivate) {
+                privateTopLevelSet.add(name);
+            } else {
+                typeSymbols.push(name);
+                topLevelSymbols.push(name);
+            }
+        }
+    }
+
+    const inspectFunScope = createKotlinLineScopeInspector(stripped);
+    const ktParen = '\\((?:[^()\\r\\n]|\\((?:[^()\\r\\n]|\\([^()\\r\\n]{0,60}\\)){0,80}\\)){1,120}\\)';
+    const ktGen = `<(?:->|-(?!>)|[^-<>"{}()\\r\\n]|${KT_ANNO_PAREN}|<(?:->|-(?!>)|[^-<>"{}()\\r\\n]|${KT_ANNO_PAREN}|<(?:->|-(?!>)|[^-<>"{}()\\r\\n]|<(?:->|-(?!>)|[^-<>"{}()\\r\\n]){1,60}>){1,120}>){1,120}>){1,240}>`;
+    const ktTypeSeg = `[A-Za-z_]\\w*(?:[ \\t]*${ktGen})?`;
+    const ktRecv = `(?:(?:${ktParen}|${ktTypeSeg}(?:[ \\t]*\\.[ \\t]*${ktTypeSeg})*)[ \\t]*(?:\\?[ \\t]*)?\\.[ \\t]*)?`;
+    const funRe = new RegExp(`\\bfun(?:[ \\t]*${ktGen}\\s*|[ \\t]+)${ktRecv}([A-Za-z_]\\w*)[ \\t]*\\(`, 'g');
+    while ((m = funRe.exec(stripped)) !== null) {
+        const name = m[1];
+        if (!isValidSym(name)) continue;
+        allSymbols.push(name);
+        const { isTopLevel, isPrivate } = inspectFunScope(m.index);
+        if (isTopLevel) {
+            ownTopLevelSymbols.push(name);
+            if (isPrivate) {
+                privateTopLevelSet.add(name);
+            } else {
+                topLevelSymbols.push(name);
+            }
+        }
+    }
+
+    const inspectPropScope = createKotlinLineScopeInspector(stripped);
+    const topPropRe = new RegExp(`(?<![@.\\w:])\\b(?:val|var)(?:[ \\t]*${ktGen}\\s*|[ \\t]+)${ktRecv}([A-Za-z_]\\w*)(?=[ \\t]*(?:[:=;]|by\\b|get\\b|\\r|\\n|$))`, 'g');
+    while ((m = topPropRe.exec(stripped)) !== null) {
+        const name = m[1];
+        if (!isValidSym(name)) continue;
+        const { isTopLevel, isPrivate } = inspectPropScope(m.index);
+        if (!isTopLevel) continue;
+        allSymbols.push(name);
+        ownTopLevelSymbols.push(name);
+        if (isPrivate) {
+            privateTopLevelSet.add(name);
+        } else {
+            topLevelSymbols.push(name);
+        }
+    }
+
+    return {
+        allSymbols: uniqueStrings(allSymbols),
+        typeSymbols: uniqueStrings(typeSymbols),
+        topLevelSymbols: uniqueStrings(topLevelSymbols),
+        ownTopLevelSymbols: uniqueStrings(ownTopLevelSymbols),
+    };
+}
+
+/**
+ * Extract body identifiers from Kotlin source after removing comments, string literals
+ * (preserving interpolation expressions), `package`, and `import` header lines.
+ *
+ * @param {string} content
+ * @param {string} [strippedOverride]
+ * @returns {Set<string>}
+ */
+function extractKotlinBodyIdentifiers(content, strippedOverride = undefined) {
+    const stripped = strippedOverride !== undefined ? strippedOverride : stripKotlinCommentsAndStrings(content);
+    KT_HEADER_STRIP_RE.lastIndex = 0;
+    const body = stripped.replace(KT_HEADER_STRIP_RE, ' ').replace(/`[^`\r\n]*`/g, ' ');
+    return new Set(body.match(/\b[A-Za-z_]\w*\b/g) || []);
+}
+
+/**
+ * Return high-signal candidate symbols for Kotlin wildcard/same-package matching.
+ *
+ * @param {{ typeSymbols?: string[], topLevelSymbols?: string[], isScript?: boolean } | undefined} meta
+ * @returns {string[]}
+ */
+function getHighSignalKotlinSymbols(meta) {
+    if (!meta || meta.isScript) return [];
+    const out = [];
+    for (const sym of meta.typeSymbols || []) {
+        if (sym.length >= 3 && !KOTLIN_BOILERPLATE_SYMBOLS.has(sym)) {
+            out.push(sym);
+        }
+    }
+    for (const sym of meta.topLevelSymbols || []) {
+        if (sym.length >= 4 && !KOTLIN_BOILERPLATE_SYMBOLS.has(sym)) {
+            out.push(sym);
+        }
+    }
+    return uniqueStrings(out);
+}
+
+const CODE_PROBE_EXTS = [
+    '',
+    '.ts',
+    '.mts',
+    '.cts',
+    '.d.ts',
+    '.tsx',
+    '.js',
+    '.jsx',
+    '.mjs',
+    '.cjs',
+    '.py',
+    '.pyi',
     '/index.ts',
+    '/index.mts',
+    '/index.cts',
+    '/index.d.ts',
+    '/__init__.pyi',
     '/index.tsx',
     '/index.js',
     '/index.mjs',
@@ -81,8 +1033,66 @@ const CODE_PROBE_EXTS = [
  * @param {unknown} raw - Input string
  * @returns {string}
  */
+const MAYBE_SENSITIVE_LINE_RE = /@|localhost|::1|f[cd][0-9a-f]{1,2}:|fe80:|127\.|0\.0\.0\.0|10\.|192\.168\.|172\.|169\.254\.|100\.|Bearer|Basic|hdb_|sk_|sk-|gh[pousr]_|github_pat_|AKIA|ASIA|AIza|xox[baprs]-|eyJ|https?:\/\/|\/(?:home|Users|root)(?:\/|[\s"'<>:;,)\]]|$)/i;
+const LINEAR_EMAIL_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b/g;
+const BOUNDED_IPV6_URL_RE = /https?:\/\/\[(?:::1|(?:f[cd][0-9a-f]{0,2}|fe80):[^\][\s'"]{0,120})\](?::\d{1,5})?(?:\/[^\s"'<>)\]]*)?/gi;
+const BOUNDED_IPV6_HOST_RE = /\[(?:::1|(?:f[cd][0-9a-f]{0,2}|fe80):[^\][\s'"]{0,120})\](?::\d{1,5})?/gi;
+const MULTILINE_AUTH_RE = /(?<![A-Za-z0-9])(Bearer|Basic)[ \t]*\r?\n[ \t]+[A-Za-z0-9._~+/=-]{6,}/gi;
+const LINEAR_IPV4_HOST_RE = /(?<![A-Za-z0-9])(?:127(?:\.\d{1,3}){3}|0\.0\.0\.0|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2})(?::\d{1,5})?(?![A-Za-z0-9])/g;
+
+function scrubLineBounded(line) {
+    if (line.length < 5 || !MAYBE_SENSITIVE_LINE_RE.test(line)) return line;
+    let cur = line;
+    if (cur.includes('@')) {
+        cur = cur.replace(LINEAR_EMAIL_RE, '[REDACTED_EMAIL]');
+    }
+    if (cur.includes('[')) {
+        cur = cur
+            .replace(BOUNDED_IPV6_URL_RE, '[REDACTED_INTERNAL_URL]')
+            .replace(BOUNDED_IPV6_HOST_RE, '[REDACTED_INTERNAL_HOST]');
+        if (cur.length > 512) {
+            cur = cur
+                .replace(LINEAR_IPV4_HOST_RE, '[REDACTED_INTERNAL_HOST]')
+                .replace(/\[(?=(?:f[cd][0-9a-f]{0,2}|fe80):)/gi, '__HS_LBRK__');
+            const parts = [];
+            let pos = 0;
+            while (pos < cur.length) {
+                let end = Math.min(cur.length, pos + 512);
+                if (end < cur.length) {
+                    const maxEnd = Math.min(cur.length, pos + 4096);
+                    while (end < maxEnd && !/[\s,;'"<>()]/.test(cur[end])) end += 1;
+                }
+                parts.push(scrubSensitiveText(cur.slice(pos, end)));
+                pos = end;
+            }
+            return parts.join('').replaceAll('__HS_LBRK__', '[');
+        }
+    }
+    if (cur.length <= 512) {
+        return scrubSensitiveText(cur);
+    }
+    cur = cur.replace(LINEAR_IPV4_HOST_RE, '[REDACTED_INTERNAL_HOST]');
+    const parts = [];
+    let pos = 0;
+    while (pos < cur.length) {
+        let end = Math.min(cur.length, pos + 512);
+        if (end < cur.length) {
+            const maxEnd = Math.min(cur.length, pos + 4096);
+            while (end < maxEnd && !/[\s,;'"<>()]/.test(cur[end])) end += 1;
+        }
+        parts.push(scrubSensitiveText(cur.slice(pos, end)));
+        pos = end;
+    }
+    return parts.join('');
+}
+
 function sanitizeMetadataText(raw) {
-    return scrubSensitiveText(raw);
+    const text = String(raw ?? '');
+    if (text.length < 5) return text;
+    const pre = text.includes('\n') ? text.replace(MULTILINE_AUTH_RE, '$1 [REDACTED_TOKEN]') : text;
+    if (!MAYBE_SENSITIVE_LINE_RE.test(pre)) return pre;
+    if (!pre.includes('\n')) return scrubLineBounded(pre);
+    return pre.split('\n').map(scrubLineBounded).join('\n');
 }
 
 /**
@@ -138,7 +1148,7 @@ function splitIdentifierTokens(raw) {
     const str = String(raw ?? '').trim();
     if (!str) return [];
     const expanded = str
-        .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+        .replace(/([A-Z])([A-Z][a-z])/g, '$1 $2')
         .replace(/([a-z0-9])([A-Z])/g, '$1 $2');
     const parts = expanded.toLowerCase().split(/[^a-z0-9]+/g);
     const tokens = [];
@@ -150,288 +1160,425 @@ function splitIdentifierTokens(raw) {
     return tokens;
 }
 
+function stripPolyglotComments(src, ext, blankStrings = false) {
+    const text = String(src || '').replace(/\r\n?/g, '\n');
+    const isHashComment = ext === '.yaml' || ext === '.yml' || ext === '.rb' || ext === '.php';
+    const isSlashComment = ext !== '.yaml' && ext !== '.yml' && ext !== '.rb';
+    const isNestedBlock = ext === '.rs';
+    const out = [];
+    const len = text.length;
+    let i = 0;
+    let blockDepth = 0;
+    let quote = '';
+    while (i < len) {
+        const ch = text[i];
+        const next = text[i + 1];
+        if (blockDepth > 0) {
+            if (isNestedBlock && ch === '/' && next === '*') {
+                blockDepth += 1;
+                out.push('  ');
+                i += 2;
+            } else if (ch === '*' && next === '/') {
+                blockDepth -= 1;
+                out.push('  ');
+                i += 2;
+            } else {
+                out.push(ch === '\n' ? '\n' : ' ');
+                i += 1;
+            }
+            continue;
+        }
+        if (quote) {
+            if (ch === '\\' && i + 1 < len && ((ext !== '.yaml' && ext !== '.yml') || quote === '"')) {
+                out.push(blankStrings ? ' ' : ch);
+                out.push(blankStrings ? (next === '\n' ? '\n' : ' ') : next);
+                i += 2;
+                continue;
+            }
+            if (ch === quote) {
+                if ((ext === '.yaml' || ext === '.yml') && quote === "'" && next === "'") {
+                    out.push(blankStrings ? '  ' : "''");
+                    i += 2;
+                    continue;
+                }
+                quote = '';
+                out.push(ch);
+                i += 1;
+                continue;
+            }
+            out.push(ch === '\n' ? '\n' : (blankStrings ? ' ' : ch));
+            i += 1;
+            continue;
+        }
+        if (isSlashComment && ch === '/' && next === '/') {
+            while (i < len && text[i] !== '\n') { out.push(' '); i += 1; }
+            continue;
+        }
+        if (isSlashComment && ch === '/' && next === '*') {
+            blockDepth = 1;
+            out.push('  ');
+            i += 2;
+            continue;
+        }
+        if (isHashComment && ch === '#' && !(ext === '.php' && next === '[')) {
+            while (i < len && text[i] !== '\n') { out.push(' '); i += 1; }
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            quote = ch;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    return out.join('');
+}
+
+function stripPolyglotCommentsKeepingStrings(src, ext) {
+    return stripPolyglotComments(src, ext, false);
+}
+
+function stripPolyglotCommentsAndStrings(src, ext) {
+    return stripPolyglotComments(src, ext, true);
+}
+
 /**
- * Extract exported/top-level symbols from JS/TS/JSX/TSX or Python source code.
+ * Extract symbols for languages without a dedicated scanner.
  *
  * @param {string} content - Source code text
  * @param {string} filePath - Normalized relative path
  * @returns {string[]}
  */
-function extractCodeSymbols(content, filePath = '') {
+function extractCodeSymbols(content, filePath = '', tsData = undefined) {
     const src = String(content || '');
     const symbols = [];
     const ext = path.posix.extname(String(filePath || '')).toLowerCase();
 
-    if (toolkitTreeSitter?.isTreeSitterReady?.()) {
-        const tsRes = toolkitTreeSitter.analyzeFileWithTreeSitter(src, filePath);
-        if (tsRes?.ok && tsRes.data?.supported) {
-            for (const sym of tsRes.data.symbols || []) {
-                const name = String(sym.symbol_name || '').trim();
-                if (name && (!filePath.endsWith('.py') || !name.startsWith('_'))) {
-                    symbols.push(name);
-                }
-            }
-        }
+    if (isKotlinPath(filePath)) {
+        return extractKotlinSymbolsDetailed(src, filePath, tsData).allSymbols;
     }
 
-    const isPython = ext === '.py';
-
-    if (isPython) {
-        const pySymRe = /^(?:async\s+def|def|class)\s+([A-Za-z_]\w*)\b/gm;
-        let m;
-        while ((m = pySymRe.exec(src)) !== null) {
-            if (!m[1].startsWith('_')) {
-                symbols.push(m[1]);
+    const resolvedTs = tsData !== undefined ? tsData : runTreeSitterIfReady(src, filePath);
+    if (resolvedTs) {
+        for (const sym of resolvedTs.symbols || []) {
+            const name = String(sym.symbol_name || '').trim();
+            if (name) {
+                symbols.push(name);
             }
         }
-        return uniqueStrings(symbols);
     }
 
     if (ext === '.yaml' || ext === '.yml') {
-        const yamlNameRe = /^name\s*:\s*['"]?([A-Za-z_][\w-]*)['"]?\s*$/gm;
+        const cleanedYaml = stripPolyglotCommentsKeepingStrings(src, ext);
+        const yamlNameRe = /^name[ \t]*:[ \t]*['"]?([A-Za-z_][\w-]*)['"]?[ \t]*$/gm;
         let m;
-        while ((m = yamlNameRe.exec(src)) !== null) {
+        while ((m = yamlNameRe.exec(cleanedYaml)) !== null) {
             symbols.push(m[1]);
         }
-        const yamlTopKeyRe = /^([A-Za-z_][\w-]*)\s*:/gm;
-        while ((m = yamlTopKeyRe.exec(src)) !== null) {
+        const yamlTopKeyRe = /^([A-Za-z_][\w-]*)[ \t]*:/gm;
+        while ((m = yamlTopKeyRe.exec(cleanedYaml)) !== null) {
             symbols.push(m[1]);
         }
         return uniqueStrings(symbols);
     }
 
     if (ext === '.go') {
-        for (const m of src.matchAll(/\bfunc\s+(?:\([^)]+\)\s*)?([A-Za-z_]\w*)\s*\(/g)) {
+        const cleanedGo = stripPolyglotCommentsAndStrings(src, ext);
+        for (const m of cleanedGo.matchAll(/\bfunc[ \t]+(?:\([^()\r\n]{1,160}\)[ \t]*)?([A-Za-z_]\w*)(?:[ \t]*\[[^[\]\r\n]{1,160}\])?[ \t]*\(/g)) {
             symbols.push(m[1]);
         }
-        for (const m of src.matchAll(/\btype\s+([A-Za-z_]\w*)\s+(?:struct|interface)\b/g)) {
+        for (const m of cleanedGo.matchAll(/\btype[ \t]+([A-Za-z_]\w*)(?:[ \t]*\[[^[\]\r\n]{1,160}\])?[ \t]+(?:struct|interface)\b/g)) {
             symbols.push(m[1]);
         }
         return uniqueStrings(symbols);
     }
 
     if (ext === '.rs') {
-        for (const m of src.matchAll(/\b(?:pub(?:\([^)]+\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)\b/g)) {
+        const cleanedRs = stripPolyglotCommentsAndStrings(src, ext);
+        for (const m of cleanedRs.matchAll(/\b(?:pub(?:\([^()\r\n]{1,160}\))?[ \t]+)?(?:async[ \t]+)?fn[ \t]+([A-Za-z_]\w*)\b/g)) {
             symbols.push(m[1]);
         }
-        for (const m of src.matchAll(/\b(?:pub(?:\([^)]+\))?\s+)?(?:struct|enum|trait|mod)\s+([A-Za-z_]\w*)\b/g)) {
+        for (const m of cleanedRs.matchAll(/\b(?:pub(?:\([^()\r\n]{1,160}\))?[ \t]+)?(?:struct|enum|trait|mod)[ \t]+([A-Za-z_]\w*)\b/g)) {
             symbols.push(m[1]);
         }
         return uniqueStrings(symbols);
     }
 
-    if (ext === '.java' || ext === '.cs' || ext === '.kt' || ext === '.php') {
-        for (const m of src.matchAll(/\b(?:class|interface|enum|record|struct|trait|object)\s+([A-Za-z_]\w*)\b/g)) {
+    if (ext === '.java' || ext === '.cs' || ext === '.php') {
+        const cleaned = stripPolyglotCommentsAndStrings(src, ext);
+        for (const m of cleaned.matchAll(/\b(?:class|interface|enum|record|struct|trait|object)\s+([A-Za-z_]\w*)\b/g)) {
             symbols.push(m[1]);
         }
-        for (const m of src.matchAll(/\b(?:function|fun)\s+([A-Za-z_]\w*)\s*\(/g)) {
+        for (const m of cleaned.matchAll(/\b(?:function|fun)\s+([A-Za-z_]\w*)\s*\(/g)) {
             symbols.push(m[1]);
         }
         return uniqueStrings(symbols);
     }
 
     if (ext === '.rb') {
-        for (const m of src.matchAll(/^\s*(?:class|module|def)\s+(?:self\.)?([A-Za-z_][\w?!]*)/gm)) {
+        const cleanedRb = stripPolyglotCommentsAndStrings(src, ext);
+        for (const m of cleanedRb.matchAll(/^[ \t]*(?:class|module|def)[ \t]+(?:self\.)?([A-Za-z_][\w?!]*)/gm)) {
             symbols.push(m[1]);
         }
         return uniqueStrings(symbols);
-    }
-
-    const esExportDeclRe = /\bexport\s+(?:default\s+)?(?:async\s+)?(?:function|const|let|var|class|interface|type|enum)\s+([A-Za-z_$][\w$]*)/g;
-    let match;
-    while ((match = esExportDeclRe.exec(src)) !== null) {
-        symbols.push(match[1]);
-    }
-
-    const esNamedExportRe = /\bexport\s*\{\s*([^}]+)\}/g;
-    while ((match = esNamedExportRe.exec(src)) !== null) {
-        for (const chunk of match[1].split(',')) {
-            const cleaned = chunk.trim();
-            if (!cleaned) continue;
-            const aliasParts = cleaned.split(/\s+as\s+/);
-            const exportedName = (aliasParts[1] || aliasParts[0] || '').trim();
-            if (/^[A-Za-z_$][\w$]*$/.test(exportedName) && exportedName !== 'default') {
-                symbols.push(exportedName);
-            }
-        }
-    }
-
-    const cjsExportsRe = /\bmodule\.exports\s*=\s*\{\s*([^}]+)\}/g;
-    while ((match = cjsExportsRe.exec(src)) !== null) {
-        for (const chunk of match[1].split(',')) {
-            const key = chunk.split(':')[0].trim();
-            if (/^[A-Za-z_$][\w$]*$/.test(key)) {
-                symbols.push(key);
-            }
-        }
     }
 
     return uniqueStrings(symbols);
 }
 
 /**
- * Extract relative module specifiers from ES module, CommonJS, and Python imports.
+ * Extract imports for Kotlin and the remaining polyglot formats.
  *
  * @param {string} content - Source file content
  * @param {string} filePath - Normalized file path
  * @returns {string[]}
  */
-function extractRelativeImports(content, filePath = '') {
+function extractRelativeImports(content, filePath = '', tsData = undefined, strippedOverride = undefined) {
     const src = String(content || '');
     const specifiers = [];
     const ext = path.posix.extname(String(filePath || '')).toLowerCase();
-    const isPython = ext === '.py';
+    const isKotlin = isKotlinPath(filePath);
 
-    if (toolkitTreeSitter?.isTreeSitterReady?.()) {
-        const tsRes = toolkitTreeSitter.analyzeFileWithTreeSitter(src, filePath);
-        if (tsRes?.ok && tsRes.data?.supported) {
-            for (const imp of tsRes.data.imports || []) {
-                const rawSpec = String(imp.specifier || '').trim();
-                if (!rawSpec) continue;
-                if (isPython) {
-                    if (rawSpec.startsWith('.')) {
-                        const dotMatch = /^(\.+)(.*)$/.exec(rawSpec);
-                        if (dotMatch) {
-                            const dots = dotMatch[1].length;
-                            const modTail = dotMatch[2].replace(/\./g, '/');
-                            const upPrefix = dots === 1 ? './' : '../'.repeat(dots - 1);
-                            specifiers.push(`${upPrefix}${modTail}`);
-                        }
-                    } else {
-                        specifiers.push(`py:${rawSpec}`);
-                        for (const sub of imp.importedNames || []) {
-                            if (/^[A-Za-z_]\w*$/.test(sub)) {
-                                specifiers.push(`py:${rawSpec}.${sub}`);
-                            }
-                        }
-                    }
-                } else if (ext === '.php' || ext === '.rb') {
-                    specifiers.push(`poly:${rawSpec}`);
-                } else if (ext === '.rs' && imp.kind === 'mod') {
-                    specifiers.push(`rsmod:${rawSpec}`);
-                } else if (rawSpec.startsWith('./') || rawSpec.startsWith('../')) {
-                    specifiers.push(rawSpec);
-                }
-            }
-        }
-    }
-
-    if (isPython) {
-        const pyFromRe = /^\s*from\s+(\.+[A-Za-z0-9_.]*)\s+import\b/gm;
+    if (isKotlin) {
+        // Parse Kotlin imports solely from lossless stripped source so WASM whitespace stripping
+        // never collapses quoted segments containing spaces (e.g. ``com.`my pkg`.Collision``).
+        const stripped = strippedOverride !== undefined ? strippedOverride : stripKotlinCommentsAndStrings(src);
+        const ktImportRe = /`[^`\r\n]*`|(?:^|;)[ \t]*import(?:[ \t]+|(?=`))((?:[A-Za-z_]\w*|`[^`\r\n]+`)(?:\.(?:[A-Za-z_]\w*|`[^`\r\n]+`))*(?:\.\*)?)(?:[ \t]+as(?:[ \t]+|(?=`))(?:[A-Za-z_]\w*|`[^`\r\n]+`))?/gm;
         let m;
-        while ((m = pyFromRe.exec(src)) !== null) {
-            const rawSpec = m[1];
-            const dotMatch = /^(\.+)(.*)$/.exec(rawSpec);
-            if (!dotMatch) continue;
-            const dots = dotMatch[1].length;
-            const modTail = dotMatch[2].replace(/\./g, '/');
-            const upPrefix = dots === 1 ? './' : '../'.repeat(dots - 1);
-            specifiers.push(`${upPrefix}${modTail}`);
-        }
-        const pyAbsFromRe = /^\s*from\s+([A-Za-z_][A-Za-z0-9_.]*)\s+import\s+([^\r\n#]+)/gm;
-        while ((m = pyAbsFromRe.exec(src)) !== null) {
-            const modName = m[1];
-            specifiers.push(`py:${modName}`);
-            for (const item of m[2].split(',')) {
-                const sub = item.trim().split(/\s+as\s+/)[0].trim();
-                if (/^[A-Za-z_]\w*$/.test(sub)) {
-                    specifiers.push(`py:${modName}.${sub}`);
-                }
-            }
-        }
-        const pyImportRe = /^[ \t]*import[ \t]+([A-Za-z_][A-Za-z0-9_., \t]*)/gm;
-        while ((m = pyImportRe.exec(src)) !== null) {
-            for (const part of m[1].split(',')) {
-                const modName = part.trim().split(/[ \t]+as[ \t]+/)[0].trim();
-                if (/^[A-Za-z_][A-Za-z0-9_.]*$/.test(modName)) {
-                    specifiers.push(`py:${modName}`);
-                }
+        while ((m = ktImportRe.exec(stripped)) !== null) {
+            if (!m[1]) continue;
+            const cleanSpec = normalizeKotlinQualifiedName(m[1]);
+            if (cleanSpec) {
+                specifiers.push(`kt:${cleanSpec}`);
             }
         }
         return uniqueStrings(specifiers);
     }
 
+    const resolvedTs = tsData !== undefined ? tsData : runTreeSitterIfReady(src, filePath);
+    if (resolvedTs) {
+        for (const imp of resolvedTs.imports || []) {
+            const rawSpec = String(imp.specifier || '').trim();
+            if (!rawSpec) continue;
+            if (ext === '.php') {
+                if (imp.kind === 'requires') specifiers.push(`phpinc:${rawSpec}`);
+            } else if (ext === '.rb') {
+                if (imp.kind === 'require_relative') specifiers.push(`rbrel:${rawSpec}`);
+            } else if (ext === '.rs' && imp.kind === 'mod') {
+                specifiers.push(`rsmod:${rawSpec}`);
+            } else if (rawSpec.startsWith('./') || rawSpec.startsWith('../')) {
+                specifiers.push(rawSpec);
+            }
+        }
+    }
+
     if (ext === '.yaml' || ext === '.yml') {
-        const yamlIncludeRe = /!include\s+['"]?([^\s'"#]+)['"]?/g;
+        const cleanedYaml = stripPolyglotCommentsKeepingStrings(src, ext);
+        const yamlIncludeRe = /!include[ \t]+['"]?([^\s'"#]+)['"]?/g;
         let m;
-        while ((m = yamlIncludeRe.exec(src)) !== null) {
+        while ((m = yamlIncludeRe.exec(cleanedYaml)) !== null) {
             specifiers.push(`yaml:${m[1]}`);
         }
-        const yamlPathKeyRe = /\b(?:config_path|prompt_path|template_path|schema_path)\s*:\s*['"]?([^\s'"#]+)['"]?/g;
-        while ((m = yamlPathKeyRe.exec(src)) !== null) {
+        const yamlPathKeyRe = /\b(?:config_path|prompt_path|template_path|schema_path)[ \t]*:[ \t]*['"]?([^\s'"#]+)['"]?/g;
+        while ((m = yamlPathKeyRe.exec(cleanedYaml)) !== null) {
             specifiers.push(`yaml:${m[1]}`);
         }
-        const yamlEntrypointRe = /\b(?:serve|entrypoint|script|command|main)\s*:\s*[^\r\n#]*?(?:\{[a-z_]+\}\/)?([A-Za-z0-9_./-]+\.(?:py|js|mjs|cjs|ts|sh))\b/g;
-        while ((m = yamlEntrypointRe.exec(src)) !== null) {
-            specifiers.push(`yaml:${m[1]}`);
+        const yamlEntrypointLineRe = /\b(?:serve|entrypoint|script|command|main)[ \t]*:[ \t]*([^\r\n#]+)/g;
+        const yamlEntrypointTargetRe = /(?<![A-Za-z0-9_./}-])(?:\{[a-z_]+\}\/)?([A-Za-z0-9_./-]+\.(?:py|js|mjs|cjs|ts|sh))\b/;
+        while ((m = yamlEntrypointLineRe.exec(cleanedYaml)) !== null) {
+            const hit = yamlEntrypointTargetRe.exec(m[1]);
+            if (hit) specifiers.push(`yaml:${hit[1]}`);
         }
         return uniqueStrings(specifiers);
     }
 
     if (ext === '.php') {
-        for (const m of src.matchAll(/\b(?:require|require_once|include|include_once)\s*\(?\s*['"]([^'"]+\.php)['"]/gi)) {
-            specifiers.push(`poly:${m[1]}`);
+        const cleanedPhp = stripPolyglotCommentsKeepingStrings(src, ext);
+        for (const m of cleanedPhp.matchAll(/\b(?:require|require_once|include|include_once)[ \t]*(?:\([ \t]*)?['"]([^'"\r\n]+\.php)['"]/gi)) {
+            specifiers.push(`phpinc:${m[1]}`);
         }
         return uniqueStrings(specifiers);
     }
 
     if (ext === '.rb') {
-        for (const m of src.matchAll(/\brequire_relative\s*\(?\s*['"]([^'"]+)['"]/g)) {
-            specifiers.push(`poly:${m[1]}`);
+        const cleanedRb = stripPolyglotCommentsKeepingStrings(src, ext);
+        for (const m of cleanedRb.matchAll(/\brequire_relative[ \t]*(?:\([ \t]*)?['"]([^'"\r\n]+)['"]/g)) {
+            specifiers.push(`rbrel:${m[1]}`);
         }
         return uniqueStrings(specifiers);
     }
 
     if (ext === '.rs') {
-        for (const m of src.matchAll(/^\s*(?:pub\s+)?mod\s+([A-Za-z_]\w*)\s*;/gm)) {
+        const cleanedRs = stripPolyglotCommentsAndStrings(src, ext);
+        for (const m of cleanedRs.matchAll(/^[ \t]*(?:pub(?:\([^()\r\n]{1,160}\))?[ \t]+)?mod[ \t]+([A-Za-z_]\w*)[ \t]*;/gm)) {
             specifiers.push(`rsmod:${m[1]}`);
         }
         return uniqueStrings(specifiers);
-    }
-
-    const staticImportRe = /\b(?:import|export)\s+(?:type\s+)?(?:[\s\S]{0,240}?\s+from\s+)?['"](\.\.?\/[^'"]+)['"]/g;
-    let match;
-    while ((match = staticImportRe.exec(src)) !== null) {
-        specifiers.push(match[1]);
-    }
-
-    const dynamicOrCjsRe = /\b(?:require|import)\s*\(\s*['"](\.\.?\/[^'"]+)['"]\s*\)/g;
-    while ((match = dynamicOrCjsRe.exec(src)) !== null) {
-        specifiers.push(match[1]);
     }
 
     return uniqueStrings(specifiers);
 }
 
 /**
- * Extract environment variable keys read via `process.env` or Python `os.environ` / `os.getenv`.
+ * Extract environment keys for files without a dedicated scanner.
  *
  * @param {string} content - Source file content
  * @returns {string[]}
  */
-function extractEnvReads(content) {
-    const src = String(content || '');
+function extractEnvReads(content, filePath = '') {
+    const isKt = isKotlinPath(filePath);
+    const cleaned = stripCommentsPreservingStrings(String(content || ''), isKt);
+    // Replace string literal bodies with indexed placeholders so decoy calls inside
+    // raw/line strings never match, while real call-site literal arguments still resolve.
+    const masked = [];
+    const literalTable = new Map();
+    const stack = [];
+    for (let i = 0; i < cleaned.length;) {
+        const ch = cleaned[i];
+        const next = cleaned[i + 1];
+        const top = stack.length > 0 ? stack[stack.length - 1] : null;
+        if (top && top.type === 'interp') {
+            if (ch === '{') top.depth += 1;
+            else if (ch === '}') {
+                top.depth -= 1;
+                if (top.depth === 0) {
+                    stack.pop();
+                    masked.push(' ');
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        if (top && top.type === 'raw') {
+            if (ch === '$' && next === '{') {
+                stack.push({ type: 'interp', depth: 1 });
+                masked.push(' ');
+                i += 2;
+            } else if (ch === '"' && next === '"' && cleaned[i + 2] === '"') {
+                while (i + 3 < cleaned.length && cleaned[i + 3] === '"') i += 1;
+                stack.pop();
+                i += 3;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if (top && top.type === 'line') {
+            if (isKt && top.q === '"' && ch === '$' && next === '{') {
+                stack.push({ type: 'interp', depth: 1 });
+                masked.push(' ');
+                i += 2;
+            } else if (ch === '\\' && i + 1 < cleaned.length) {
+                i += 2;
+            } else if (ch === top.q || ch === '\n') {
+                stack.pop();
+                i += 1;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if (isKt && ch === '`') {
+            masked.push(' ');
+            i += 1;
+            while (i < cleaned.length && cleaned[i] !== '`' && cleaned[i] !== '\n') i += 1;
+            if (i < cleaned.length && cleaned[i] === '`') i += 1;
+            continue;
+        }
+        if (isKt && ch === '"' && next === '"' && cleaned[i + 2] === '"') {
+            i += 3;
+            const start = i;
+            let hasInterp = false;
+            while (i < cleaned.length) {
+                if (cleaned[i] === '$' && cleaned[i + 1] === '{') {
+                    hasInterp = true;
+                    break;
+                }
+                if (cleaned[i] === '"' && cleaned[i + 1] === '"' && cleaned[i + 2] === '"') {
+                    while (i + 3 < cleaned.length && cleaned[i + 3] === '"') i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            if (hasInterp) {
+                stack.push({ type: 'raw' });
+                i += 2;
+                stack.push({ type: 'interp', depth: 1 });
+                masked.push(' ');
+            } else {
+                const token = `__LIT_${literalTable.size}__`;
+                literalTable.set(token, cleaned.slice(start, i));
+                masked.push(token);
+                i += 3;
+            }
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            const q = ch;
+            i += 1;
+            const start = i;
+            let closed = false;
+            while (i < cleaned.length && cleaned[i] !== '\n') {
+                if (isKt && q === '"' && cleaned[i] === '$' && cleaned[i + 1] === '{') {
+                    masked.push(' ');
+                    stack.push({ type: 'line', q });
+                    stack.push({ type: 'interp', depth: 1 });
+                    i += 2;
+                    closed = false;
+                    break;
+                }
+                if (cleaned[i] === '\\' && i + 1 < cleaned.length) {
+                    i += 2;
+                    continue;
+                }
+                if (cleaned[i] === q) {
+                    const token = `__LIT_${literalTable.size}__`;
+                    literalTable.set(token, cleaned.slice(start, i));
+                    masked.push(token);
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if (!closed && !(stack.length && stack[stack.length - 1].type === 'interp')) {
+                masked.push(' ');
+            }
+            continue;
+        }
+        masked.push(ch);
+        i += 1;
+    }
+    const src = masked.join('');
+    const ENV_KEY_RE = /^[A-Z][A-Z0-9_]{1,80}$/;
     const keys = [];
+    const addLit = (tok) => {
+        const val = literalTable.get(tok);
+        if (val && ENV_KEY_RE.test(val)) keys.push(val);
+    };
 
     const dotEnvRe = /\bprocess\.env\.([A-Z][A-Z0-9_]{1,80})\b/g;
     let m;
     while ((m = dotEnvRe.exec(src)) !== null) {
         keys.push(m[1]);
     }
-
-    const bracketEnvRe = /\bprocess\.env\[\s*['"]([A-Z][A-Z0-9_]{1,80})['"]\s*\]/g;
+    const bracketEnvRe = /\bprocess\.env\[\s*(__LIT_\d+__)\s*\]/g;
     while ((m = bracketEnvRe.exec(src)) !== null) {
-        keys.push(m[1]);
+        addLit(m[1]);
     }
-
-    const pyEnvRe = /\bos\.(?:environ\.get|getenv)\s*\(\s*['"]([A-Z][A-Z0-9_]{1,80})['"]|\bos\.environ\[\s*['"]([A-Z][A-Z0-9_]{1,80})['"]\s*\]/g;
-    while ((m = pyEnvRe.exec(src)) !== null) {
-        keys.push(m[1] || m[2]);
-    }
-
-    const toolkitEnvRe = /\b(?:envOr|envInt|envBool)\s*\(\s*['"]([A-Z][A-Z0-9_]{1,80})['"]/g;
+    const toolkitEnvRe = /\b(?:envOr|envInt|envBool)\s*\(\s*(__LIT_\d+__)\s*(?:,|\))/g;
     while ((m = toolkitEnvRe.exec(src)) !== null) {
-        keys.push(m[1]);
+        addLit(m[1]);
+    }
+    const jvmEnvRe = /\bSystem\.(?:getenv|getProperty)\s*\(\s*(__LIT_\d+__)\s*(?:,|\))/g;
+    while ((m = jvmEnvRe.exec(src)) !== null) {
+        addLit(m[1]);
+    }
+    const jvmEnvMapRe = /\bSystem\.getenv\s*\(\s*\)\s*(?:\[\s*(__LIT_\d+__)\s*\]|\.get\s*\(\s*(__LIT_\d+__)\s*\))/g;
+    while ((m = jvmEnvMapRe.exec(src)) !== null) {
+        addLit(m[1] || m[2]);
     }
 
     return uniqueStrings(keys);
@@ -471,24 +1618,6 @@ function resolveImportedCodeNode(importerPath, specifier, codeByPath, nodeByPath
 
     const baseDir = path.posix.dirname(importerPath || '.');
 
-    if (cleanSpec.startsWith('py:')) {
-        const modPath = cleanSpec.slice(3).replace(/\./g, '/').replace(/^\/+|\/+$/g, '');
-        if (!modPath) return null;
-        const pyCandidates = [
-            `${modPath}.py`,
-            `${modPath}/__init__.py`,
-            `src/${modPath}.py`,
-            `src/${modPath}/__init__.py`,
-            path.posix.normalize(path.posix.join(baseDir, `${modPath}.py`)),
-            path.posix.normalize(path.posix.join(baseDir, `${modPath}/__init__.py`)),
-        ];
-        for (const candidate of pyCandidates) {
-            const hit = codeByPath.get(candidate);
-            if (hit) return hit;
-        }
-        return null;
-    }
-
     if (cleanSpec.startsWith('yaml:')) {
         const relRef = cleanSpec.slice(5).replace(/^\.\//, '').replace(/^\/+/, '');
         if (!relRef) return null;
@@ -503,18 +1632,29 @@ function resolveImportedCodeNode(importerPath, specifier, codeByPath, nodeByPath
         return null;
     }
 
-    if (cleanSpec.startsWith('poly:')) {
-        const relRef = cleanSpec.slice(5).replace(/^\.\//, '').replace(/^\/+/, '');
+    if (cleanSpec.startsWith('rbrel:')) {
+        const relRef = cleanSpec.slice(6).replace(/^\.\//, '');
         if (!relRef) return null;
-        const polyCandidates = [
+        const rbCandidates = relRef.toLowerCase().endsWith('.rb')
+            ? [path.posix.normalize(path.posix.join(baseDir, relRef))]
+            : [path.posix.normalize(path.posix.join(baseDir, `${relRef}.rb`))];
+        for (const candidate of rbCandidates) {
+            const hit = codeByPath.get(candidate);
+            if (hit) return hit;
+        }
+        return null;
+    }
+
+    if (cleanSpec.startsWith('phpinc:')) {
+        const relRef = cleanSpec.slice(7).replace(/^\.\//, '').replace(/^\/+/, '');
+        if (!relRef) return null;
+        const phpCandidates = [
             path.posix.normalize(path.posix.join(baseDir, relRef)),
-            path.posix.normalize(path.posix.join(baseDir, `${relRef}.rb`)),
             path.posix.normalize(path.posix.join(baseDir, `${relRef}.php`)),
             path.posix.normalize(relRef),
-            path.posix.normalize(`${relRef}.rb`),
             path.posix.normalize(`${relRef}.php`),
-        ];
-        for (const candidate of polyCandidates) {
+        ].filter((c) => c.toLowerCase().endsWith('.php'));
+        for (const candidate of phpCandidates) {
             const hit = codeByPath.get(candidate);
             if (hit) return hit;
         }
@@ -542,15 +1682,6 @@ function resolveImportedCodeNode(importerPath, specifier, codeByPath, nodeByPath
     const joined = path.posix.normalize(path.posix.join(baseDir, cleanSpec));
     const candidates = new Set([joined]);
 
-    // Support TypeScript ESM `.js` -> `.ts` resolution as well as extensionless imports.
-    if (joined.endsWith('.js')) {
-        const stem = joined.slice(0, -3);
-        candidates.add(`${stem}.ts`);
-        candidates.add(`${stem}.tsx`);
-    } else if (joined.endsWith('.mjs')) {
-        candidates.add(`${joined.slice(0, -4)}.mts`);
-    }
-
     for (const ext of CODE_PROBE_EXTS) {
         candidates.add(`${joined}${ext}`);
     }
@@ -577,6 +1708,10 @@ function resolveImportedCodeNode(importerPath, specifier, codeByPath, nodeByPath
  * }}
  */
 export function compileArtifactsToGraph(artifacts = [], { workspaceName = 'fintech-core' } = {}) {
+    return compileGraph(artifacts, workspaceName, new Map(), '');
+}
+
+function compileGraph(artifacts, workspaceName, metadata, workspacePrefix) {
     const safeWorkspace = sanitizeMetadataText(workspaceName || 'fintech-core').trim() || 'fintech-core';
     const rawList = Array.isArray(artifacts) ? artifacts : [];
 
@@ -585,25 +1720,73 @@ export function compileArtifactsToGraph(artifacts = [], { workspaceName = 'finte
     const nodeByPath = new Map();
     const envKeyToNodeIds = new Map();
     const rawMetaById = new Map();
+    const kotlinMetaByNodeId = new Map();
+    const ktPackageToNodes = new Map();
+    const ktFqcnToNodes = new Map();
+    const ktTypeFqcnToNodes = new Map();
+    let maxKtTypeFqcnParts = 2;
     const nodes = [];
 
+    const pushMapArray = (map, key, val) => {
+        if (!key) return;
+        let arr = map.get(key);
+        if (!arr) {
+            arr = [];
+            map.set(key, arr);
+        }
+        // Per-node keys are already unique. Avoid rescanning large packages.
+        arr.push(val);
+    };
+
     for (const raw of rawList) {
-        if (!raw || typeof raw !== 'object' || !raw.id) continue;
+        if (!raw || typeof raw !== 'object') continue;
+        const rawSourcePath = raw.path
+            ? String(raw.path).trim().replace(/\\/g, '/').replace(/^[a-z][a-z0-9_+-]+:/i, '')
+            : String(raw.id || '').trim().replace(/\\/g, '/').replace(/^[a-z][a-z0-9_+-]+:/i, '');
+        if (METADATA_NAME.test(path.posix.basename(rawSourcePath))) {
+            if (!path.posix.isAbsolute(rawSourcePath) && !rawSourcePath.split('/').includes('..')) {
+                metadata.set(path.posix.normalize(rawSourcePath), String(raw.rawContent ?? raw.content ?? ''));
+            }
+            continue;
+        }
+        if (!raw.id) continue;
         const id = String(raw.id).trim();
         if (!id || nodeById.has(id)) continue;
 
         const kind = String(raw.kind || 'code').trim();
         const relPath = normalizeRelPath(raw.path || id);
-        const content = String(raw.content || '');
+        // Analyze rawContent (when provided by compileDirectoryToGraph) BEFORE redacting node.content
+        // so scrubber regexes never break template backticks or string delimiters during parsing.
+        const scanContent = String(raw.rawContent ?? raw.content ?? '');
+        const content = String(raw.content ?? '');
+        const isKotlinCode = kind === 'code' && isKotlinPath(relPath);
+        const ktTsData = undefined;
+        const ktStripped = isKotlinCode ? stripKotlinCommentsAndStrings(scanContent) : undefined;
+        const ktDetailed = isKotlinCode
+            ? extractKotlinSymbolsDetailed(scanContent, relPath, ktTsData, ktStripped)
+            : null;
+        const python = kind === 'code' && PY_SOURCE.test(relPath);
+        const script = kind === 'code' && JS_SOURCE.test(relPath);
+        let analysis = null;
+        let polyTsData;
+        if (python) {
+            analysis = scanPython(scanContent);
+        } else if (script) {
+            analysis = scanTypeScript(scanContent, null, { jsxEnabled: !/\.[cm]?ts$/i.test(relPath) });
+        } else if (kind === 'code' && !isKotlinCode) {
+            polyTsData = runTreeSitterIfReady(scanContent, relPath);
+        }
         const declaredSymbols = uniqueStrings(raw.symbols);
         const symbols =
             declaredSymbols.length > 0
                 ? declaredSymbols
-                : kind === 'code'
-                  ? extractCodeSymbols(content, relPath)
-                  : kind === 'env'
-                    ? extractDefinedEnvKeys(content)
-                    : [];
+                : isKotlinCode
+                  ? ktDetailed.allSymbols
+                  : kind === 'code'
+                    ? uniqueStrings(analysis?.symbols ?? extractCodeSymbols(scanContent, relPath, polyTsData))
+                    : kind === 'env'
+                      ? extractDefinedEnvKeys(content)
+                      : [];
         const synonyms = uniqueStrings(raw.synonyms);
         const validFrom = raw.validFrom ? String(raw.validFrom).trim() : null;
         const retiredAt = raw.retiredAt ? String(raw.retiredAt).trim() : null;
@@ -631,7 +1814,55 @@ export function compileArtifactsToGraph(artifacts = [], { workspaceName = 'finte
             touchesIds: uniqueStrings(raw.touchesIds),
             tunedInIds: uniqueStrings(raw.tunedInIds),
             explicitImpactsIds: uniqueStrings(raw.explicitImpactsIds),
+            analysis,
+            python,
+            ktTsData,
+            ktStripped,
+            polyTsData,
+            scanContent,
         });
+
+        if (isKotlinCode) {
+            const isScript = path.posix.extname(relPath).toLowerCase() === '.kts';
+            const pkg = extractKotlinPackage(scanContent, relPath, ktTsData, ktStripped);
+            const effectiveTypeSymbols = declaredSymbols.length > 0
+                ? uniqueStrings([...ktDetailed.typeSymbols, ...declaredSymbols.filter((s) => /^[A-Z]/.test(s))])
+                : ktDetailed.typeSymbols;
+            const effectiveTopLevel = declaredSymbols.length > 0
+                ? uniqueStrings([...ktDetailed.topLevelSymbols, ...declaredSymbols])
+                : ktDetailed.topLevelSymbols;
+            const effectiveOwnTopLevel = declaredSymbols.length > 0
+                ? uniqueStrings([...ktDetailed.ownTopLevelSymbols, ...declaredSymbols])
+                : ktDetailed.ownTopLevelSymbols;
+            const ktMeta = {
+                pkg,
+                isScript,
+                typeSymbols: effectiveTypeSymbols,
+                topLevelSymbols: effectiveTopLevel,
+                ownTopLevelSymbols: effectiveOwnTopLevel,
+            };
+            kotlinMetaByNodeId.set(id, ktMeta);
+            if (pkg && !isScript) {
+                pushMapArray(ktPackageToNodes, pkg, node);
+                const fqcnSyms = uniqueStrings([
+                    ...effectiveTypeSymbols,
+                    ...effectiveTopLevel,
+                ]);
+                for (const sym of fqcnSyms) {
+                    if (!sym || KOTLIN_KEYWORD_BLOCKLIST.has(sym)) continue;
+                    pushMapArray(ktFqcnToNodes, `${pkg}.${sym}`, node);
+                }
+                for (const sym of effectiveTypeSymbols) {
+                    if (!sym || KOTLIN_KEYWORD_BLOCKLIST.has(sym)) continue;
+                    const fqcn = `${pkg}.${sym}`;
+                    pushMapArray(ktTypeFqcnToNodes, fqcn, node);
+                    const segCount = splitKotlinSegments(fqcn).length;
+                    if (segCount > maxKtTypeFqcnParts) {
+                        maxKtTypeFqcnParts = segCount;
+                    }
+                }
+            }
+        }
 
         if (relPath) {
             nodeByPath.set(relPath, node);
@@ -693,25 +1924,207 @@ export function compileArtifactsToGraph(artifacts = [], { workspaceName = 'finte
         });
     };
 
+    const ktPkgIndexCache = new Map();
+    const getKtPkgIndex = (pkg) => {
+        if (ktPkgIndexCache.has(pkg)) return ktPkgIndexCache.get(pkg);
+        const symToEntries = new Map();
+        const siblings = ktPackageToNodes.get(pkg) || [];
+        for (const sib of siblings) {
+            const sibMeta = kotlinMetaByNodeId.get(sib.id);
+            const typeSet = new Set(sibMeta?.typeSymbols || []);
+            const highSignal = getHighSignalKotlinSymbols(sibMeta);
+            for (const sym of highSignal) {
+                const isTypeOrStem = typeSet.has(sym);
+                let list = symToEntries.get(sym);
+                if (!list) {
+                    list = [];
+                    symToEntries.set(sym, list);
+                }
+                list.push({ node: sib, isTypeOrStem });
+            }
+        }
+        ktPkgIndexCache.set(pkg, symToEntries);
+        return symToEntries;
+    };
+
+    const resolvePython = createPythonResolver(codeByPath, metadata, workspacePrefix);
+    const resolveScript = createTypeScriptResolver(codeByPath, metadata, workspacePrefix);
+    const envReadsByNodeId = new Map();
+
     for (const node of nodes) {
         const meta = rawMetaById.get(node.id);
+        const scanContent = meta?.scanContent ?? node.content;
 
         if (node.kind === 'code') {
-            const relImports = extractRelativeImports(node.content, node.path);
-            for (const spec of relImports) {
-                const dependencyNode = resolveImportedCodeNode(node.path, spec, codeByPath, nodeByPath);
-                if (dependencyNode) {
-                    // File `node` imports `dependencyNode`, so mutating `dependencyNode` impacts caller `node`.
-                    addEdge(
-                        dependencyNode.id,
-                        node.id,
-                        'IMPACTS',
-                        `${node.path} imports ${dependencyNode.path}`
-                    );
+            const isKotlinCode = isKotlinPath(node.path);
+            const relImports = meta.analysis?.imports ?? extractRelativeImports(
+                scanContent,
+                node.path,
+                isKotlinCode ? meta?.ktTsData : meta?.polyTsData,
+                isKotlinCode ? meta?.ktStripped : undefined
+            );
+
+            if (isKotlinCode) {
+                let bodyIdents = null;
+                const getBodyIdents = () => {
+                    if (bodyIdents === null) {
+                        bodyIdents = extractKotlinBodyIdentifiers(scanContent, meta?.ktStripped);
+                    }
+                    return bodyIdents;
+                };
+
+                const explicitImportNames = new Set();
+                if (meta?.ktStripped) {
+                    const aliasRe = /`[^`\r\n]*`|(?:^|;)[ \t]*import(?:[ \t]+|(?=`))((?:[A-Za-z_]\w*|`[^`\r\n]+`)(?:\.(?:[A-Za-z_]\w*|`[^`\r\n]+`))*(?:\.\*)?)(?:[ \t]+as(?:[ \t]+|(?=`))([A-Za-z_]\w*|`[^`\r\n]+`))?/gm;
+                    let am;
+                    while ((am = aliasRe.exec(meta.ktStripped)) !== null) {
+                        if (!am[1]) continue;
+                        if (am[2]) {
+                            // Aliased import binds ONLY the alias, never the original name.
+                            explicitImportNames.add(am[2].replace(/^`|`$/g, ''));
+                        } else if (am[1] && !am[1].endsWith('.*')) {
+                            const segs = splitKotlinSegments(am[1]);
+                            const lastSeg = segs.at(-1);
+                            if (lastSeg) {
+                                explicitImportNames.add(lastSeg);
+                            }
+                        }
+                    }
+                }
+
+                const ktMeta = kotlinMetaByNodeId.get(node.id);
+                const ownTopLevelSet = new Set(ktMeta?.ownTopLevelSymbols || []);
+
+                for (const spec of relImports) {
+                    if (!spec.startsWith('kt:')) continue;
+                    const rawSpec = spec.slice(3).trim();
+                    if (!rawSpec) continue;
+
+                    if (rawSpec.endsWith('.*')) {
+                        const targetPkg = rawSpec.slice(0, -2);
+                        const pkgNodes = ktPackageToNodes.get(targetPkg) || [];
+                        if (pkgNodes.length === 0) {
+                            let typeTargets = ktTypeFqcnToNodes.get(targetPkg) || null;
+                            if (!typeTargets || typeTargets.length === 0) {
+                                const segs = splitKotlinSegments(targetPkg).map((s) => (s === '*' || /^[A-Za-z_]\w*$/.test(s) ? s : `\`${s}\``));
+                                if (segs.length > maxKtTypeFqcnParts + 1) {
+                                    segs.length = maxKtTypeFqcnParts + 1;
+                                }
+                                while (segs.length > 2) {
+                                    segs.pop();
+                                    const prefix = segs.join('.');
+                                    const hit = ktTypeFqcnToNodes.get(prefix);
+                                    if (hit && hit.length > 0) {
+                                        typeTargets = hit;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (typeTargets) {
+                                for (const dep of typeTargets) {
+                                    if (dep.id === node.id) continue;
+                                    addEdge(
+                                        dep.id,
+                                        node.id,
+                                        'IMPACTS',
+                                        `${node.path} imports ${dep.path} (${targetPkg}.*)`
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        const idents = getBodyIdents();
+                        const pkgIdx = getKtPkgIndex(targetPkg);
+                        for (const ident of idents) {
+                            if (ownTopLevelSet.has(ident) || explicitImportNames.has(ident)) continue;
+                            const candidates = pkgIdx.get(ident);
+                            if (!candidates) continue;
+                            for (const { node: dep } of candidates) {
+                                if (dep.id === node.id) continue;
+                                addEdge(
+                                    dep.id,
+                                    node.id,
+                                    'IMPACTS',
+                                    `${node.path} imports ${dep.path} (${targetPkg}.*)`
+                                );
+                            }
+                        }
+                        continue;
+                    }
+
+                    let targets = ktFqcnToNodes.get(rawSpec) || null;
+                    if (!targets || targets.length === 0) {
+                        const segs = splitKotlinSegments(rawSpec).map((s) => (s === '*' || /^[A-Za-z_]\w*$/.test(s) ? s : `\`${s}\``));
+                        if (segs.length > maxKtTypeFqcnParts + 1) {
+                            segs.length = maxKtTypeFqcnParts + 1;
+                        }
+                        while (segs.length > 2) {
+                            segs.pop();
+                            const prefix = segs.join('.');
+                            const hit = ktTypeFqcnToNodes.get(prefix);
+                            if (hit && hit.length > 0) {
+                                targets = hit;
+                                break;
+                            }
+                        }
+                    }
+                    if (targets) {
+                        for (const dep of targets) {
+                            if (dep.id === node.id) continue;
+                            addEdge(
+                                dep.id,
+                                node.id,
+                                'IMPACTS',
+                                `${node.path} imports ${dep.path}`
+                            );
+                        }
+                    }
+                }
+
+                // Same-package implicit references across sibling Kotlin files (O(|idents|) inverted index).
+                if (ktMeta?.pkg && !ktMeta.isScript) {
+                    const siblings = ktPackageToNodes.get(ktMeta.pkg) || [];
+                    if (siblings.length > 1) {
+                        const idents = getBodyIdents();
+                        const pkgIdx = getKtPkgIndex(ktMeta.pkg);
+                        for (const ident of idents) {
+                            if (ownTopLevelSet.has(ident) || explicitImportNames.has(ident)) continue;
+                            const candidates = pkgIdx.get(ident);
+                            if (!candidates) continue;
+                            for (const { node: dep, isTypeOrStem } of candidates) {
+                                if (dep.id === node.id) continue;
+                                if (!isTypeOrStem && (candidates.length > 2 || (!/^[A-Z]/.test(ident) && candidates.length > 1))) {
+                                    continue;
+                                }
+                                addEdge(
+                                    dep.id,
+                                    node.id,
+                                    'IMPACTS',
+                                    `${node.path} references same-package ${ident} from ${dep.path}`
+                                );
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (const spec of relImports) {
+                    const dependencyNode = meta.analysis
+                        ? (meta.python ? resolvePython : resolveScript)(node.path, spec)
+                        : resolveImportedCodeNode(node.path, spec, codeByPath, nodeByPath);
+                    if (dependencyNode) {
+                        // File `node` imports `dependencyNode`, so mutating `dependencyNode` impacts caller `node`.
+                        addEdge(
+                            dependencyNode.id,
+                            node.id,
+                            'IMPACTS',
+                            `${node.path} imports ${dependencyNode.path}`
+                        );
+                    }
                 }
             }
 
-            const envKeysRead = extractEnvReads(node.content);
+            const envKeysRead = meta.analysis?.env ?? extractEnvReads(scanContent, node.path);
+            envReadsByNodeId.set(node.id, envKeysRead);
             for (const envKey of envKeysRead) {
                 const candidateEnvIds = new Set();
                 if (nodeById.has(`env:${envKey}`)) {
@@ -721,7 +2134,7 @@ export function compileArtifactsToGraph(artifacts = [], { workspaceName = 'finte
                     candidateEnvIds.add(mappedId);
                 }
                 for (const envNodeId of candidateEnvIds) {
-                    addEdge(node.id, envNodeId, 'READS_ENV', `reads process.env.${envKey}`);
+                    addEdge(node.id, envNodeId, 'READS_ENV', `reads env key ${envKey}`);
                     addEdge(node.id, envNodeId, 'IMPACTS', `reads env key ${envKey}`);
                 }
             }
@@ -768,15 +2181,16 @@ export function compileArtifactsToGraph(artifacts = [], { workspaceName = 'finte
     const conceptSet = new Set();
     const synonymMap = Object.create(null);
 
-    const addIndexedToken = (rawVal) => {
+    const PATH_NOISE = new Set(['src', 'docs', 'md', 'js', 'jsx', 'mjs', 'cjs', 'ts', 'tsx', 'mts', 'cts', 'py', 'pyi', 'kt', 'kts']);
+    const addIndexedToken = (rawVal, filterNoise = false) => {
         const clean = String(rawVal ?? '').trim();
         if (!clean) return;
         const lowered = clean.toLowerCase();
-        if (/^[a-z0-9_:-]{2,}$/.test(lowered) && !FORBIDDEN_OBJECT_KEYS.has(lowered)) {
+        if (/^[a-z0-9_:-]{2,}$/.test(lowered) && !FORBIDDEN_OBJECT_KEYS.has(lowered) && (!filterNoise || !PATH_NOISE.has(lowered))) {
             termSet.add(lowered);
         }
         for (const tok of splitIdentifierTokens(clean)) {
-            if (!FORBIDDEN_OBJECT_KEYS.has(tok)) {
+            if (!FORBIDDEN_OBJECT_KEYS.has(tok) && !PATH_NOISE.has(tok)) {
                 termSet.add(tok);
             }
         }
@@ -784,18 +2198,19 @@ export function compileArtifactsToGraph(artifacts = [], { workspaceName = 'finte
 
     const addSynonymLink = (phrase, nodeId) => {
         const key = String(phrase ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
-        if (!key || FORBIDDEN_OBJECT_KEYS.has(key)) return;
+        if (!key || FORBIDDEN_OBJECT_KEYS.has(key) || PATH_NOISE.has(key)) return;
         if (!Object.hasOwn(synonymMap, key)) {
             synonymMap[key] = [];
         }
-        if (!synonymMap[key].includes(nodeId)) {
+        // Links for each node are emitted together.
+        if (synonymMap[key].at(-1) !== nodeId) {
             synonymMap[key].push(nodeId);
         }
     };
 
     for (const node of nodes) {
         const idSuffix = node.id.includes(':') ? node.id.split(':').slice(1).join(':') : node.id;
-        addIndexedToken(idSuffix);
+        addIndexedToken(idSuffix, true);
 
         const codeMatch = /\b((?:ADR|INC|PR|INV)-[A-Z0-9-]+)\b/i.exec(node.id) || /\b((?:ADR|INC|PR|INV)-[A-Z0-9-]+)\b/i.exec(node.title);
         if (codeMatch) {
@@ -806,43 +2221,46 @@ export function compileArtifactsToGraph(artifacts = [], { workspaceName = 'finte
         }
 
         if (node.path) {
-            const parsedPath = path.posix.parse(node.path);
-            if (parsedPath.name) {
-                const cleanStem = parsedPath.name.replace(/^\.+/, '');
-                if (cleanStem) {
-                    conceptSet.add(cleanStem);
-                    addIndexedToken(cleanStem);
-                    addSynonymLink(cleanStem, node.id);
-                }
+            const base = path.posix.basename(node.path);
+            const cleanStem = base.replace(/(?:\.d)?\.[^.]+$/, '').replace(/^\.+/, '');
+            if (cleanStem && !PATH_NOISE.has(cleanStem.toLowerCase())) {
+                conceptSet.add(cleanStem);
+                addIndexedToken(cleanStem, true);
+                addSynonymLink(cleanStem, node.id);
             }
             for (const seg of node.path.split('/')) {
-                addIndexedToken(seg.replace(/\.[A-Za-z0-9]+$/, ''));
+                addIndexedToken(seg.replace(/(?:\.d)?\.[^.]+$/, ''), true);
             }
         }
 
-        addIndexedToken(node.title);
+        addIndexedToken(node.title, true);
 
         for (const sym of node.symbols) {
-            conceptSet.add(sym);
-            addIndexedToken(sym);
+            if (!PATH_NOISE.has(String(sym).trim().toLowerCase())) conceptSet.add(sym);
+            addIndexedToken(sym, true);
             addSynonymLink(sym, node.id);
         }
 
         if (node.kind === 'code') {
-            for (const extractedSym of extractCodeSymbols(node.content, node.path)) {
-                conceptSet.add(extractedSym);
-                addIndexedToken(extractedSym);
+            const isKotlinCode = isKotlinPath(node.path);
+            const nodeMeta = rawMetaById.get(node.id);
+            const symsForOntology = isKotlinCode
+                ? node.symbols
+                : nodeMeta.analysis?.symbols ?? extractCodeSymbols(nodeMeta.scanContent ?? node.content, node.path, nodeMeta.polyTsData);
+            for (const extractedSym of symsForOntology) {
+                if (!PATH_NOISE.has(String(extractedSym).trim().toLowerCase())) conceptSet.add(extractedSym);
+                addIndexedToken(extractedSym, true);
                 addSynonymLink(extractedSym, node.id);
             }
-            for (const envRead of extractEnvReads(node.content)) {
-                conceptSet.add(envRead);
-                addIndexedToken(envRead);
+            for (const envRead of envReadsByNodeId.get(node.id) || extractEnvReads(nodeMeta.scanContent ?? node.content, node.path)) {
+                if (!PATH_NOISE.has(String(envRead).trim().toLowerCase())) conceptSet.add(envRead);
+                addIndexedToken(envRead, true);
             }
         }
 
         for (const syn of node.synonyms) {
-            conceptSet.add(syn);
-            addIndexedToken(syn);
+            if (!PATH_NOISE.has(String(syn).trim().toLowerCase())) conceptSet.add(syn);
+            addIndexedToken(syn, true);
             addSynonymLink(syn, node.id);
         }
     }
@@ -899,7 +2317,7 @@ function parseMarkdownArtifactMeta(content, relPath) {
     const text = String(content || '');
     const fileStem = path.posix.basename(relPath, path.posix.extname(relPath));
 
-    const headingMatch = /^#\s+(.+)$/m.exec(text);
+    const headingMatch = /^#[ \t]+(.+)$/m.exec(text);
     const title = headingMatch ? headingMatch[1].trim() : fileStem;
 
     const adrMatch = /\b(ADR-\d+)\b/i.exec(relPath) || /\b(ADR-\d+)\b/i.exec(title);
@@ -933,7 +2351,7 @@ function parseMarkdownArtifactMeta(content, relPath) {
         symbols.push(code);
     }
 
-    const supersedesMatch = /^[*-]?\s*Supersedes\s*:\s*([^\r\n]+)/im.exec(text);
+    const supersedesMatch = /^[*-]?[ \t]*Supersedes[ \t]*:[ \t]*([^\r\n]+)/im.exec(text);
     let supersedesRef = null;
     if (supersedesMatch) {
         const supRaw = supersedesMatch[1].trim();
@@ -944,12 +2362,12 @@ function parseMarkdownArtifactMeta(content, relPath) {
         else if (supRaw.includes(':')) supersedesRef = supRaw.split(/[,\s]/)[0].trim();
     }
 
-    const validFromMatch = /^[*-]?\s*(?:Valid-From|Effective|Date)\s*:\s*(\d{4}-\d{2}-\d{2})/im.exec(text);
-    const retiredAtMatch = /^[*-]?\s*(?:Retired-At|Deprecated-At|Superseded-At)\s*:\s*(\d{4}-\d{2}-\d{2})/im.exec(text);
-    const statusSuperseded = /^[*-]?\s*Status\s*:\s*(?:Superseded|Retired|Deprecated)\b/im.test(text);
+    const validFromMatch = /^[*-]?[ \t]*(?:Valid-From|Effective|Date)[ \t]*:[ \t]*(\d{4}-\d{2}-\d{2})/im.exec(text);
+    const retiredAtMatch = /^[*-]?[ \t]*(?:Retired-At|Deprecated-At|Superseded-At)[ \t]*:[ \t]*(\d{4}-\d{2}-\d{2})/im.exec(text);
+    const statusSuperseded = /^[*-]?[ \t]*Status[ \t]*:[ \t]*(?:Superseded|Retired|Deprecated)\b/im.test(text);
 
     const parseTargetList = (headerName) => {
-        const re = new RegExp(`^[*-]?\\s*${headerName}\\s*:\\s*([^\\r\\n]+)`, 'gim');
+        const re = new RegExp(`^[*-]?[ \\t]*${headerName}[ \\t]*:[ \\t]*([^\\r\\n]+)`, 'gim');
         const refs = [];
         let m;
         while ((m = re.exec(text)) !== null) {
@@ -981,13 +2399,13 @@ function parseMarkdownArtifactMeta(content, relPath) {
  *
  * @param {string} targetDir - Directory path to scan
  * @param {object} [options={}] - Scan options
- * @param {number} [options.maxFiles=120] - Maximum files to ingest (`1..1000`)
+ * @param {number} [options.maxFiles=120] - Maximum files to ingest (`1..4000`)
  * @param {string} [options.workspaceName] - Optional logical workspace label
  * @returns {{ ok: boolean, tool: string, summary: string, data?: object, error?: object }}
  */
 export function compileDirectoryToGraph(
     targetDir,
-    { maxFiles = 120, workspaceName, rejectSymlinkRoot = false } = {}
+    { maxFiles = 120, workspaceName, rejectSymlinkRoot = false, workspaceRoot } = {}
 ) {
     if (!targetDir || typeof targetDir !== 'string' || !targetDir.trim()) {
         return errorEnvelope(
@@ -1043,15 +2461,61 @@ export function compileDirectoryToGraph(
         );
     }
 
-    const boundedMaxFiles = Math.max(1, Math.min(Number(maxFiles) || 120, 1000));
+    let boundedMaxFiles = 120;
+    if (maxFiles !== undefined) {
+        const parsedMax = Number(maxFiles);
+        if (
+            maxFiles === null ||
+            typeof maxFiles === 'boolean' ||
+            typeof maxFiles === 'object' ||
+            !Number.isInteger(parsedMax) ||
+            parsedMax < 1 ||
+            parsedMax > 4000
+        ) {
+            return errorEnvelope(
+                'INVALID_MAX_FILES',
+                'maxFiles must be an integer between 1 and 4000.',
+                null,
+                TOOL_NAME
+            );
+        }
+        boundedMaxFiles = parsedMax;
+    }
     const effectiveWorkspace =
         sanitizeMetadataText(workspaceName || path.basename(resolvedRoot) || 'local-workspace').trim() ||
         'local-workspace';
 
     const discoveredFiles = [];
+    const metadata = new Map();
+    const budget = { metadata, files: 0, bytes: 0 };
+    let boundary = null;
+    if (rejectSymlinkRoot) {
+        if (workspaceRoot) {
+            let realBoundary;
+            try {
+                realBoundary = fs.realpathSync(path.resolve(String(workspaceRoot)));
+            } catch {
+                realBoundary = path.resolve(String(workspaceRoot));
+            }
+            if (resolvedRoot !== realBoundary && !resolvedRoot.startsWith(realBoundary + path.sep)) {
+                return errorEnvelope(
+                    'SYMLINK_ROOT_REJECTED',
+                    'Target directory resolves outside the allowed workspace root.',
+                    { target: path.basename(resolvedRoot) },
+                    TOOL_NAME
+                );
+            }
+            boundary = realBoundary;
+        } else {
+            boundary = resolvedRoot;
+        }
+    }
+    const workspacePrefix = readWorkspaceScope(resolvedRoot, budget, boundary);
 
     const walkDirectory = (currentAbsDir) => {
-        if (discoveredFiles.length >= boundedMaxFiles) return;
+        const needFiles = discoveredFiles.length < boundedMaxFiles;
+        const needMetadata = budget.files < MAX_METADATA_FILES && budget.bytes < MAX_METADATA_BYTES;
+        if (!needFiles && !needMetadata) return;
         let entries;
         try {
             entries = fs.readdirSync(currentAbsDir, { withFileTypes: true });
@@ -1059,20 +2523,34 @@ export function compileDirectoryToGraph(
             return;
         }
         entries.sort((a, b) => a.name.localeCompare(b.name));
+        readCompilerMetadata(currentAbsDir, resolvedRoot, entries, budget);
 
         for (const entry of entries) {
-            if (discoveredFiles.length >= boundedMaxFiles) break;
             if (entry.isSymbolicLink()) continue;
 
             const name = entry.name;
             const fullPath = path.join(currentAbsDir, name);
 
             if (entry.isDirectory()) {
-                if (SKIPPED_DIRS.has(name) || name.startsWith('.')) continue;
+                if (
+                    discoveredFiles.length >= boundedMaxFiles &&
+                    (budget.files >= MAX_METADATA_FILES || budget.bytes >= MAX_METADATA_BYTES)
+                ) {
+                    continue;
+                }
+                const relDirPath = path.relative(resolvedRoot, fullPath).split(path.sep).join('/');
+                if (
+                    SKIPPED_DIRS.has(name) ||
+                    name.startsWith('.') ||
+                    (name === 'data' && shouldSkipDataDirectory(fullPath, relDirPath))
+                ) {
+                    continue;
+                }
                 walkDirectory(fullPath);
                 continue;
             }
 
+            if (discoveredFiles.length >= boundedMaxFiles) continue;
             if (!entry.isFile()) continue;
 
             const lowerName = name.toLowerCase();
@@ -1094,7 +2572,8 @@ export function compileDirectoryToGraph(
             } catch {
                 continue;
             }
-            if (fileStat.size <= 0 || fileStat.size > MAX_FILE_BYTES) continue;
+            if (fileStat.size > MAX_FILE_BYTES) continue;
+            if (!fileStat.size && !/^__init__\.pyi?$/.test(name)) continue;
 
             let buf;
             try {
@@ -1126,13 +2605,11 @@ export function compileDirectoryToGraph(
     for (const item of discoveredFiles) {
         if (item.isCode) {
             knownCodeRelPaths.add(item.relPath);
-            const symbols = extractCodeSymbols(item.text, item.relPath);
             stagedArtifacts.push({
                 id: `file:${item.relPath}`,
                 kind: 'code',
                 title: item.relPath,
                 path: item.relPath,
-                symbols,
                 synonyms: [],
                 validFrom: null,
                 retiredAt: null,
@@ -1141,6 +2618,7 @@ export function compileDirectoryToGraph(
                 touchesIds: [],
                 tunedInIds: [],
                 explicitImpactsIds: [],
+                rawContent: item.text,
                 content: sanitizeMetadataText(item.text),
             });
         } else if (item.isEnvTemplate) {
@@ -1184,6 +2662,7 @@ export function compileDirectoryToGraph(
                 touchesIds: [],
                 tunedInIds: [],
                 explicitImpactsIds: [],
+                rawContent: item.text,
                 content: sanitizeMetadataText(item.text),
             };
             stagedArtifacts.push(artifact);
@@ -1214,7 +2693,7 @@ export function compileDirectoryToGraph(
         artifact.tunedInIds = uniqueStrings(mdMeta.rawTunedIn.map(resolveDocReferenceToId).filter(Boolean));
     }
 
-    const graph = compileArtifactsToGraph(stagedArtifacts, { workspaceName: effectiveWorkspace });
+    const graph = compileGraph(stagedArtifacts, effectiveWorkspace, metadata, workspacePrefix);
     return okEnvelope(
         TOOL_NAME,
         `Compiled ${graph.nodes.length} artifacts and ${graph.edges.length} structural edges (${graph.totalRepoTokens} tokens) from ${effectiveWorkspace}`,

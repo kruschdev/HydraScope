@@ -16,6 +16,8 @@ import {
     MAX_QUERY_CHARS
 } from '../utils/validation.js';
 
+const PATH_NOISE = new Set(['src', 'docs', 'md', 'js', 'jsx', 'mjs', 'cjs', 'ts', 'tsx', 'mts', 'cts', 'py', 'pyi', 'kt', 'kts']);
+
 const STOP_AND_FRAMING_WORDS = new Set([
     'a', 'an', 'and', 'are', 'as', 'at', 'be', 'been', 'being', 'before', 'after',
     'between', 'both', 'by', 'can', 'could', 'did', 'do', 'does', 'doing', 'done',
@@ -141,7 +143,7 @@ function splitIdentifierParts(raw) {
     if (!text) return [];
     const expanded = text
         .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-        .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+        .replace(/([A-Z])([A-Z][a-z])/g, '$1 $2')
         .replace(/[/_.:-]+/g, ' ');
     return (expanded.toLowerCase().match(/[a-z0-9]{2,}/g) || []);
 }
@@ -168,17 +170,26 @@ function buildOntologyIndex(graph) {
     const nodeById = new Map();
     const bareIdToNodeId = new Map();
 
-    const addTerm = (term, nodeId = null) => {
+    const addTerm = (term, nodeId = null, skipNoise = false) => {
         const clean = String(term || '').trim().toLowerCase();
         if (!clean || clean.length < 2) return;
-        if (!exactTerms.has(clean)) exactTerms.set(clean, new Set());
-        if (nodeId) exactTerms.get(clean).add(nodeId);
+        if (skipNoise && PATH_NOISE.has(clean)) return;
+        let exactSet = exactTerms.get(clean);
+        if (!exactSet) {
+            exactSet = new Set();
+            exactTerms.set(clean, exactSet);
+        }
+        if (nodeId) exactSet.add(nodeId);
 
         if (!EXTERNAL_SUBSYSTEM_TERMS.has(clean)) {
             const stemmed = stemDomainWord(clean);
-            if (stemmed && stemmed.length >= 3) {
-                if (!stemmedTerms.has(stemmed)) stemmedTerms.set(stemmed, new Set());
-                if (nodeId) stemmedTerms.get(stemmed).add(nodeId);
+            if (stemmed && stemmed.length >= 3 && !(skipNoise && PATH_NOISE.has(stemmed))) {
+                let stemSet = stemmedTerms.get(stemmed);
+                if (!stemSet) {
+                    stemSet = new Set();
+                    stemmedTerms.set(stemmed, stemSet);
+                }
+                if (nodeId) stemSet.add(nodeId);
             }
         }
     };
@@ -190,41 +201,41 @@ function buildOntologyIndex(graph) {
         const bare = bareLogicalId(node.id);
         if (bare) {
             bareIdToNodeId.set(bare.toLowerCase(), node.id);
-            addTerm(bare, node.id);
+            addTerm(bare, node.id, true);
             for (const part of splitIdentifierParts(bare)) {
-                addTerm(part, node.id);
+                addTerm(part, node.id, true);
             }
         }
-        addTerm(node.id, node.id);
+        addTerm(node.id, node.id, true);
 
         if (node.path) {
-            addTerm(node.path, node.id);
+            addTerm(node.path, node.id, true);
             const base = String(node.path).split('/').pop() || '';
             if (base) {
-                addTerm(base, node.id);
-                addTerm(base.replace(/\.[^.]+$/, ''), node.id);
+                addTerm(base, node.id, true);
+                addTerm(base.replace(/(?:\.d)?\.[^.]+$/, ''), node.id, true);
             }
             for (const part of splitIdentifierParts(node.path)) {
-                if (part !== 'src' && part !== 'docs' && part !== 'ts' && part !== 'js' && part !== 'md') {
-                    addTerm(part, node.id);
+                if (!PATH_NOISE.has(part)) {
+                    addTerm(part, node.id, true);
                 }
             }
         }
 
         if (node.title) {
             for (const tok of (String(node.title).toLowerCase().match(/[a-z0-9_-]{2,}/g) || [])) {
-                addTerm(tok, node.id);
+                addTerm(tok, node.id, true);
             }
             for (const part of splitIdentifierParts(node.title)) {
-                addTerm(part, node.id);
+                addTerm(part, node.id, true);
             }
         }
 
         if (Array.isArray(node.symbols)) {
             for (const sym of node.symbols) {
-                addTerm(sym, node.id);
+                addTerm(sym, node.id, true);
                 for (const part of splitIdentifierParts(sym)) {
-                    addTerm(part, node.id);
+                    addTerm(part, node.id, true);
                 }
             }
         }
@@ -232,36 +243,36 @@ function buildOntologyIndex(graph) {
         if (Array.isArray(node.synonyms)) {
             for (const syn of node.synonyms) {
                 const key = String(syn || '').trim().toLowerCase();
-                if (!key) continue;
+                if (!key || PATH_NOISE.has(key)) continue;
                 synonyms.set(key, node.id);
                 for (const part of splitIdentifierParts(key)) {
-                    addTerm(part, node.id);
+                    addTerm(part, node.id, true);
                 }
             }
         }
 
         if (node.content) {
             const contentStr = String(node.content);
-            const artifactIds = contentStr.match(/\b(?:ADR|INC|PR|INV)-[A-Za-z0-9_-]+\b/g) || [];
+            const artifactIds = new Set(contentStr.match(/\b(?:ADR|INC|PR|INV)-[A-Za-z0-9_-]+\b/g) || []);
             for (const aid of artifactIds) addTerm(aid, node.id);
-            const envVars = contentStr.match(/\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/g) || [];
+            const envVars = new Set(contentStr.match(/\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/g) || []);
             for (const envKey of envVars) {
                 addTerm(envKey, node.id);
                 for (const part of splitIdentifierParts(envKey)) {
-                    addTerm(part, node.id);
+                    addTerm(part, node.id, true);
                 }
             }
-            const camelTokens = contentStr.match(/\b[a-z]+[A-Z][A-Za-z0-9]*\b|\b[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*\b/g) || [];
+            const camelTokens = new Set(contentStr.match(/\b[a-z]+[A-Z][A-Za-z0-9]*\b|\b[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*\b/g) || []);
             for (const ct of camelTokens) {
                 addTerm(ct, node.id);
                 for (const part of splitIdentifierParts(ct)) {
-                    addTerm(part, node.id);
+                    addTerm(part, node.id, true);
                 }
             }
-            const contentWords = contentStr.toLowerCase().match(/[a-z][a-z0-9_-]{2,}/g) || [];
+            const contentWords = new Set(contentStr.toLowerCase().match(/[a-z][a-z0-9_-]{2,}/g) || []);
             for (const cw of contentWords) {
-                if (!STOP_AND_FRAMING_WORDS.has(cw) && !EXTERNAL_SUBSYSTEM_TERMS.has(cw)) {
-                    addTerm(cw, node.id);
+                if (!STOP_AND_FRAMING_WORDS.has(cw) && !EXTERNAL_SUBSYSTEM_TERMS.has(cw) && !PATH_NOISE.has(cw)) {
+                    addTerm(cw, node.id, true);
                 }
             }
         }
@@ -270,29 +281,29 @@ function buildOntologyIndex(graph) {
     const ont = graph?.ontology || {};
     if (Array.isArray(ont.terms)) {
         for (const term of ont.terms) {
-            if (typeof term === 'string' && !FORBIDDEN_OBJECT_KEYS.has(term)) {
-                addTerm(term, null);
+            if (typeof term === 'string' && !FORBIDDEN_OBJECT_KEYS.has(term) && !PATH_NOISE.has(term.toLowerCase())) {
+                addTerm(term, null, true);
             }
         }
     } else if (ont.terms && typeof ont.terms === 'object') {
         for (const [term, mapped] of Object.entries(ont.terms)) {
-            if (FORBIDDEN_OBJECT_KEYS.has(term)) continue;
+            if (FORBIDDEN_OBJECT_KEYS.has(term) || PATH_NOISE.has(term.toLowerCase())) continue;
             if (Array.isArray(mapped)) {
-                if (mapped.length === 0) addTerm(term, null);
-                for (const id of mapped) addTerm(term, id);
+                if (mapped.length === 0) addTerm(term, null, true);
+                for (const id of mapped) addTerm(term, id, true);
             } else if (typeof mapped === 'string') {
-                addTerm(term, mapped);
+                addTerm(term, mapped, true);
             } else if (mapped) {
-                addTerm(term, null);
+                addTerm(term, null, true);
             }
         }
     }
 
     if (Array.isArray(ont.knownConcepts)) {
         for (const concept of ont.knownConcepts) {
-            addTerm(concept, null);
+            addTerm(concept, null, true);
             for (const part of splitIdentifierParts(concept)) {
-                addTerm(part, null);
+                addTerm(part, null, true);
             }
         }
     }
@@ -301,7 +312,7 @@ function buildOntologyIndex(graph) {
         for (const [phrase, target] of Object.entries(ont.synonyms)) {
             if (FORBIDDEN_OBJECT_KEYS.has(phrase)) continue;
             const cleanPhrase = String(phrase || '').trim().toLowerCase();
-            if (!cleanPhrase) continue;
+            if (!cleanPhrase || PATH_NOISE.has(cleanPhrase)) continue;
             const targetStr = Array.isArray(target) ? String(target[0] || '') : String(target || '');
             synonyms.set(cleanPhrase, targetStr);
         }
@@ -345,7 +356,7 @@ export function isNodeActiveAt(node, asOf = null) {
  * @param {string} query
  * @returns {object} `INV-LEGO-01` envelope
  */
-export function checkAnswerable(graph, query) {
+export function checkAnswerable(graph, query, prebuiltIndex = null) {
     if (!graph || !Array.isArray(graph.nodes)) {
         return errorEnvelope(
             'INVALID_GRAPH',
@@ -355,7 +366,7 @@ export function checkAnswerable(graph, query) {
         );
     }
 
-    const rawQuery = String(query ?? '').trim();
+    const rawQuery = String(query ?? '').trim().slice(0, MAX_QUERY_CHARS);
     if (!rawQuery) {
         return okEnvelope('hydrascope.check_answerable', 'Rejected empty query pre-flight', {
             answerable: false,
@@ -366,7 +377,7 @@ export function checkAnswerable(graph, query) {
         });
     }
 
-    const idx = buildOntologyIndex(graph);
+    const idx = prebuiltIndex || buildOntologyIndex(graph);
     const strippedDatesQuery = rawQuery.replace(/\b\d{4}-\d{2}-\d{2}\b/g, ' ');
     const lowerQuery = strippedDatesQuery.toLowerCase();
 
@@ -376,7 +387,7 @@ export function checkAnswerable(graph, query) {
     const ungroundedDomainCandidates = [];
 
     for (const [phrase, target] of idx.synonyms.entries()) {
-        if (phrase.length >= 3 && lowerQuery.includes(phrase)) {
+        if (phrase.length >= 3 && !PATH_NOISE.has(phrase) && lowerQuery.includes(phrase)) {
             synonymMatches.push(`${phrase} -> ${target}`);
             groundedSet.add(phrase);
         }
@@ -428,7 +439,7 @@ export function checkAnswerable(graph, query) {
             continue;
         }
 
-        if (STOP_AND_FRAMING_WORDS.has(token)) continue;
+        if (STOP_AND_FRAMING_WORDS.has(token) || PATH_NOISE.has(token)) continue;
         const stemmed = stemDomainWord(token);
         if (STOP_AND_FRAMING_WORDS.has(stemmed)) continue;
 
@@ -506,8 +517,9 @@ function selectSeedNodes(graph, query, idx) {
     const rawQuery = String(query || '').replace(/\b\d{4}-\d{2}-\d{2}\b/g, ' ');
     const lowerQuery = rawQuery.toLowerCase();
     const queryTokens = (lowerQuery.match(/[a-z0-9][a-z0-9_-]*/g) || []).filter(
-        (t) => t.length >= 2 && !STOP_AND_FRAMING_WORDS.has(t) && !STOP_AND_FRAMING_WORDS.has(stemDomainWord(t))
+        (t) => t.length >= 2 && !PATH_NOISE.has(t) && !STOP_AND_FRAMING_WORDS.has(t) && !STOP_AND_FRAMING_WORDS.has(stemDomainWord(t))
     );
+    const preparedQueryTokens = queryTokens.map((tok) => [tok, stemDomainWord(tok)]);
 
     const edges = (Array.isArray(graph.edges) ? graph.edges : []).map(normalizeEdge).filter(Boolean);
     const degreeByNode = new Map();
@@ -518,7 +530,7 @@ function selectSeedNodes(graph, query, idx) {
 
     const synonymTargetBoost = new Map();
     for (const [phrase, target] of idx.synonyms.entries()) {
-        if (phrase.length >= 3 && lowerQuery.includes(phrase)) {
+        if (phrase.length >= 3 && !PATH_NOISE.has(phrase) && lowerQuery.includes(phrase)) {
             const resolved = idx.nodeById.has(target)
                 ? target
                 : (idx.bareIdToNodeId.get(target.toLowerCase()) || target);
@@ -538,9 +550,10 @@ function selectSeedNodes(graph, query, idx) {
         let lexicalScore = 0;
 
         const bareId = bareLogicalId(node.id).toLowerCase();
-        if (bareId.length >= 3 && lowerQuery.includes(bareId)) {
+        const fullId = String(node.id).toLowerCase();
+        if (bareId.length >= 3 && !PATH_NOISE.has(bareId) && lowerQuery.includes(bareId)) {
             lexicalScore += 125;
-        } else if (lowerQuery.includes(String(node.id).toLowerCase())) {
+        } else if (fullId.length >= 3 && !PATH_NOISE.has(fullId) && lowerQuery.includes(fullId)) {
             lexicalScore += 125;
         }
 
@@ -551,7 +564,7 @@ function selectSeedNodes(graph, query, idx) {
         if (Array.isArray(node.synonyms)) {
             for (const syn of node.synonyms) {
                 const s = String(syn || '').trim().toLowerCase();
-                if (s.length >= 3 && lowerQuery.includes(s)) {
+                if (s.length >= 3 && !PATH_NOISE.has(s) && lowerQuery.includes(s)) {
                     lexicalScore += 80;
                 }
             }
@@ -562,10 +575,11 @@ function selectSeedNodes(graph, query, idx) {
         for (const sym of (Array.isArray(node.symbols) ? node.symbols : [])) {
             const lowerSym = String(sym).toLowerCase();
             symbolSet.add(lowerSym);
-            if (lowerSym.length >= 3 && lowerQuery.includes(lowerSym)) {
+            if (lowerSym.length >= 3 && !PATH_NOISE.has(lowerSym) && lowerQuery.includes(lowerSym)) {
                 lexicalScore += 120;
             }
             for (const p of splitIdentifierParts(sym)) {
+                if (PATH_NOISE.has(p)) continue;
                 symbolParts.add(p);
                 symbolParts.add(stemDomainWord(p));
             }
@@ -573,11 +587,12 @@ function selectSeedNodes(graph, query, idx) {
 
         const pathParts = new Set();
         if (node.path) {
-            const baseStem = (String(node.path).split('/').pop() || '').replace(/\.[^.]+$/, '').toLowerCase();
-            if (baseStem.length >= 3 && lowerQuery.includes(baseStem)) {
+            const baseStem = (String(node.path).split('/').pop() || '').replace(/(?:\.d)?\.[^.]+$/, '').toLowerCase();
+            if (baseStem.length >= 3 && !PATH_NOISE.has(baseStem) && lowerQuery.includes(baseStem)) {
                 lexicalScore += 55;
             }
             for (const p of splitIdentifierParts(node.path)) {
+                if (PATH_NOISE.has(p)) continue;
                 pathParts.add(p);
                 pathParts.add(stemDomainWord(p));
             }
@@ -586,14 +601,14 @@ function selectSeedNodes(graph, query, idx) {
         const titleParts = new Set();
         if (node.title) {
             for (const p of splitIdentifierParts(node.title)) {
+                if (PATH_NOISE.has(p)) continue;
                 titleParts.add(p);
                 titleParts.add(stemDomainWord(p));
             }
         }
 
-        const contentLower = String(node.content || '').toLowerCase();
-        for (const tok of queryTokens) {
-            const stem = stemDomainWord(tok);
+        let contentLower = null;
+        for (const [tok, stem] of preparedQueryTokens) {
             let matchedStructured = false;
             if (symbolSet.has(tok) || symbolParts.has(tok) || symbolParts.has(stem)) {
                 lexicalScore += 30;
@@ -612,8 +627,11 @@ function selectSeedNodes(graph, query, idx) {
                 lexicalScore += 14;
                 matchedStructured = true;
             }
-            if (!matchedStructured && contentLower.includes(tok)) {
-                lexicalScore += 3;
+            if (!matchedStructured) {
+                if (contentLower === null) contentLower = String(node.content || '').toLowerCase();
+                if (contentLower.includes(tok)) {
+                    lexicalScore += 3;
+                }
             }
         }
 
@@ -651,7 +669,33 @@ function selectSeedNodes(graph, query, idx) {
  * Walk the connected `:SUPERSEDES` lineage component around `startNodeId` and partition
  * active member(s) at `asOf` vs retired predecessors (`retiredAt <= asOf` or `!asOf && !active`).
  */
-function resolveSupersedesComponent(startNodeId, nodeById, edges, asOf) {
+function buildAdjacencyIndex(edges) {
+    const outAdj = new Map();
+    const inAdj = new Map();
+    const supersedesAdj = new Map();
+    const incomingGoverns = new Map();
+    const pushAdj = (map, key, val) => {
+        let list = map.get(key);
+        if (!list) {
+            list = [];
+            map.set(key, list);
+        }
+        list.push(val);
+    };
+    for (const e of edges) {
+        pushAdj(outAdj, e.from, e);
+        pushAdj(inAdj, e.to, e);
+        if (e.type === 'SUPERSEDES') {
+            pushAdj(supersedesAdj, e.from, e);
+            pushAdj(supersedesAdj, e.to, e);
+        } else if (e.type === 'GOVERNS') {
+            pushAdj(incomingGoverns, e.to, e);
+        }
+    }
+    return { outAdj, inAdj, supersedesAdj, incomingGoverns };
+}
+
+function resolveSupersedesComponent(startNodeId, nodeById, edges, asOf, adj = null) {
     const asOfCheck = validateOptionalAsOf(asOf);
     const cleanAsOf = asOfCheck.ok ? asOfCheck.value : null;
     const componentIds = new Set();
@@ -669,7 +713,8 @@ function resolveSupersedesComponent(startNodeId, nodeById, edges, asOf) {
             queue.push(currNode.supersededBy);
         }
 
-        for (const e of edges) {
+        const supList = adj ? (adj.supersedesAdj.get(currId) || []) : edges;
+        for (const e of supList) {
             if (e.type !== 'SUPERSEDES') continue;
             if (e.from === currId && !componentIds.has(e.to)) {
                 usedSupersedesEdges.push(e);
@@ -700,7 +745,8 @@ function resolveSupersedesComponent(startNodeId, nodeById, edges, asOf) {
             if (retiredByDate) {
                 let supersededBy = member.supersededBy || null;
                 if (!supersededBy) {
-                    const incomingSup = edges.find((e) => e.type === 'SUPERSEDES' && e.to === member.id);
+                    const supCandidates = adj ? (adj.supersedesAdj.get(member.id) || []) : edges;
+                    const incomingSup = supCandidates.find((e) => e.type === 'SUPERSEDES' && e.to === member.id);
                     if (incomingSup) supersededBy = incomingSup.from;
                 }
                 retiredMembers.push({
@@ -715,16 +761,16 @@ function resolveSupersedesComponent(startNodeId, nodeById, edges, asOf) {
         }
     }
 
-    return { activeMembers, retiredMembers, usedSupersedesEdges };
+    return { componentIds, activeMembers, retiredMembers, usedSupersedesEdges };
 }
 
 /**
  * Extract a compact high-signal structural excerpt when full file content exceeds remaining budget.
  */
-function formatCompactNodeExcerpt(node, maxTokens) {
+function formatCompactNodeExcerpt(node, maxTokens, precomputedFullTokens = undefined) {
     const rawContent = String(node.content || '').trim();
     if (!rawContent) return '';
-    const fullTokens = estimateStructuralTokens(rawContent);
+    const fullTokens = precomputedFullTokens !== undefined ? precomputedFullTokens : estimateStructuralTokens(rawContent);
     if (fullTokens <= maxTokens) return rawContent;
 
     const maxBytes = Math.max(48, Math.floor(maxTokens * 4) - 16);
@@ -802,8 +848,9 @@ export async function traverseStructuralContext(
             ? Number(graph.totalRepoTokens)
             : graph.nodes.reduce((sum, n) => sum + (Number(n?.tokens) || estimateStructuralTokens(n?.content || '')), 0);
 
-    // Step 1: Pre-flight ontology answerability gate
-    const answerCheck = checkAnswerable(graph, boundedQuery);
+    // Step 1: Pre-flight ontology answerability gate (build OntologyIndex once and reuse)
+    const idx = buildOntologyIndex(graph);
+    const answerCheck = checkAnswerable(graph, boundedQuery, idx);
     const answerability = answerCheck.data;
     if (!answerability.answerable) {
         return okEnvelope(
@@ -834,9 +881,9 @@ export async function traverseStructuralContext(
         );
     }
 
-    // Step 2: Structural seed selection
-    const idx = buildOntologyIndex(graph);
+    // Step 2: Structural seed selection & O(|E|) adjacency indexing
     const edges = (Array.isArray(graph.edges) ? graph.edges : []).map(normalizeEdge).filter(Boolean);
+    const adj = buildAdjacencyIndex(edges);
     const rawSeeds = selectSeedNodes(graph, boundedQuery, idx);
 
     const retiredBlockedMap = new Map();
@@ -849,12 +896,25 @@ export async function traverseStructuralContext(
         }
     };
 
+    const lineageCache = new Map();
+    const getLineage = (id) => {
+        let hit = lineageCache.get(id);
+        if (!hit) {
+            hit = resolveSupersedesComponent(id, idx.nodeById, edges, cleanAsOf, adj);
+            for (const cid of hit.componentIds) {
+                lineageCache.set(cid, hit);
+            }
+            lineageCache.set(id, hit);
+        }
+        return hit;
+    };
+
     const activeSeedEntries = [];
     for (const entry of rawSeeds) {
         if (isNodeActiveAt(entry.node, cleanAsOf)) {
             activeSeedEntries.push(entry);
         } else {
-            const lineage = resolveSupersedesComponent(entry.node.id, idx.nodeById, edges, cleanAsOf);
+            const lineage = getLineage(entry.node.id);
             for (const r of lineage.retiredMembers) retiredBlockedMap.set(r.id, r);
             for (const se of lineage.usedSupersedesEdges) recordEdge(se);
             for (const replacement of lineage.activeMembers) {
@@ -934,8 +994,8 @@ export async function traverseStructuralContext(
         bfsQueue.push({ id: seed.node.id, hop: 0 });
 
         // If a seed is a governing decision/invariant, also pull active targets it GOVERNS at hop 1
-        for (const e of edges) {
-            if (e.type === 'GOVERNS' && e.from === seed.node.id) {
+        for (const e of adj.outAdj.get(seed.node.id) || []) {
+            if (e.type === 'GOVERNS') {
                 const target = idx.nodeById.get(e.to);
                 if (target && isNodeActiveAt(target, cleanAsOf) && !reachedMap.has(target.id)) {
                     recordEdge(e);
@@ -951,59 +1011,65 @@ export async function traverseStructuralContext(
         }
     }
 
-    while (bfsQueue.length > 0) {
-        const { id: currId, hop } = bfsQueue.shift();
+    let bfsIdx = 0;
+    while (bfsIdx < bfsQueue.length) {
+        const { id: currId, hop } = bfsQueue[bfsIdx++];
         if (hop >= effectiveMaxHops) continue;
 
-        for (const edge of edges) {
-            let nextId = null;
-            let edgePriority = 3;
+        const outEdges = adj.outAdj.get(currId) || [];
+        const inEdges = adj.inAdj.get(currId) || [];
+        for (let pass = 0; pass < 2; pass++) {
+            const list = pass === 0 ? outEdges : inEdges;
+            for (const edge of list) {
+                let nextId = null;
+                let edgePriority = 3;
 
-            if (edge.from === currId && FORWARD_TRAVERSAL_TYPES.has(edge.type)) {
-                nextId = edge.to;
-                edgePriority =
-                    edge.type === 'IMPACTS' ||
-                    edge.type === 'READS_ENV' ||
-                    edge.type === 'TUNED_IN' ||
-                    edge.type === 'TOUCHED'
-                        ? 2
-                        : 3;
-            } else if (edge.to === currId && REVERSE_TRAVERSAL_TYPES.has(edge.type)) {
-                nextId = edge.from;
-                edgePriority = edge.type === 'TUNED_IN' || edge.type === 'READS_ENV' || edge.type === 'TOUCHED' ? 2 : 4;
-            }
-
-            if (!nextId) continue;
-            const candidate = idx.nodeById.get(nextId);
-            if (!candidate) continue;
-
-            if (!isNodeActiveAt(candidate, cleanAsOf)) {
-                const lineage = resolveSupersedesComponent(candidate.id, idx.nodeById, edges, cleanAsOf);
-                for (const r of lineage.retiredMembers) retiredBlockedMap.set(r.id, r);
-                for (const se of lineage.usedSupersedesEdges) recordEdge(se);
-                for (const activeRep of lineage.activeMembers) {
-                    if (!reachedMap.has(activeRep.id)) {
-                        reachedMap.set(activeRep.id, {
-                            node: activeRep,
-                            hop: hop + 1,
-                            role: 'superseding_replacement',
-                            priority: 2,
-                        });
-                        bfsQueue.push({ id: activeRep.id, hop: hop + 1 });
-                    }
+                if (pass === 0 && FORWARD_TRAVERSAL_TYPES.has(edge.type)) {
+                    nextId = edge.to;
+                    edgePriority =
+                        edge.type === 'IMPACTS' ||
+                        edge.type === 'READS_ENV' ||
+                        edge.type === 'TUNED_IN' ||
+                        edge.type === 'TOUCHED'
+                            ? 2
+                            : 3;
+                } else if (pass === 1 && REVERSE_TRAVERSAL_TYPES.has(edge.type)) {
+                    nextId = edge.from;
+                    edgePriority = edge.type === 'TUNED_IN' || edge.type === 'READS_ENV' || edge.type === 'TOUCHED' ? 2 : 4;
                 }
-                continue;
-            }
 
-            recordEdge(edge);
-            if (!reachedMap.has(candidate.id)) {
-                reachedMap.set(candidate.id, {
-                    node: candidate,
-                    hop: hop + 1,
-                    role: `hop_${hop + 1}_${edge.type.toLowerCase()}`,
-                    priority: edgePriority,
-                });
-                bfsQueue.push({ id: candidate.id, hop: hop + 1 });
+                if (!nextId) continue;
+                const candidate = idx.nodeById.get(nextId);
+                if (!candidate) continue;
+
+                if (!isNodeActiveAt(candidate, cleanAsOf)) {
+                    const lineage = getLineage(candidate.id);
+                    for (const r of lineage.retiredMembers) retiredBlockedMap.set(r.id, r);
+                    for (const se of lineage.usedSupersedesEdges) recordEdge(se);
+                    for (const activeRep of lineage.activeMembers) {
+                        if (!reachedMap.has(activeRep.id)) {
+                            reachedMap.set(activeRep.id, {
+                                node: activeRep,
+                                hop: hop + 1,
+                                role: 'superseding_replacement',
+                                priority: 2,
+                            });
+                            bfsQueue.push({ id: activeRep.id, hop: hop + 1 });
+                        }
+                    }
+                    continue;
+                }
+
+                recordEdge(edge);
+                if (!reachedMap.has(candidate.id)) {
+                    reachedMap.set(candidate.id, {
+                        node: candidate,
+                        hop: hop + 1,
+                        role: `hop_${hop + 1}_${edge.type.toLowerCase()}`,
+                        priority: edgePriority,
+                    });
+                    bfsQueue.push({ id: candidate.id, hop: hop + 1 });
+                }
             }
         }
     }
@@ -1016,7 +1082,7 @@ export async function traverseStructuralContext(
             const liveNode = idx.nodeById.get(lid);
             if (!liveNode) continue;
             if (!isNodeActiveAt(liveNode, cleanAsOf)) {
-                const lineage = resolveSupersedesComponent(liveNode.id, idx.nodeById, edges, cleanAsOf);
+                const lineage = getLineage(liveNode.id);
                 for (const r of lineage.retiredMembers) retiredBlockedMap.set(r.id, r);
                 for (const se of lineage.usedSupersedesEdges) recordEdge(se);
                 for (const activeRep of lineage.activeMembers) {
@@ -1043,16 +1109,15 @@ export async function traverseStructuralContext(
     // Inspect incoming :GOVERNS and connected :SUPERSEDES chains on every reached node
     const snapshotIds = [...reachedMap.keys()];
     for (const nodeId of snapshotIds) {
-        const lineageSelf = resolveSupersedesComponent(nodeId, idx.nodeById, edges, cleanAsOf);
+        const lineageSelf = getLineage(nodeId);
         for (const r of lineageSelf.retiredMembers) retiredBlockedMap.set(r.id, r);
         for (const se of lineageSelf.usedSupersedesEdges) recordEdge(se);
 
-        for (const edge of edges) {
-            if (edge.type !== 'GOVERNS' || edge.to !== nodeId) continue;
+        for (const edge of adj.incomingGoverns.get(nodeId) || []) {
             const govNode = idx.nodeById.get(edge.from);
             if (!govNode) continue;
 
-            const lineage = resolveSupersedesComponent(govNode.id, idx.nodeById, edges, cleanAsOf);
+            const lineage = getLineage(govNode.id);
             for (const r of lineage.retiredMembers) retiredBlockedMap.set(r.id, r);
             for (const se of lineage.usedSupersedesEdges) recordEdge(se);
 
@@ -1101,20 +1166,33 @@ export async function traverseStructuralContext(
     const bodySections = [headerBlock];
     const activeIncludedIds = new Set();
 
+    const entryRawTokens = orderedEntries.map((item) => {
+        const precomputed = Number(item.node.tokens);
+        return precomputed > 0 ? precomputed : estimateStructuralTokens(item.node.content || '');
+    });
+    let remainingNeededTokens = 0;
+    for (let k = 0; k < entryRawTokens.length; k++) {
+        remainingNeededTokens += entryRawTokens[k] + 24;
+    }
+
+    let consecutiveHeaderSkips = 0;
     for (let i = 0; i < orderedEntries.length; i++) {
         const entry = orderedEntries[i];
+        const rawTokens = entryRawTokens[i];
+        const totalNeededForRemaining = remainingNeededTokens;
+        remainingNeededTokens -= rawTokens + 24;
+
         const remainingSlots = Math.max(1, orderedEntries.length - i);
         const remainingBudget = effectiveBudget - usedTokens;
         if (remainingBudget < 24) break;
 
         const metaHeader = `--- [${entry.node.id}] (${entry.node.kind || 'node'} | hop=${entry.hop}${entry.node.path ? ` | ${entry.node.path}` : ''}) ---`;
         const metaTokens = estimateStructuralTokens(metaHeader) + 2;
-        if (remainingBudget <= metaTokens + 12) continue;
-
-        const rawTokens = estimateStructuralTokens(entry.node.content || '');
-        const totalNeededForRemaining = orderedEntries
-            .slice(i)
-            .reduce((acc, item) => acc + estimateStructuralTokens(item.node.content || '') + 24, 0);
+        if (remainingBudget <= metaTokens + 12) {
+            if (remainingBudget < 32 && ++consecutiveHeaderSkips >= 8) break;
+            continue;
+        }
+        consecutiveHeaderSkips = 0;
 
         const hardCeilingForNode = Math.max(12, remainingBudget - metaTokens - 2);
         const fairShareForNode = Math.max(
@@ -1126,7 +1204,7 @@ export async function traverseStructuralContext(
                 ? hardCeilingForNode
                 : Math.min(hardCeilingForNode, fairShareForNode);
 
-        const excerpt = formatCompactNodeExcerpt(entry.node, Math.min(rawTokens, maxExcerptTokens));
+        const excerpt = formatCompactNodeExcerpt(entry.node, Math.min(rawTokens, maxExcerptTokens), rawTokens);
         const section = excerpt ? `${metaHeader}\n${excerpt}` : metaHeader;
         const sectionTokens = estimateStructuralTokens(section) + 1;
         if (usedTokens + sectionTokens > effectiveBudget && traversedNodes.length > 0) {
@@ -1321,13 +1399,21 @@ export async function supersedeDecisionInGraph(
         .filter((e) => e && e.type === 'GOVERNS' && e.from === oldNode.id)
         .map((e) => e.to);
 
+    const existingNodeIds = new Set(graph.nodes.map((n) => n.id));
+    const existingEdgeKeys = new Set(
+        graph.edges
+            .map(normalizeEdge)
+            .filter(Boolean)
+            .map((e) => `${e.from}|${e.type}|${e.to}`)
+    );
+
     const requestedTargets = sanitizedGovernsIds.length > 0
         ? sanitizedGovernsIds
             .map((gid) => {
                 const match =
                     graph.nodes.find((n) => n.id === gid) ||
                     graph.nodes.find((n) => bareLogicalId(n.id).toLowerCase() === bareLogicalId(gid).toLowerCase());
-                return match ? match.id : gid;
+                return match ? match.id : null;
             })
             .filter(Boolean)
         : inheritedTargets;
@@ -1364,6 +1450,10 @@ export async function supersedeDecisionInGraph(
     ];
 
     for (const targetId of new Set(requestedTargets)) {
+        if (!targetId || targetId === newNode.id || !existingNodeIds.has(targetId)) continue;
+        const key = `${newNode.id}|GOVERNS|${targetId}`;
+        if (existingEdgeKeys.has(key)) continue;
+        existingEdgeKeys.add(key);
         newEdges.push({
             from: newNode.id,
             to: targetId,
@@ -1394,13 +1484,13 @@ export async function supersedeDecisionInGraph(
 
     const newConceptTokens = new Set([
         bareLogicalId(newNode.id).toLowerCase(),
-        ...splitIdentifierParts(cleanTitle),
+        ...splitIdentifierParts(cleanTitle).filter((w) => !PATH_NOISE.has(w)),
         ...(cleanContent.toLowerCase().match(/[a-z][a-z0-9_-]{2,}/g) || []).filter(
-            (w) => !STOP_AND_FRAMING_WORDS.has(w) && !EXTERNAL_SUBSYSTEM_TERMS.has(w)
+            (w) => !STOP_AND_FRAMING_WORDS.has(w) && !EXTERNAL_SUBSYSTEM_TERMS.has(w) && !PATH_NOISE.has(w)
         ),
     ]);
     for (const tok of newConceptTokens) {
-        if (!tok || FORBIDDEN_OBJECT_KEYS.has(tok)) continue;
+        if (!tok || FORBIDDEN_OBJECT_KEYS.has(tok) || PATH_NOISE.has(tok)) continue;
         if (!Object.hasOwn(graph.ontology.terms, tok) || !Array.isArray(graph.ontology.terms[tok])) {
             graph.ontology.terms[tok] = [];
         }

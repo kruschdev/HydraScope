@@ -35,7 +35,7 @@ import { buildDynamicScenariosForGraph } from './utils/validation.js';
 
 export async function createHydraScopeRuntime(options = {}) {
     const preferOllama = options.preferOllama !== false;
-    const projectRoot = options.projectRoot || config.projectRoot;
+    const projectRoot = path.resolve(options.projectRoot || config.projectRoot);
 
     // Best-effort preload of optional WebAssembly Tree-sitter grammars if present in workspace.
     try {
@@ -44,6 +44,7 @@ export async function createHydraScopeRuntime(options = {}) {
             searchRoots: [
                 projectRoot,
                 path.join(projectRoot, 'projects', 'deadbolt'),
+                path.resolve(config.projectRoot, '..', 'deadbolt'),
             ].filter(Boolean),
         });
     } catch {
@@ -263,12 +264,14 @@ export async function createHydraScopeRuntime(options = {}) {
             });
             baseRepoGraph = activeGraph;
             if (selfGraphAdapter) {
-                for (const targetId of governsIds) {
+                const resolvedNewId = res.data?.newNode?.id || newId;
+                const addedGoverns = (res.data?.addedEdges || []).filter((e) => e.type === 'GOVERNS' && e.to && e.to !== resolvedNewId);
+                for (const edge of addedGoverns) {
                     await selfGraphAdapter.recordActiveRule({
-                        targetLogicalId: targetId,
-                        decisionLogicalId: newId,
-                        title,
-                        effectiveAt: effectiveAt || null
+                        targetLogicalId: edge.to,
+                        decisionLogicalId: resolvedNewId,
+                        title: res.data?.newNode?.title || title,
+                        effectiveAt: res.data?.effectiveAt || effectiveAt || null
                     });
                 }
             }
@@ -276,8 +279,26 @@ export async function createHydraScopeRuntime(options = {}) {
         });
     }
 
-    function ingestDirectory(targetDir, { allowExternalPaths = false } = {}) {
+    function ingestDirectory(targetDir, { allowExternalPaths = false, maxFiles } = {}) {
         return withMutationLock(async () => {
+            if (maxFiles !== undefined) {
+                const parsedMax = Number(maxFiles);
+                if (
+                    maxFiles === null ||
+                    typeof maxFiles === 'boolean' ||
+                    typeof maxFiles === 'object' ||
+                    !Number.isInteger(parsedMax) ||
+                    parsedMax < 1 ||
+                    parsedMax > 4000
+                ) {
+                    return errorEnvelope(
+                        'INVALID_MAX_FILES',
+                        'maxFiles must be an integer between 1 and 4000.',
+                        null,
+                        'hydrascope.ingest_dir'
+                    );
+                }
+            }
             const cleanTarget = String(targetDir || '').trim();
             if (!cleanTarget || cleanTarget === 'reset') {
                 const nextGraph = compileArtifactsToGraph(FINTECH_BENCHMARK_CORPUS, {
@@ -372,7 +393,9 @@ export async function createHydraScopeRuntime(options = {}) {
             }
 
             const compiled = compileDirectoryToGraph(realTarget, {
-                rejectSymlinkRoot: !allowExternalPaths
+                rejectSymlinkRoot: !allowExternalPaths,
+                workspaceRoot: realRoot,
+                ...(maxFiles !== undefined ? { maxFiles } : {})
             });
             if (!compiled.ok) {
                 return scrubSensitiveStrings(compiled);

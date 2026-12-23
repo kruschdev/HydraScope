@@ -3,8 +3,9 @@ import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineCli } from '@krusch/toolkit/cli';
+import { errorEnvelope } from '@krusch/toolkit/http';
 import { createHydraScopeRuntime } from '../src/runtime.js';
-import { createHydraScopeMcp } from '../src/mcp/hydrascope-mcp.js';
+import { createHydraScopeMcp, loadSealedBricksFromSqlite } from '../src/mcp/hydrascope-mcp.js';
 
 export const cli = defineCli({
     name: 'hydrascope',
@@ -72,11 +73,30 @@ export const cli = defineCli({
         },
         ingest: {
             summary: 'Compile a local repository directory into HydraDB',
-            options: {},
+            options: {
+                'max-files': { type: 'string' }
+            },
             async run({ positionals, values, io }) {
-                const targetDir = positionals[0] || process.cwd();
+                const targetDir = positionals[0] === 'reset' ? 'reset' : resolve(positionals[0] || '.');
+                let maxFiles;
+                if (values['max-files'] !== undefined) {
+                    const rawMax = String(values['max-files']).trim();
+                    const parsedMax = Number(rawMax);
+                    if (!rawMax || !Number.isInteger(parsedMax) || parsedMax < 1 || parsedMax > 4000) {
+                        return errorEnvelope(
+                            'INVALID_MAX_FILES',
+                            '--max-files must be an integer between 1 and 4000.',
+                            null,
+                            'hydrascope.ingest_dir'
+                        );
+                    }
+                    maxFiles = parsedMax;
+                }
                 const runtime = await createHydraScopeRuntime();
-                const res = await runtime.ingestDirectory(targetDir, { allowExternalPaths: true });
+                const res = await runtime.ingestDirectory(targetDir, {
+                    allowExternalPaths: true,
+                    ...(maxFiles !== undefined ? { maxFiles } : {})
+                });
                 if (!values.json && res.ok) {
                     io.stdout(res.summary);
                 }
@@ -152,6 +172,13 @@ export const cli = defineCli({
             async run() {
                 const workspaceRoot = String(process.env.HYDRASCOPE_WORKSPACE_ROOT || process.cwd()).trim();
                 const runtime = await createHydraScopeRuntime(workspaceRoot ? { projectRoot: workspaceRoot } : {});
+                const brickDbPath = String(process.env.HYDRASCOPE_BRICK_DB_PATH || '').trim();
+                if (brickDbPath && typeof runtime.ingestBrickOntology === 'function') {
+                    const seededBundles = loadSealedBricksFromSqlite(brickDbPath);
+                    if (seededBundles.length > 0) {
+                        await runtime.ingestBrickOntology({ bricks: seededBundles });
+                    }
+                }
                 await createHydraScopeMcp({ runtime, connect: true });
                 return new Promise(() => {});
             }

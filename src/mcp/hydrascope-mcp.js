@@ -11,7 +11,7 @@ import {
 } from '@krusch/toolkit/mcp';
 import { scrubSensitiveText } from '../utils/scrubber.js';
 
-function loadSealedBricksFromSqlite(dbPath) {
+export function loadSealedBricksFromSqlite(dbPath) {
     const clean = String(dbPath || '').trim();
     if (!clean || !existsSync(clean)) return [];
     let handle = null;
@@ -238,6 +238,13 @@ export const HYDRASCOPE_MCP_TOOLS = Object.freeze([
                     type: 'string',
                     description:
                         'Absolute or workspace-relative directory path to compile, or "reset" to restore the default FinTech benchmark graph.'
+                },
+                maxFiles: {
+                    type: 'integer',
+                    default: 120,
+                    minimum: 1,
+                    maximum: 4000,
+                    description: 'Maximum files to compile (1 to 4000, default 120).'
                 }
             },
             required: ['targetDir']
@@ -353,7 +360,26 @@ export function createHydraScopeMcp({ runtime, connect = false } = {}) {
                 case 'hydrascope_ingest_directory': {
                     const targetDir = String(args.targetDir || '').trim();
                     if (!targetDir) return errorMcpResult(name, 'INVALID_ARGUMENTS', 'targetDir is required.');
-                    const res = await runtime.ingestDirectory(targetDir);
+                    let ingestOpts = {};
+                    if (args.maxFiles !== undefined) {
+                        const parsed = Number(args.maxFiles);
+                        if (
+                            args.maxFiles === null ||
+                            typeof args.maxFiles === 'boolean' ||
+                            typeof args.maxFiles === 'object' ||
+                            !Number.isInteger(parsed) ||
+                            parsed < 1 ||
+                            parsed > 4000
+                        ) {
+                            return errorMcpResult(
+                                name,
+                                'INVALID_ARGUMENTS',
+                                'maxFiles must be an integer between 1 and 4000.'
+                            );
+                        }
+                        ingestOpts = { maxFiles: parsed };
+                    }
+                    const res = await runtime.ingestDirectory(targetDir, ingestOpts);
                     return res.ok
                         ? okMcpResult(name, res.summary, res.data)
                         : errorMcpResult(name, res.error?.code || 'INGEST_FAILED', res.error?.message || 'Ingest failed');
