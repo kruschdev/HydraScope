@@ -470,3 +470,86 @@ test('R04 html-ts-contracts regressions: return-type brace boundary, ternary par
     assert.ok(keysDefaultObj.includes('__TEST_DATA__.outerObj'));
     assert.ok(!keysDefaultObj.includes('__TEST_DATA__.localObj'));
 });
+
+test('R05 html-ts-contracts regressions: object type predicates, generic ternary params, assignment vs param ternary disambiguation', () => {
+    // #5: Object type predicates (`is { ... }`, `asserts ... is { ... }`) skip the predicate object as part of return type.
+    for (const src of [
+        `
+        const data = window.__TEST_DATA__;
+        function isRow(data: any): data is { id: string } {
+            return typeof data.id === 'string';
+        }
+        console.log(data.outer);
+        `,
+        `
+        const data = window.__TEST_DATA__;
+        function assertRow(data: any): asserts data is { id: string } {
+            if (!data?.id) throw new Error('invalid');
+        }
+        console.log(data.outer);
+        `,
+        `
+        const data = window.__TEST_DATA__;
+        const isRowArrow = (data: any): data is { id: string } => typeof data.id === 'string';
+        console.log(data.outer);
+        `,
+    ]) {
+        const c = scan(src);
+        const keys = c.reads.map((r) => `${r.container}.${r.key}`);
+        assert.ok(keys.includes('__TEST_DATA__.outer'), `outer missing in: ${src}`);
+        assert.ok(!keys.includes('__TEST_DATA__.id'), `predicate param leaked in: ${src}`);
+    }
+
+    // #6: Generic commas inside typed ternary arrow parameter annotations preserve shadowing.
+    for (const expr of [
+        'enabled ? (data: Record<string, string>): string => data.local : fallback',
+        'ok ? (data: Map<string, number>): void => data.local : fallback',
+    ]) {
+        const c = scan(`
+            const data = window.__TEST_DATA__;
+            const f = ${expr};
+            console.log(data.outer);
+        `);
+        const keys = c.reads.map((r) => `${r.container}.${r.key}`);
+        assert.ok(keys.includes('__TEST_DATA__.outer'), `outer missing for: ${expr}`);
+        assert.ok(!keys.includes('__TEST_DATA__.local'), `generic ternary param leaked for: ${expr}`);
+    }
+
+    // #7: Ternary assignment vs parenthesized param list disambiguation.
+    for (const expr of [
+        'enabled ? (cached = pick()) : data => data.local',
+        'ok ? ({a: 1} = x) : data => data.local',
+        'enabled ? (data): string => data.local : fallback',
+        'ok ? (data = 1): string => data.local : other',
+    ]) {
+        const c = scan(`
+            const data = window.__TEST_DATA__;
+            const f = ${expr};
+            console.log(data.outer);
+        `);
+        const keys = c.reads.map((r) => `${r.container}.${r.key}`);
+        assert.ok(keys.includes('__TEST_DATA__.outer'), `outer missing for: ${expr}`);
+        assert.ok(!keys.includes('__TEST_DATA__.local'), `data.local leaked for: ${expr}`);
+    }
+
+    // Assignment consequent must NOT shadow `a` inside the alternate arrow body.
+    const cAssign = scan(`
+        const data = window.__TEST_DATA__;
+        const a = window.__A_DATA__;
+        const f = ok ? (a = fallback) : data => { console.log(a.realRead); return data.local; };
+        console.log(data.outer);
+    `);
+    const keysAssign = cAssign.reads.map((r) => `${r.container}.${r.key}`);
+    assert.ok(keysAssign.includes('__A_DATA__.realRead'), `expected __A_DATA__.realRead, got ${JSON.stringify(keysAssign)}`);
+    assert.ok(keysAssign.includes('__TEST_DATA__.outer'));
+    assert.ok(!keysAssign.includes('__TEST_DATA__.local'));
+
+    // Alternate branch after a ternary parenthesized arrow must NOT be shadowed by the true-branch param.
+    const cAlt = scan(`
+        const data = window.__TEST_DATA__;
+        const f = enabled ? (data): string => data.local : data.outer;
+    `);
+    const keysAlt = cAlt.reads.map((r) => `${r.container}.${r.key}`);
+    assert.ok(keysAlt.includes('__TEST_DATA__.outer'), `expected __TEST_DATA__.outer, got ${JSON.stringify(keysAlt)}`);
+    assert.ok(!keysAlt.includes('__TEST_DATA__.local'), `data.local leaked, got ${JSON.stringify(keysAlt)}`);
+});

@@ -1612,3 +1612,39 @@ test('R04 repo-compiler regressions: Rust crates beneath an ancestor named src r
         fs.rmSync(tmp, { recursive: true, force: true });
     }
 });
+
+test('R05 repo-compiler regressions: Rust nested unit modules without Cargo.toml disambiguate via ancestry', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hydrascope-r05-rust-'));
+    try {
+        // Nested unit module under `app/src/sub/tests/` with NO Cargo.toml and NO lib.rs.
+        writeFile(tmp, 'app/src/sub/tests/smoke.rs', 'mod helper;\n#[test] fn ok() {}\n');
+        writeFile(tmp, 'app/src/sub/tests/smoke/helper.rs', 'pub fn ok() {}\n');
+        writeFile(tmp, 'app/src/sub/tests/helper.rs', 'pub fn wrong() {}\n');
+
+        // Nested unit module under `crate/src/sub/tests/` with NO Cargo.toml.
+        writeFile(tmp, 'crate/src/sub/tests/smoke.rs', 'mod helper;\n#[test] fn ok() {}\n');
+        writeFile(tmp, 'crate/src/sub/tests/smoke/helper.rs', 'pub fn ok() {}\n');
+        writeFile(tmp, 'crate/src/sub/tests/helper.rs', 'pub fn wrong() {}\n');
+
+        // Multi-segment unit module under root `src/` WITH Rust module ancestry (`src/rust/lib.rs`) and NO Cargo.toml.
+        writeFile(tmp, 'src/rust/lib.rs', 'pub mod sub;\n');
+        writeFile(tmp, 'src/rust/sub/tests/smoke.rs', 'mod helper;\n#[test] fn ok() {}\n');
+        writeFile(tmp, 'src/rust/sub/tests/smoke/helper.rs', 'pub fn ok() {}\n');
+        writeFile(tmp, 'src/rust/sub/tests/helper.rs', 'pub fn wrong() {}\n');
+
+        const res = compileDirectoryToGraph(tmp, { workspaceName: 'r05-rust' });
+        assert.equal(res.ok, true);
+        const g = res.data;
+
+        assert.ok(g.edges.some((e) => e.from === 'file:app/src/sub/tests/smoke/helper.rs' && e.to === 'file:app/src/sub/tests/smoke.rs' && e.type === 'IMPACTS'));
+        assert.equal(g.edges.some((e) => e.from === 'file:app/src/sub/tests/helper.rs' && e.to === 'file:app/src/sub/tests/smoke.rs'), false);
+
+        assert.ok(g.edges.some((e) => e.from === 'file:crate/src/sub/tests/smoke/helper.rs' && e.to === 'file:crate/src/sub/tests/smoke.rs' && e.type === 'IMPACTS'));
+        assert.equal(g.edges.some((e) => e.from === 'file:crate/src/sub/tests/helper.rs' && e.to === 'file:crate/src/sub/tests/smoke.rs'), false);
+
+        assert.ok(g.edges.some((e) => e.from === 'file:src/rust/sub/tests/smoke/helper.rs' && e.to === 'file:src/rust/sub/tests/smoke.rs' && e.type === 'IMPACTS'));
+        assert.equal(g.edges.some((e) => e.from === 'file:src/rust/sub/tests/helper.rs' && e.to === 'file:src/rust/sub/tests/smoke.rs'), false);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});

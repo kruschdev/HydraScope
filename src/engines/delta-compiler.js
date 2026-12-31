@@ -629,10 +629,18 @@ export function applyFileDeltas(
                 if (nextFiles.has(relPath)) continue;
                 let errorCode = readErrors?.get(relPath) || null;
                 if (!errorCode && dirReadErrors) {
-                    for (const [dirRel, code] of dirReadErrors.entries()) {
-                        if (dirRel === '.' || relPath.startsWith(`${dirRel}/`)) {
-                            errorCode = code;
-                            break;
+                    const isConfirmedAbsent =
+                        absentFiles?.has(relPath) ||
+                        (validDeleted.has(relPath) && (() => {
+                            const chain = hasSymlinkInChain(resolvedRoot, relPath);
+                            return !chain.error && !chain.isSymlink && !chain.exists;
+                        })());
+                    if (!isConfirmedAbsent) {
+                        for (const [dirRel, code] of dirReadErrors.entries()) {
+                            if (dirRel === '.' || relPath.startsWith(`${dirRel}/`)) {
+                                errorCode = code;
+                                break;
+                            }
                         }
                     }
                 }

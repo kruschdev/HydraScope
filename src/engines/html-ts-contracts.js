@@ -184,18 +184,7 @@ function scan(src, relPath, c, unguarded) {
                 if (t[colonIdx] === ':') {
                     if (braceDepth === 0 && bracketDepth === 0) {
                         register(tok);
-                        k = colonIdx + 1;
-                        let angleDepth = 0;
-                        while (k < close) {
-                            const tt = t[k];
-                            if (tt === '<') { angleDepth++; k++; continue; }
-                            if (tt === '<<') { angleDepth += 2; k++; continue; }
-                            if (tt === '>' && angleDepth > 0) { angleDepth--; k++; continue; }
-                            if (tt === '>>' && angleDepth > 0) { angleDepth = Math.max(0, angleDepth - 2); k++; continue; }
-                            if (tt === '>>>' && angleDepth > 0) { angleDepth = Math.max(0, angleDepth - 3); k++; continue; }
-                            if (angleDepth === 0 && (tt === ',' || tt === '=')) break;
-                            k = next(k);
-                        }
+                        k = skipTypeAnnotation(colonIdx + 1, close, true);
                         if (k < close && t[k] === '=') {
                             while (k < close && t[k] !== ',') k = next(k);
                         }
@@ -208,6 +197,20 @@ function scan(src, relPath, c, unguarded) {
                 register(tok);
             }
         }
+    };
+    const skipTypeAnnotation = (k, limit, stopAtEquals = true) => {
+        let angleDepth = 0;
+        while (k < limit) {
+            const tt = t[k];
+            if (tt === '<') { angleDepth++; k++; continue; }
+            if (tt === '<<') { angleDepth += 2; k++; continue; }
+            if (tt === '>' && angleDepth > 0) { angleDepth--; k++; continue; }
+            if (tt === '>>' && angleDepth > 0) { angleDepth = Math.max(0, angleDepth - 2); k++; continue; }
+            if (tt === '>>>' && angleDepth > 0) { angleDepth = Math.max(0, angleDepth - 3); k++; continue; }
+            if (angleDepth === 0 && (tt === ',' || (stopAtEquals && tt === '='))) break;
+            k = next(k);
+        }
+        return k;
     };
     const senders = new Map(), receivers = new Set();
     const read = (container, key = '') => c.reads.push({ container, key, relPath });
@@ -247,7 +250,7 @@ function scan(src, relPath, c, unguarded) {
         }
         let i = next(start);
         if (t[i] === ':') {
-            const RETURN_TYPE_JOIN_TOKS = new Set([':', '|', '&', '?', 'extends', 'infer', 'readonly', 'keyof', 'typeof']);
+            const RETURN_TYPE_JOIN_TOKS = new Set([':', '|', '&', '?', 'extends', 'infer', 'readonly', 'keyof', 'typeof', 'is']);
             const RETURN_TYPE_AFTER_BRACE = new Set(['=>', '|', '&', 'extends', 'as', 'satisfies']);
             i = next(i);
             let angleDepth = 0;
@@ -474,17 +477,10 @@ function scan(src, relPath, c, unguarded) {
                     }
                     if (t[k] === ':') {
                         sawParamMarker = true;
-                        k++;
-                        while (k < closeIdx && t[k] !== ',' && t[k] !== '=') {
-                            k = next(k);
-                        }
+                        k = skipTypeAnnotation(k + 1, closeIdx, true);
                     }
                     if (t[k] === '=') {
-                        sawParamMarker = true;
-                        k++;
-                        while (k < closeIdx && t[k] !== ',') {
-                            k = next(k);
-                        }
+                        k = skipTypeAnnotation(k + 1, closeIdx, false);
                     }
                     if (k === itemStart) return false;
                     if (k < closeIdx) {
@@ -494,6 +490,32 @@ function scan(src, relPath, c, unguarded) {
                     }
                 }
                 return sawParamMarker;
+            };
+            const findTernaryColonAfterArrow = (arrowIdx) => {
+                if (t[arrowIdx + 1] === '{' && pair[arrowIdx + 1] !== undefined) {
+                    const afterBlock = pair[arrowIdx + 1] + 1;
+                    return t[afterBlock] === ':' ? afterBlock : -1;
+                }
+                let k = arrowIdx + 1;
+                let ternaryDepth = 0;
+                while (k < t.length && ![';', ',', ')', ']', '}'].includes(t[k])) {
+                    const tok = t[k];
+                    if (tok === '?') {
+                        ternaryDepth++;
+                    } else if (tok === ':') {
+                        if (ternaryDepth === 0) return k;
+                        ternaryDepth--;
+                    } else if (k > arrowIdx + 1 && nl[k] && isAsiBoundary(t[k - 1], tok, t[k - 2])) {
+                        break;
+                    }
+                    k = next(k);
+                }
+                return -1;
+            };
+            const isValidTernaryArrowParam = (openIdx, closeIdx, arrowIdx) => {
+                if (t[openIdx - 1] !== '?') return true;
+                if (isUnambiguousParamList(openIdx, closeIdx)) return true;
+                return findTernaryColonAfterArrow(arrowIdx) >= 0;
             };
             const findArrowParamOpen = (arrowIdx) => {
                 if (t[arrowIdx - 1] === ')' && pair[arrowIdx - 1] !== undefined) {
@@ -509,7 +531,7 @@ function scan(src, relPath, c, unguarded) {
                         if (!isAllowedArrowPrev(open)) {
                             return -1;
                         }
-                        if (t[open - 1] === '?' && !isUnambiguousParamList(open, close)) {
+                        if (!isValidTernaryArrowParam(open, close, arrowIdx)) {
                             return -1;
                         }
                         if (identifier(t[open + 1]) && t[open + 2] === '(') {
@@ -541,7 +563,7 @@ function scan(src, relPath, c, unguarded) {
                             if (!isAllowedArrowPrev(open)) {
                                 break;
                             }
-                            if (t[open - 1] === '?' && !isUnambiguousParamList(open, k - 1)) {
+                            if (!isValidTernaryArrowParam(open, k - 1, arrowIdx)) {
                                 break;
                             }
                             if (identifier(t[open + 1]) && t[open + 2] === '(') {
@@ -567,6 +589,10 @@ function scan(src, relPath, c, unguarded) {
                 }
             }
             const arrowParamOpen = findArrowParamOpen(i);
+            if (arrowParamOpen >= 0 && t[arrowParamOpen - 1] === '?' && !isBlockArrow) {
+                const ternaryColon = findTernaryColonAfterArrow(i);
+                if (ternaryColon > i && ternaryColon < arrowEnd) arrowEnd = ternaryColon;
+            }
             if (arrowParamOpen >= 0) {
                 registerParamBindings(arrowParamOpen, targetScope, arrowEnd);
             } else if (identifier(t[i - 1])) {

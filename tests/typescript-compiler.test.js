@@ -1270,3 +1270,32 @@ test('R04 typescript & resolution regressions: fallback array null barrier, memb
         ['API_TOKEN']
     );
 });
+
+test('R05 typescript regressions: ASI after keyword-named type members and >= after as/satisfies', () => {
+    // #3: Keyword-shaped property names after `.` / `?.` are member names, not newline continuations.
+    assert.deepEqual(
+        scanTypeScript("const config = { extends: 'base' };\nconst base = process.env.CONFIG_BASE as typeof config.extends\nconst next = 1;").env,
+        ['CONFIG_BASE']
+    );
+    assert.deepEqual(
+        scanTypeScript("const config = { extends: 'base' };\nconst base = process.env.CONFIG_OPT as typeof config?.extends\nconst next = 1;").env,
+        ['CONFIG_OPT']
+    );
+    assert.deepEqual(
+        scanTypeScript("const base = process.env.CONFIG_SAT satisfies typeof config.extends\nconst next = 1;").env,
+        ['CONFIG_SAT']
+    );
+
+    // #4: `>=` after `as`/`satisfies` must stop at `>` at angleDepth === 0 instead of consuming `>` and hitting `=`.
+    for (const [src, expected] of [
+        ['const ok = process.env.PORT as string >= "1";', ['PORT']],
+        ['const ok = (process.env.PORT as unknown) as number >= 3000;', ['PORT']],
+        ['const ok = process.env.HOST satisfies string >= "a";', ['HOST']],
+        ['const ok = process.env.PORT as Foo<Bar> >= 1;', ['PORT']],
+        ['const ok = process.env.PORT as Foo<Bar<Baz>> >= 1;', ['PORT']],
+        ['const ok = process.env.PORT as string\n>= "1";', ['PORT']],
+        ['process.env.PORT as string = "1";', []],
+    ]) {
+        assert.deepEqual(scanTypeScript(src).env, expected, `unexpected env reads for: ${src}`);
+    }
+});

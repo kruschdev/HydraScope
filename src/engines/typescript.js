@@ -37,12 +37,13 @@ const ASI_NEXT_CONTINUES = new Set([
     'as', 'satisfies', 'extends', 'implements', 'in', 'instanceof', '>',
 ]);
 const ASI_EXPR_NEXT_CONTINUES = new Set(['+', '-', '/', '<', '(', '[', 'template-start', 'template-value']);
-function continuesAcrossNewline(prevTok, nextTok, inOpenGeneric = false, canContinueExpr = false, prevIsPrefixBang = false) {
-    if (ASI_PREV_CONTINUES.has(prevTok) || ASI_NEXT_CONTINUES.has(nextTok)) return true;
+function continuesAcrossNewline(prevTok, nextTok, inOpenGeneric = false, canContinueExpr = false, prevIsPrefixBang = false, prevPrevTok = '') {
+    const prevIsMemberProp = prevPrevTok === '.' && identifier.test(prevTok || '');
+    if ((!prevIsMemberProp && ASI_PREV_CONTINUES.has(prevTok)) || ASI_NEXT_CONTINUES.has(nextTok)) return true;
     if (prevTok === '!' && prevIsPrefixBang) return true;
-    if (prevTok === 'async' && (nextTok === '(' || nextTok === 'function' || nextTok === '<' || nextTok === '<<')) return true;
+    if (!prevIsMemberProp && prevTok === 'async' && (nextTok === '(' || nextTok === 'function' || nextTok === '<' || nextTok === '<<')) return true;
     if ((inOpenGeneric || canContinueExpr) && ASI_EXPR_NEXT_CONTINUES.has(nextTok)) return true;
-    return inOpenGeneric && (prevTok === 'const' || prevTok === 'out');
+    return inOpenGeneric && !prevIsMemberProp && (prevTok === 'const' || prevTok === 'out');
 }
 const closing = new Map([['(', ')'], ['{', '}'], ['[', ']']]);
 
@@ -1358,7 +1359,7 @@ function indexJsxCloseTags(src, tagEndCache = new Map()) {
         const curExprObj = Boolean(top && top.kind === '{' && top.exprObject);
         const curTypeBody = Boolean(top && top.isTypeBody);
         const inBlockOrTopScope = !curExprObj && !curTypeBody && (!top || top.kind === '{');
-        const effectiveStmtStart = atStmtStart || (pendingNewline && inBlockOrTopScope && !continuesAcrossNewline(prevWord, w, angleRegexStack.length > 0, Boolean(pendingTypeHeader), prevIsPrefixBang));
+        const effectiveStmtStart = atStmtStart || (pendingNewline && inBlockOrTopScope && !continuesAcrossNewline(prevWord, w, angleRegexStack.length > 0, Boolean(pendingTypeHeader), prevIsPrefixBang, prevPrevWord));
         const isJumpKw = prevWord !== '.' && (w === 'break' || w === 'continue' || w === 'debugger');
         const nextAsiRegex = Boolean(
             (!pendingNewline && prevWasJumpKw && identifier.test(w)) ||
@@ -1904,7 +1905,7 @@ function tokenize(src, jsxEnabled = true) {
         const curExprObj = Boolean(top && words[top.start] === '{' && top.exprObject);
         const curTypeBody = Boolean(top && top.isTypeBody);
         const inBlockOrTopScope = !curExprObj && !curTypeBody && (!top || (words[top.start] === '{' && !top.interpolation && top.resume === undefined));
-        const effectiveStmtStart = atStmtStart || (pendingNewline && inBlockOrTopScope && !continuesAcrossNewline(prev, tok, angleRegexStack.length > 0, Boolean(pendingTypeHeader), prefixBangAt.has(words.length - 1)));
+        const effectiveStmtStart = atStmtStart || (pendingNewline && inBlockOrTopScope && !continuesAcrossNewline(prev, tok, angleRegexStack.length > 0, Boolean(pendingTypeHeader), prefixBangAt.has(words.length - 1), words.at(-2)));
         const isJumpKw = prev !== '.' && (tok === 'break' || tok === 'continue' || tok === 'debugger');
         const nextAsiRegex = Boolean(
             (!pendingNewline && prevWasJumpKw && identifier.test(tok)) ||
@@ -2458,7 +2459,7 @@ export function scanTypeScript(content, _tsData, options = {}) {
                 genericScannedByScope.set(scopeKey, k - 1);
                 return;
             }
-            if (k > start && nl[k] && !continuesAcrossNewline(w[k - 1], t, openAngles.length > 0, true, prefixBangAt.has(k - 1))) {
+            if (k > start && nl[k] && !continuesAcrossNewline(w[k - 1], t, openAngles.length > 0, true, prefixBangAt.has(k - 1), w[k - 2])) {
                 genericScannedByScope.set(scopeKey, k - 1);
                 return;
             }
@@ -2534,7 +2535,7 @@ export function scanTypeScript(content, _tsData, options = {}) {
                 break;
             }
             const relGtContinues = w[j - 1] === '>' && j - 1 !== lastGenericClose && (inInitializer || inType);
-            if (j > start && !binding && nl[j] && !relGtContinues && !continuesAcrossNewline(w[j - 1], token, false, inInitializer || inType, prefixBangAt.has(j - 1))) {
+            if (j > start && !binding && nl[j] && !relGtContinues && !continuesAcrossNewline(w[j - 1], token, false, inInitializer || inType, prefixBangAt.has(j - 1), w[j - 2])) {
                 maxVarScanned = j - 1;
                 break;
             }
@@ -2680,7 +2681,7 @@ export function scanTypeScript(content, _tsData, options = {}) {
                         while (k < stopIdx) {
                             const tk = w[k];
                             if (angleDepth === 0 && typeToks > 0 && nl[k] &&
-                                !continuesAcrossNewline(w[k - 1], tk, false, false, prefixBangAt.has(k - 1))) {
+                                !continuesAcrossNewline(w[k - 1], tk, false, false, prefixBangAt.has(k - 1), w[k - 2])) {
                                 break;
                             }
                             if (tk === '(' || tk === '[' || tk === '{') {
@@ -2694,6 +2695,7 @@ export function scanTypeScript(content, _tsData, options = {}) {
                             if (tk === '>' && angleDepth > 0) { angleDepth--; k++; typeToks++; continue; }
                             if (angleDepth === 0) {
                                 if (tk === 'as' || tk === 'satisfies' || tk === '=' || tk === '==' || tk === '!=' ||
+                                    tk === '>' ||
                                     tk === ';' || tk === ',' || tk === '?' || tk === ':' || tk === '+' || tk === '-' ||
                                     tk === '*' || tk === '/' || tk === '%' || tk === '??' || tk === ')' ||
                                     tk === ']' || tk === '}' || (tk === '&' && w[k + 1] === '&') || (tk === '|' && w[k + 1] === '|')) {

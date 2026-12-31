@@ -1675,7 +1675,7 @@ function extractDefinedEnvKeys(content) {
  * @param {Map<string, object>} codeByPath - Lookup map from normalized path to GraphNode
  * @returns {object|null}
  */
-function isCargoIntegrationTestFile(normalizedImporter, cargoManifestDirs) {
+function isCargoIntegrationTestFile(normalizedImporter, cargoManifestDirs, codeByPath = null) {
     if (!/(?:^|\/)tests\/[^/]+\.rs$/i.test(normalizedImporter)) return false;
     const testsDir = path.posix.dirname(normalizedImporter);
     const parentDir = path.posix.dirname(testsDir);
@@ -1700,7 +1700,48 @@ function isCargoIntegrationTestFile(normalizedImporter, cargoManifestDirs) {
             return !sawSrcAncestor;
         }
     }
-    return !/(?:^|\/)src\/tests\/[^/]+\.rs$/i.test(normalizedImporter);
+    if (path.posix.basename(crateCandidate).toLowerCase() === 'src') {
+        return false;
+    }
+    if (codeByPath && codeByPath.size > 0) {
+        const crateSrcPrefix = crateCandidate ? `${crateCandidate}/src` : 'src';
+        if (codeByPath.has(`${crateSrcPrefix}/lib.rs`) || codeByPath.has(`${crateSrcPrefix}/main.rs`)) {
+            return true;
+        }
+    }
+    const underSrc = [];
+    let srcDir = null;
+    let cur = crateCandidate;
+    while (cur && cur !== '.') {
+        if (path.posix.basename(cur).toLowerCase() === 'src') {
+            srcDir = cur;
+            break;
+        }
+        underSrc.push(cur);
+        const next = path.posix.dirname(cur);
+        cur = next === '.' || next === cur ? '' : next;
+    }
+    if (!srcDir) {
+        return true;
+    }
+    if (codeByPath && codeByPath.size > 0) {
+        if (codeByPath.has(`${srcDir}/lib.rs`) || codeByPath.has(`${srcDir}/main.rs`)) {
+            return false;
+        }
+        for (const dir of underSrc) {
+            if (
+                codeByPath.has(`${dir}/mod.rs`) ||
+                codeByPath.has(`${dir}/lib.rs`) ||
+                codeByPath.has(`${dir}/main.rs`) ||
+                codeByPath.has(`${dir}.rs`)
+            ) {
+                return false;
+            }
+        }
+    }
+    // Without Cargo.toml or Rust module ancestry, only multi-segment paths
+    // beneath a repo-root `src/` (e.g. `src/rust/crate/tests/smoke.rs`) stay integration roots.
+    return srcDir.toLowerCase() === 'src' && underSrc.length >= 2;
 }
 
 function resolveImportedCodeNode(importerPath, specifier, codeByPath, nodeByPath = codeByPath, cargoManifestDirs = null) {
@@ -1759,7 +1800,7 @@ function resolveImportedCodeNode(importerPath, specifier, codeByPath, nodeByPath
         const lowerFile = fileName.toLowerCase();
         const normalizedImporter = path.posix.normalize(String(importerPath || '').replace(/\\/g, '/'));
         const isCargoBinRoot = /(?:^|\/)src\/bin\/[^/]+\.rs$/i.test(normalizedImporter);
-        const isCargoIntegrationTestRoot = isCargoIntegrationTestFile(normalizedImporter, cargoManifestDirs);
+        const isCargoIntegrationTestRoot = isCargoIntegrationTestFile(normalizedImporter, cargoManifestDirs, codeByPath);
         const isDirRootFile =
             lowerFile === 'lib.rs' ||
             lowerFile === 'main.rs' ||
