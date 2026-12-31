@@ -1301,6 +1301,19 @@ function indexJsxCloseTags(src, tagEndCache = new Map()) {
     const lastCloseAfter = (tag) => findLastCloseTag(src, tag, lastCloseCache);
     const stack = [];
     const angleRegexStack = [];
+    const angleStackDepths = [];
+    const pushAngle = (allowRegex) => {
+        angleRegexStack.push(Boolean(allowRegex));
+        angleStackDepths.push(stack.length);
+    };
+    const popAngle = () => {
+        angleStackDepths.pop();
+        return angleRegexStack.pop();
+    };
+    const trimAngles = (len) => {
+        angleRegexStack.length = len;
+        angleStackDepths.length = len;
+    };
     let i = 0;
     let template = false;
     let pendingNewline = false;
@@ -1349,6 +1362,11 @@ function indexJsxCloseTags(src, tagEndCache = new Map()) {
         );
         if (isJumpKw) nextRegex = true;
         const atCaseDepth = inCaseClause && stack.length === caseStackDepth && angleRegexStack.length === caseAngleDepth;
+        if (w === '??' || w === '==' || w === '!=' || (prevWord === '&' && w === '&') || (prevWord === '|' && w === '|')) {
+            while (angleStackDepths.length > 0 && angleStackDepths.at(-1) === stack.length) {
+                popAngle();
+            }
+        }
         if (w === ':') {
             if (atCaseDepth && caseTernaryDepth > 0) {
                 caseTernaryDepth--;
@@ -1381,7 +1399,7 @@ function indexJsxCloseTags(src, tagEndCache = new Map()) {
                 labelCandidate = false;
                 atStmtStart = false;
             } else if (w === ';') {
-                angleRegexStack.length = 0;
+                trimAngles(0);
                 inCaseClause = false;
                 caseTernaryDepth = 0;
                 afterBlockColon = false;
@@ -1685,19 +1703,34 @@ function indexJsxCloseTags(src, tagEndCache = new Map()) {
             continue;
         }
         if (c === '<' && src[i + 1] === '<') {
-            if (angleRegexStack.length > 0) angleRegexStack.push(false, false);
+            if (angleRegexStack.length > 0) {
+                pushAngle(false);
+                pushAngle(false);
+            }
             setWord('<<', true);
             i += 2;
             continue;
         }
+        if (c === '<' && src[i + 1] === '=') {
+            setWord('<', true);
+            setWord('=', true);
+            i += 2;
+            continue;
+        }
         if (c === '<') {
-            angleRegexStack.push(Boolean(canStartRegex || (pendingNewline && !identifier.test(prevWord) && prevWord !== ')' && prevWord !== ']')));
+            pushAngle(canStartRegex || (pendingNewline && !identifier.test(prevWord) && prevWord !== ')' && prevWord !== ']'));
             setWord('<', true);
             i++;
             continue;
         }
+        if (c === '>' && src[i + 1] === '=') {
+            setWord('>', true);
+            setWord('=', true);
+            i += 2;
+            continue;
+        }
         if (c === '>') {
-            const allowRegex = angleRegexStack.length > 0 ? angleRegexStack.pop() : true;
+            const allowRegex = angleRegexStack.length > 0 ? popAngle() : true;
             setWord('>', Boolean(allowRegex));
             i++;
             continue;
@@ -1756,7 +1789,7 @@ function indexJsxCloseTags(src, tagEndCache = new Map()) {
         }
         if ((c === ')' || c === ']') && stack.length && stack.at(-1).kind === (c === ')' ? '(' : '[')) {
             const open = stack.pop();
-            angleRegexStack.length = Math.min(angleRegexStack.length, open.angleDepth ?? 0);
+            trimAngles(Math.min(angleRegexStack.length, open.angleDepth ?? 0));
             setWord(c, c === ')' ? Boolean(open.controlParen) : false);
             if (c === ')' && open.controlParen) {
                 clearTypeHeader();
@@ -1769,7 +1802,7 @@ function indexJsxCloseTags(src, tagEndCache = new Map()) {
         }
         if (c === '}' && stack.length && (stack.at(-1).kind === '{' || stack.at(-1).kind === 'interp' || stack.at(-1).kind === 'jsx-expr')) {
             const open = stack.pop();
-            angleRegexStack.length = Math.min(angleRegexStack.length, open.angleDepth ?? 0);
+            trimAngles(Math.min(angleRegexStack.length, open.angleDepth ?? 0));
             if (open.kind === 'interp') {
                 template = true;
                 setWord('}', false);
@@ -1800,6 +1833,19 @@ function tokenize(src, jsxEnabled = true) {
     const ends = new Map();
     const stack = [];
     const angleRegexStack = [];
+    const angleStackDepths = [];
+    const pushAngle = (allowRegex) => {
+        angleRegexStack.push(Boolean(allowRegex));
+        angleStackDepths.push(stack.length);
+    };
+    const popAngle = () => {
+        angleStackDepths.pop();
+        return angleRegexStack.pop();
+    };
+    const trimAngles = (len) => {
+        angleRegexStack.length = len;
+        angleStackDepths.length = len;
+    };
     const tagEndCache = new Map();
     let i = 0;
     let template = false;
@@ -1849,6 +1895,11 @@ function tokenize(src, jsxEnabled = true) {
         );
         if (isJumpKw) nextCanStartRegex = true;
         const atCaseDepth = inCaseClause && stack.length === caseStackDepth && angleRegexStack.length === caseAngleDepth;
+        if (tok === '??' || tok === '==' || tok === '!=' || (prev === '&' && tok === '&') || (prev === '|' && tok === '|')) {
+            while (angleStackDepths.length > 0 && angleStackDepths.at(-1) === stack.length) {
+                popAngle();
+            }
+        }
         if (tok === ':') {
             if (atCaseDepth && caseTernaryDepth > 0) {
                 caseTernaryDepth--;
@@ -1880,7 +1931,7 @@ function tokenize(src, jsxEnabled = true) {
             labelCandidate = false;
             atStmtStart = false;
         } else if (tok === ';') {
-            angleRegexStack.length = 0;
+            trimAngles(0);
             inCaseClause = false;
             caseTernaryDepth = 0;
             afterBlockColon = false;
@@ -2161,19 +2212,34 @@ function tokenize(src, jsxEnabled = true) {
             continue;
         }
         if (c === '<' && src[i] === '<') {
-            if (angleRegexStack.length > 0) angleRegexStack.push(false, false);
+            if (angleRegexStack.length > 0) {
+                pushAngle(false);
+                pushAngle(false);
+            }
             pushWord('<<', true);
+            i++;
+            continue;
+        }
+        if (c === '<' && src[i] === '=') {
+            pushWord('<', true);
+            pushWord('=', true);
             i++;
             continue;
         }
         if (c === '<') {
             const prev = prevToken() || '';
-            angleRegexStack.push(Boolean(canStartRegex || (pendingNewline && !identifier.test(prev) && prev !== ')' && prev !== ']')));
+            pushAngle(canStartRegex || (pendingNewline && !identifier.test(prev) && prev !== ')' && prev !== ']'));
             pushWord('<', true);
             continue;
         }
+        if (c === '>' && src[i] === '=') {
+            pushWord('>', true);
+            pushWord('=', true);
+            i++;
+            continue;
+        }
         if (c === '>') {
-            const allowRegex = angleRegexStack.length > 0 ? angleRegexStack.pop() : true;
+            const allowRegex = angleRegexStack.length > 0 ? popAngle() : true;
             pushWord('>', Boolean(allowRegex));
             continue;
         }
@@ -2231,7 +2297,7 @@ function tokenize(src, jsxEnabled = true) {
         }
         if (stack.length && closing.get(words[stack.at(-1).start]) === c) {
             const open = stack.pop();
-            angleRegexStack.length = Math.min(angleRegexStack.length, open.angleDepth ?? 0);
+            trimAngles(Math.min(angleRegexStack.length, open.angleDepth ?? 0));
             ends.set(open.start, words.length);
             template = !!open.interpolation;
             if (template) {
@@ -2573,17 +2639,26 @@ export function scanTypeScript(content, _tsData, options = {}) {
         if (vite || word === 'process' || word === 'Deno') {
             const j = i + (vite ? 3 : 1);
             if (w[j] !== '.' || w[j + 1] !== 'env') continue;
+            const envTargetBounds = (startIdx, endIdx) => {
+                let before = startIdx - 1;
+                let after = endIdx + 1;
+                while (before >= 0 && after < w.length && w[before] === '(' && ends.get(before) === after) {
+                    before--;
+                    after++;
+                }
+                return { before, after };
+            };
             if (word === 'Deno') {
                 if (w[j + 2] === '.' && w[j + 3] === 'get') variable(firstArgument(j + 4));
             } else if (w[j + 2] === '.') {
-                const afterIdx = j + 4;
+                const { before, after: afterIdx } = envTargetBounds(i, j + 3);
                 const isDirectAssign = w[afterIdx] === '=';
-                const isDeleteTarget = w[i - 1] === 'delete' && w[afterIdx] !== '.' && w[afterIdx] !== '[' && w[afterIdx] !== '?.';
+                const isDeleteTarget = w[before] === 'delete' && w[afterIdx] !== '.' && w[afterIdx] !== '[' && w[afterIdx] !== '?.';
                 if (!isDirectAssign && !isDeleteTarget) variable(w[j + 3], vite);
             } else if (w[j + 2] === '[' && w[j + 4] === ']') {
-                const afterIdx = j + 5;
+                const { before, after: afterIdx } = envTargetBounds(i, j + 4);
                 const isDirectAssign = w[afterIdx] === '=';
-                const isDeleteTarget = w[i - 1] === 'delete' && w[afterIdx] !== '.' && w[afterIdx] !== '[' && w[afterIdx] !== '?.';
+                const isDeleteTarget = w[before] === 'delete' && w[afterIdx] !== '.' && w[afterIdx] !== '[' && w[afterIdx] !== '?.';
                 if (!isDirectAssign && !isDeleteTarget) variable(literals.get(j + 3), vite);
             }
         } else if (word === 'envOr' || word === 'envInt' || word === 'envBool') {

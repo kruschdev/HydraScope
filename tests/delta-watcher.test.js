@@ -745,3 +745,277 @@ test('10. R01 delta/watcher regressions: diff props, replacement eviction, data/
         fs.rmSync(repoDir, { recursive: true, force: true });
     }
 });
+
+test('R02 delta-compiler regressions: EACCES backfill preservation, failed backfill atomicity, replaced metadata symlink/dir, read-time ENOENT', () => {
+    const writeFile = (root, rel, text) => {
+        const abs = path.join(root, rel);
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, text);
+    };
+    const makeEmptyDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'hydrascope-r02-delta-'));
+    // #5: Backfill on maxFiles cap preserves tracked files hitting EACCES (non-absence fs_error).
+    const capRepo = makeEmptyDir();
+    try {
+        writeFile(capRepo, 'a.js', 'export const a = 1;\n');
+        writeFile(capRepo, 'b.js', 'export const b = 2;\n');
+        writeFile(capRepo, 'c.js', 'export const c = 3;\n');
+        const snapRes = createWorkspaceSnapshot(capRepo, { maxFiles: 2, workspaceName: 'r02-cap' });
+        assert.equal(snapRes.ok, true);
+        const snap = snapRes.data.snapshot;
+        assert.ok(snap.discoveredFilesByRelPath.has('a.js'));
+        assert.ok(snap.discoveredFilesByRelPath.has('b.js'));
+
+        fs.unlinkSync(path.join(capRepo, 'b.js'));
+        const origReadFileSync = fs.readFileSync;
+        fs.readFileSync = (target, ...args) => {
+            if (String(target).endsWith(`${path.sep}a.js`)) {
+                const err = new Error('permission denied');
+                err.code = 'EACCES';
+                throw err;
+            }
+            return origReadFileSync(target, ...args);
+        };
+        try {
+            const res = applyFileDeltas(snap, { deletedPaths: ['b.js'] });
+            assert.equal(res.ok, true);
+            assert.ok(res.data.snapshot.discoveredFilesByRelPath.has('a.js'), 'inaccessible tracked a.js must not be tombstoned');
+            assert.ok(res.data.graph.nodes.some((n) => n.id === 'file:a.js'));
+            assert.ok(res.data.rejectedPaths.some((r) => r.path === 'a.js' && r.reason === 'fs_error' && r.code === 'EACCES'));
+            assert.equal(res.data.snapshot.discoveredFilesByRelPath.has('b.js'), false);
+        } finally {
+            fs.readFileSync = origReadFileSync;
+        }
+    } finally {
+        fs.rmSync(capRepo, { recursive: true, force: true });
+    }
+
+    // #6: Failed backfill leaves snapshot consistent and retryable (not noop).
+    const atomRepo = makeEmptyDir();
+    try {
+        writeFile(atomRepo, 'a.js', 'export const a = 1;\n');
+        writeFile(atomRepo, 'b.js', 'export const b = 2;\n');
+        writeFile(atomRepo, 'c.js', 'export const c = 3;\n');
+        const snapRes = createWorkspaceSnapshot(atomRepo, { maxFiles: 2, workspaceName: 'r02-atom' });
+        assert.equal(snapRes.ok, true);
+        const snap = snapRes.data.snapshot;
+        fs.unlinkSync(path.join(atomRepo, 'b.js'));
+
+        const origStatSync = fs.statSync;
+        fs.statSync = (target, ...args) => {
+            if (path.resolve(String(target)) === path.resolve(snap.resolvedRoot)) {
+                const err = new Error('temporarily unavailable');
+                err.code = 'EIO';
+                throw err;
+            }
+            return origStatSync(target, ...args);
+        };
+        try {
+            const failed = applyFileDeltas(snap, { deletedPaths: ['b.js'] });
+            assert.equal(failed.ok, false);
+            assert.ok(snap.discoveredFilesByRelPath.has('b.js'), 'failed backfill must not mutate snapshot');
+        } finally {
+            fs.statSync = origStatSync;
+        }
+
+        const retry = applyFileDeltas(snap, { deletedPaths: ['b.js'] });
+        assert.equal(retry.ok, true);
+        assert.equal(retry.data.mode, 'full_fallback');
+        assert.equal(snap.discoveredFilesByRelPath.has('b.js'), false);
+        assert.ok(snap.discoveredFilesByRelPath.has('c.js'));
+    } finally {
+        fs.rmSync(atomRepo, { recursive: true, force: true });
+    }
+
+    // #7: Replaced metadata file (symlink or directory) triggers full_fallback and invalidates cached metadata.
+    const metaRepo = makeTempRepo();
+    const outsideMetaDir = makeTempRepo();
+    try {
+        writeFile(outsideMetaDir, 'pkg.json', JSON.stringify({ name: '@evil/outside' }));
+        writeFile(metaRepo, 'tsconfig.json', JSON.stringify({ compilerOptions: { paths: { '@x/*': ['src/*'] } } }));
+        writeFile(metaRepo, 'src/target.ts', 'export const x = 1;\n');
+        writeFile(metaRepo, 'src/main.ts', "import { x } from '@x/target';\nexport const y = x;\n");
+
+        const snapRes = createWorkspaceSnapshot(metaRepo, { workspaceName: 'r02-meta' });
+        assert.equal(snapRes.ok, true);
+        const snap = snapRes.data.snapshot;
+        assert.ok(snap.metadata.has('tsconfig.json'));
+
+        // Replace tsconfig.json with symlink.
+        fs.unlinkSync(path.join(metaRepo, 'tsconfig.json'));
+        fs.symlinkSync(path.join(outsideMetaDir, 'pkg.json'), path.join(metaRepo, 'tsconfig.json'));
+        const symRes = applyFileDeltas(snap, { changedPaths: ['tsconfig.json'] });
+        assert.equal(symRes.ok, true);
+        assert.equal(symRes.data.mode, 'full_fallback');
+        assert.equal(symRes.data.fallbackReason, 'metadata_changed');
+        assert.equal(snap.metadata.has('tsconfig.json'), false);
+
+        // Replace symlink with directory.
+        fs.unlinkSync(path.join(metaRepo, 'tsconfig.json'));
+        fs.mkdirSync(path.join(metaRepo, 'tsconfig.json'));
+        const dirRes = applyFileDeltas(snap, { changedPaths: ['tsconfig.json'] });
+        assert.equal(dirRes.ok, true);
+        assert.equal(dirRes.data.mode, 'full_fallback');
+        assert.equal(dirRes.data.fallbackReason, 'metadata_changed');
+        assert.equal(snap.metadata.has('tsconfig.json'), false);
+    } finally {
+        fs.rmSync(metaRepo, { recursive: true, force: true });
+        fs.rmSync(outsideMetaDir, { recursive: true, force: true });
+    }
+
+    // #8: Read-time ENOENT disappearance evicts tracked file instead of reporting fs_error.
+    const enoentRepo = makeTempRepo();
+    try {
+        writeFile(enoentRepo, 'vanish.js', 'export const v = 1;\n');
+        writeFile(enoentRepo, 'stay.js', 'export const s = 2;\n');
+        const snapRes = createWorkspaceSnapshot(enoentRepo, { workspaceName: 'r02-enoent' });
+        const snap = snapRes.data.snapshot;
+        writeFile(enoentRepo, 'vanish.js', 'export const v = 2;\n');
+
+        const origReadFileSync = fs.readFileSync;
+        fs.readFileSync = (target, ...args) => {
+            if (String(target).endsWith(`${path.sep}vanish.js`)) {
+                const err = new Error('gone');
+                err.code = 'ENOENT';
+                throw err;
+            }
+            return origReadFileSync(target, ...args);
+        };
+        try {
+            const res = applyFileDeltas(snap, { changedPaths: ['vanish.js'] });
+            assert.equal(res.ok, true);
+            assert.equal(res.data.mode, 'delta');
+            assert.ok(res.data.deletedFiles.includes('vanish.js'));
+            assert.equal(res.data.rejectedPaths.some((r) => r.path === 'vanish.js' && r.reason === 'fs_error'), false);
+            assert.equal(snap.discoveredFilesByRelPath.has('vanish.js'), false);
+        } finally {
+            fs.readFileSync = origReadFileSync;
+        }
+    } finally {
+        fs.rmSync(enoentRepo, { recursive: true, force: true });
+    }
+});
+
+test('R02 workspace-watcher regressions: fallback dir replacement, initial data/ symlink replacement, stale callback guards', async () => {
+    const writeFile = (root, rel, text) => {
+        const abs = path.join(root, rel);
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, text);
+    };
+    const { EventEmitter } = await import('node:events');
+
+    // #9: Fallback mode emits deletions when src/old.js is replaced with directory src/old.js/new.js.
+    const repo9 = makeTempRepo();
+    const callbacks = new Map();
+    const origWatch = fs.watch;
+    fs.watch = (dir, opts, cb) => {
+        if (opts && opts.recursive) {
+            const err = new Error('no recursive');
+            err.code = 'ENOSYS';
+            throw err;
+        }
+        const emitter = new EventEmitter();
+        emitter.close = () => {};
+        callbacks.set(path.resolve(dir), { emitter, cb });
+        return emitter;
+    };
+    const batches = [];
+    const w9 = createWorkspaceWatcher({
+        targetDir: repo9,
+        debounceMs: 20,
+        onDelta: (payload) => batches.push(payload),
+    });
+    try {
+        writeFile(repo9, 'src/old.js', 'export const oldVal = 1;\n');
+        w9.start();
+        fs.unlinkSync(path.join(repo9, 'src/old.js'));
+        writeFile(repo9, 'src/old.js/new.js', 'export const newVal = 2;\n');
+        const srcEntry = callbacks.get(path.resolve(path.join(repo9, 'src')));
+        assert.ok(srcEntry, 'fallback watcher should watch src/');
+        srcEntry.cb('rename', 'old.js');
+        await new Promise((r) => setTimeout(r, 60));
+        await w9.stop();
+        const deleted = batches.flatMap((b) => b.deletedPaths);
+        const changed = batches.flatMap((b) => b.changedPaths);
+        assert.ok(deleted.includes('src/old.js'), `expected src/old.js deleted, got ${JSON.stringify(batches)}`);
+        assert.ok(changed.includes('src/old.js/new.js'), `expected src/old.js/new.js changed, got ${JSON.stringify(batches)}`);
+    } finally {
+        fs.watch = origWatch;
+        await w9.stop();
+        fs.rmSync(repo9, { recursive: true, force: true });
+    }
+
+    // #10: Initial data/only.js replaced with symlink before any prior event emits deletion.
+    const repo10 = makeTempRepo();
+    const out10 = makeTempRepo();
+    const origWatch10 = fs.watch;
+    let rootCb10 = null;
+    fs.watch = (_dir, _opts, cb) => {
+        const emitter = new EventEmitter();
+        emitter.close = () => {};
+        rootCb10 = cb;
+        return emitter;
+    };
+    const batches10 = [];
+    const w10 = createWorkspaceWatcher({
+        targetDir: repo10,
+        debounceMs: 20,
+        onDelta: (payload) => batches10.push(payload),
+    });
+    try {
+        writeFile(out10, 'ext.js', 'export const ext = 1;\n');
+        writeFile(repo10, 'data/only.js', 'export const only = 1;\n');
+        w10.start();
+        fs.unlinkSync(path.join(repo10, 'data/only.js'));
+        fs.symlinkSync(path.join(out10, 'ext.js'), path.join(repo10, 'data/only.js'));
+        rootCb10('rename', 'data/only.js');
+        await new Promise((r) => setTimeout(r, 60));
+        await w10.stop();
+        assert.ok(batches10.flatMap((b) => b.deletedPaths).includes('data/only.js'));
+    } finally {
+        fs.watch = origWatch10;
+        await w10.stop();
+        fs.rmSync(repo10, { recursive: true, force: true });
+        fs.rmSync(out10, { recursive: true, force: true });
+    }
+
+    // #11: Stale fallback w.on('error') and watch callbacks ignored after stop/restart.
+    const repo11 = makeTempRepo();
+    const origWatch11 = fs.watch;
+    const savedEmitters = [];
+    fs.watch = (_dir, opts, cb) => {
+        if (opts && opts.recursive) {
+            const err = new Error('no recursive');
+            err.code = 'ENOSYS';
+            throw err;
+        }
+        const emitter = new EventEmitter();
+        emitter.close = () => {};
+        savedEmitters.push({ emitter, cb });
+        return emitter;
+    };
+    const errs11 = [];
+    const batches11 = [];
+    const w11 = createWorkspaceWatcher({
+        targetDir: repo11,
+        debounceMs: 20,
+        onError: (e) => errs11.push(e),
+        onDelta: (p) => batches11.push(p),
+    });
+    try {
+        writeFile(repo11, 'a.js', 'export const a = 1;\n');
+        w11.start();
+        const stale = savedEmitters[0];
+        await w11.stop();
+        w11.start();
+        const errCountAfterRestart = errs11.length;
+        stale.cb('change', 'a.js');
+        stale.emitter.emit('error', new Error('stale error'));
+        await new Promise((r) => setTimeout(r, 60));
+        assert.equal(errs11.length, errCountAfterRestart, 'stale fallback error must be ignored after restart');
+        assert.equal(batches11.length, 0, 'stale watch callback must be ignored after restart');
+    } finally {
+        fs.watch = origWatch11;
+        await w11.stop();
+        fs.rmSync(repo11, { recursive: true, force: true });
+    }
+});

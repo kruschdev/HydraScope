@@ -1111,3 +1111,38 @@ test('R01 TS regressions: conditional exports, dot-dir ., #imports bare pkg, > r
         assert.ok(performance.now() - t0 < 1000, `Nested JSX depth ${depth} too slow`);
     }
 });
+
+test('R02 TypeScript regressions: explicit null export condition, relational < then > before regex, parenthesized env writes', () => {
+    // #12: Explicit null condition blocks fallthrough to default.
+    const nullCond = compile({
+        'packages/lib/package.json': JSON.stringify({
+            name: 'lib',
+            exports: { '.': { require: null, default: './esm.js' } },
+        }),
+        'packages/lib/esm.js': 'export const ok = 1;',
+        'packages/app/cjs.cjs': "const lib = require('lib');",
+        'packages/app/esm.mjs': "import 'lib';",
+    });
+    assert.deepEqual(dependencies(nullCond, 'packages/app/cjs.cjs'), []);
+    assert.deepEqual(dependencies(nullCond, 'packages/app/esm.mjs'), ['packages/lib/esm.js']);
+
+    // #13: Relational '<' followed by '>' before regex literal must allow regex start.
+    assert.deepEqual(
+        scanTypeScript("const ok = a < b && limit > /[/*]/.exec(s).index; import './real'; export const READY=true;"),
+        { symbols: ['READY'], imports: ['./real'], env: [] }
+    );
+    assert.deepEqual(
+        scanTypeScript("const ok = a <= b && limit >= /[/*]/.exec(s).index; import './real2'; export const OK2=true;"),
+        { symbols: ['OK2'], imports: ['./real2'], env: [] }
+    );
+
+    // #14: Parenthesized env delete/write targets emit zero READS_ENV; reads remain.
+    assert.deepEqual(
+        scanTypeScript(
+            "delete (process.env.KEY); (process.env.WRITE) = 'x'; " +
+            "delete ((process.env['KEY2'])); ((process.env['WRITE2'])) = 'y'; " +
+            "const r = (process.env.READ || 'fallback');"
+        ).env,
+        ['READ']
+    );
+});

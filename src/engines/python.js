@@ -829,94 +829,133 @@ export function createPythonResolver(codeByPath, metadata = new Map(), workspace
         return false;
     }
 
+    function isRegularPkgOrModule(node) {
+        return Boolean(node && (node.init || node.realInit || node.module || node.realModule));
+    }
+
     function lookup(dir, { parts, level }) {
         if (level) {
             for (let i = 1; i < level && dir; i++) {
                 // Stop relative imports from climbing past an enclosing service/project root.
-                if (isRelativeBoundary(dir)) return null;
+                if (isRelativeBoundary(dir)) return { hit: null, shadowed: false, localNamespaceMiss: false };
                 dir = dir.parent;
             }
-        } else {
-            const first = parts[0];
-            const serviceRoot = enclosingService(dir);
-            const enclosedBySource = hasEnclosingExplicitSourceRoot(dir, prefixDepth);
-            const isEffectiveTop = (n) => isTopRoot(n) || n.depth <= prefixDepth;
-            let scope = dir;
-            while (scope) {
-                if (stdlib.has(first) && isEffectiveTop(scope)) {
-                    scope = null;
-                    break;
-                }
-                const allowDirectSibling = scope === dir && !enclosedBySource;
-                const hit = child(scope, first);
-                if (!scope.init && (allowDirectSibling || scope.root) && hit && !isWrapperDir(hit)) {
-                    if (!stdlib.has(first) || !isEffectiveTop(scope)) break;
-                }
-                if (!stdlib.has(first) && (scope.init || scope.sourceRoot) && first === scope.name && !scope.parent?.init && scope.parent?.root) {
-                    scope = scope.parent;
-                    break;
-                }
-                // A sibling tests/ directory can use a project's src/ layout,
-                // including a single-file module without an __init__.py.
-                const src = scope.children.get('src');
-                if (src?.sourceRoot && !stdlib.has(first) && child(src, first)) {
-                    scope = src;
-                    break;
-                }
-                if (serviceRoot && scope === serviceRoot) {
-                    scope = null;
-                    break;
-                }
-                if (scope.sharedPkg || isTopContainer(scope)) {
-                    scope = null;
-                    break;
-                }
-                if (scope.projectRoot && scope.depth > prefixDepth) {
-                    scope = null;
-                    break;
-                }
-                if (scope.depth <= prefixDepth && ((scope === workspaceRoot && !canClimbAboveWorkspace) || scope.projectRoot || !scope.parent)) {
-                    scope = null;
-                    break;
-                }
-                scope = scope.parent;
-            }
-            dir = scope;
-            if (!dir && !stdlib.has(first)) {
-                const sharedList = packages.get(first);
-                if (sharedList?.length === 1) {
-                    const shared = sharedList[0];
-                    if (parts.length > 1 || isUnderSharedRoot(shared) || shared.init || !shared.module) {
-                        dir = shared.parent;
-                    }
-                } else if (sharedList?.length > 1 && parts.length > 1) {
-                    const matches = [];
-                    for (const shared of sharedList) {
-                        let cur = shared.parent;
-                        for (const part of parts) cur = child(cur, part);
-                        if (cur && pickNode(cur)) matches.push(cur);
-                    }
-                    return matches.length === 1 ? matches[0] : null;
-                }
-            }
+            for (const part of parts) dir = child(dir, part);
+            return { hit: dir || null, shadowed: false, localNamespaceMiss: false };
         }
-        for (const part of parts) dir = child(dir, part);
-        return dir;
+        const first = parts[0];
+        const serviceRoot = enclosingService(dir);
+        const enclosedBySource = hasEnclosingExplicitSourceRoot(dir, prefixDepth);
+        const isEffectiveTop = (n) => isTopRoot(n) || n.depth <= prefixDepth;
+        let scope = dir;
+        while (scope) {
+            if (stdlib.has(first) && isEffectiveTop(scope)) {
+                scope = null;
+                break;
+            }
+            const allowDirectSibling = scope === dir && !enclosedBySource;
+            const hit = child(scope, first);
+            if (!scope.init && (allowDirectSibling || scope.root) && hit && !isWrapperDir(hit)) {
+                if (!stdlib.has(first) || !isEffectiveTop(scope)) break;
+            }
+            if (!stdlib.has(first) && (scope.init || scope.sourceRoot) && first === scope.name && !scope.parent?.init && scope.parent?.root) {
+                scope = scope.parent;
+                break;
+            }
+            // A sibling tests/ directory can use a project's src/ layout,
+            // including a single-file module without an __init__.py.
+            const src = scope.children.get('src');
+            if (src?.sourceRoot && !stdlib.has(first) && child(src, first)) {
+                scope = src;
+                break;
+            }
+            if (serviceRoot && scope === serviceRoot) {
+                scope = null;
+                break;
+            }
+            if (scope.sharedPkg || isTopContainer(scope)) {
+                scope = null;
+                break;
+            }
+            if (scope.projectRoot && scope.depth > prefixDepth) {
+                scope = null;
+                break;
+            }
+            if (scope.depth <= prefixDepth && ((scope === workspaceRoot && !canClimbAboveWorkspace) || scope.projectRoot || !scope.parent)) {
+                scope = null;
+                break;
+            }
+            scope = scope.parent;
+        }
+        dir = scope;
+        if (!dir && !stdlib.has(first)) {
+            const sharedList = packages.get(first);
+            if (sharedList?.length === 1) {
+                const shared = sharedList[0];
+                if (parts.length > 1 || isUnderSharedRoot(shared) || shared.init || !shared.module) {
+                    dir = shared.parent;
+                }
+            } else if (sharedList?.length > 1 && parts.length > 1) {
+                const matches = [];
+                for (const shared of sharedList) {
+                    let cur = shared.parent;
+                    for (const part of parts) cur = child(cur, part);
+                    if (cur && pickNode(cur)) matches.push(cur);
+                }
+                return {
+                    hit: matches.length === 1 ? matches[0] : null,
+                    shadowed: false,
+                    localNamespaceMiss: false,
+                };
+            }
+            if (!dir) return { hit: null, shadowed: false, localNamespaceMiss: false };
+            for (const part of parts) dir = child(dir, part);
+            return { hit: dir || null, shadowed: false, localNamespaceMiss: false };
+        }
+        if (!dir) return { hit: null, shadowed: false, localNamespaceMiss: false };
+        let shadowed = false;
+        let sawImplicitNamespace = false;
+        for (const part of parts) {
+            const nextDir = child(dir, part);
+            if (!nextDir) {
+                return {
+                    hit: null,
+                    shadowed,
+                    localNamespaceMiss: !shadowed && sawImplicitNamespace,
+                };
+            }
+            if (isRegularPkgOrModule(nextDir)) {
+                shadowed = true;
+            } else {
+                sawImplicitNamespace = true;
+            }
+            dir = nextDir;
+        }
+        return { hit: dir, shadowed, localNamespaceMiss: false };
     }
 
-    function resolveSharedCandidates(parts, name) {
+    function resolveSharedCandidates(parts, name, { namespaceOnly = false } = {}) {
         const first = parts[0];
         if (!first || stdlib.has(first)) return null;
         const sharedList = packages.get(first);
         if (!sharedList?.length) return null;
         const walkPath = name ? [...parts, name] : parts;
+        const namespacePrefixLen = parts.length;
         const matches = [];
         const seenDirs = new Set();
         for (const shared of sharedList) {
             if (!(walkPath.length > 1 || isUnderSharedRoot(shared) || shared.init || !shared.module)) continue;
             let cur = shared.parent;
-            for (const part of walkPath) cur = child(cur, part);
-            if (!cur || seenDirs.has(cur)) continue;
+            let blockedByRegular = false;
+            for (let idx = 0; idx < walkPath.length; idx++) {
+                cur = child(cur, walkPath[idx]);
+                if (!cur) break;
+                if (namespaceOnly && idx < namespacePrefixLen && isRegularPkgOrModule(cur)) {
+                    blockedByRegular = true;
+                    break;
+                }
+            }
+            if (blockedByRegular || !cur || seenDirs.has(cur)) continue;
             const node = name || parts.length ? pickNode(cur) : (cur.init || null);
             if (!node) continue;
             seenDirs.add(cur);
@@ -930,11 +969,14 @@ export function createPythonResolver(codeByPath, metadata = new Map(), workspace
     return (filePath, { base, name }) => {
         const dir = dirs.get(filePath);
         if (!dir) return null;
-        if (resolved.get(base)?.dir !== dir) resolved.set(base, { dir, hit: lookup(dir, base) });
-        const parent = resolved.get(base).hit;
+        if (resolved.get(base)?.dir !== dir) {
+            const res = lookup(dir, base);
+            resolved.set(base, { dir, ...res });
+        }
+        const { hit: parent, shadowed, localNamespaceMiss } = resolved.get(base);
         if (!parent) {
-            if (!base.level && base.parts.length) {
-                return resolveSharedCandidates(base.parts, name);
+            if (!shadowed && !base.level && base.parts.length) {
+                return resolveSharedCandidates(base.parts, name, { namespaceOnly: Boolean(localNamespaceMiss) });
             }
             return null;
         }
@@ -942,6 +984,9 @@ export function createPythonResolver(codeByPath, metadata = new Map(), workspace
         if (!name && !base.parts.length) return target?.init || null;
         const node = pickNode(target);
         if (node) return node;
+        if (!shadowed && !base.level && base.parts.length && name) {
+            return resolveSharedCandidates(base.parts, name, { namespaceOnly: true });
+        }
         return null;
     };
 }

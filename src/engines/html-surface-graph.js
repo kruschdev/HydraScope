@@ -172,7 +172,7 @@ const HTML_NAMED_ENTITIES = Object.freeze({
 
 function decodeHtmlEntities(value) {
     if (typeof value !== 'string' || !value.includes('&')) return value;
-    return value.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (full, ent) => {
+    return value.replace(/&(#[xX][0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (full, ent) => {
         if (ent[0] === '#') {
             const isHex = ent[1] === 'x' || ent[1] === 'X';
             const code = Number.parseInt(ent.slice(isHex ? 2 : 1), isHex ? 16 : 10);
@@ -499,8 +499,17 @@ export function parseExportedViewerHtml(htmlText, relHtmlPath, { bundled = false
         }
         return { pos: p, sawNewline };
     };
-    const isAsiContinuationByte = (buf, pos) => {
+    const isAsiContinuationToken = (buf, pos) => {
         const b = buf[pos];
+        const b2 = buf[pos + 1];
+        // Standalone prefix update `++x` / `--x` starts a new statement after a newline (ASI applies).
+        if ((b === 43 && b2 === 43) || (b === 45 && b2 === 45)) {
+            return false;
+        }
+        // Binary inequality operators `!=` / `!==` continue the expression, unlike unary `!x`.
+        if (b === 33) {
+            return b2 === 61;
+        }
         if (b === 46 || b === 91 || b === 40 || b === 63 || b === 44 || b === 58 ||
             b === 43 || b === 45 || b === 42 || b === 47 || b === 37 || b === 61 ||
             b === 60 || b === 62 || b === 38 || b === 124 || b === 94) {
@@ -717,7 +726,7 @@ export function parseExportedViewerHtml(htmlText, relHtmlPath, { bundled = false
                 const validTermination =
                     term === body.length ||
                     body[term] === 59 ||
-                    (sawNewline && !isAsiContinuationByte(body, term));
+                    (sawNewline && !isAsiContinuationToken(body, term));
                 check(validTermination, 'Invalid payload assignment');
                 payloadSources.push({ kind: 'window_global', container: assignment[1], keys });
                 if (!bundled) scripts.push(body.toString('utf8', offset, candidate));

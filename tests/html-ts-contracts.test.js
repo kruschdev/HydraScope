@@ -314,3 +314,48 @@ test('R01 html-ts-contracts regressions: scoped iframe/payload aliases, template
     assert.equal(cSel.bindings.find((b) => b.name === '#missing')?.required, false);
     assert.equal(cSel.bindings.find((b) => b.name === '#solo')?.required, true);
 });
+
+test('R02 html-ts-contracts regressions: param binding depths, generic fn, return-typed arrow, concise arrow ASI, nested generic DOM call', () => {
+    // #19: Destructured rename, typed params, generic function declarations, and return-typed arrows shadow outer payload aliases.
+    const cParams = scan(`
+        const data = window.__TEST_DATA__;
+        function f1(x: { a: string }, { raw: data }: { raw: number }) {
+            return data.shadowedByRename;
+        }
+        function f2<T>(data: T) {
+            return data.shadowedByGenericFn;
+        }
+        const f3 = (data: HTMLElement): void => {
+            console.log(data.shadowedByReturnTypedArrow);
+        };
+        console.log(data.realOuter);
+    `);
+    const keys19 = cParams.reads.map((r) => `${r.container}.${r.key}`);
+    assert.ok(keys19.includes('__TEST_DATA__.realOuter'));
+    assert.ok(!keys19.includes('__TEST_DATA__.shadowedByRename'));
+    assert.ok(!keys19.includes('__TEST_DATA__.shadowedByGenericFn'));
+    assert.ok(!keys19.includes('__TEST_DATA__.shadowedByReturnTypedArrow'));
+
+    // #20: Concise arrow scope stops at ASI newline boundary.
+    const cAsi = scan(`
+        const data = window.__TEST_DATA__;
+        const f = data => data.key
+        console.log(data.row)
+    `);
+    const keys20 = cAsi.reads.map((r) => `${r.container}.${r.key}`);
+    assert.ok(keys20.includes('__TEST_DATA__.row'));
+    assert.ok(!keys20.includes('__TEST_DATA__.key'));
+
+    // #21: Nested generic DOM call with combined >> / >>> closing tokens.
+    const cGen = scan(`
+        document.querySelector<Box<Item>>('#missing')!.focus();
+        document.querySelector<A<B<C>>>('#deep-missing')!.focus();
+    `);
+    assert.deepEqual(
+        cGen.bindings.map((b) => ({ name: b.name, required: b.required })),
+        [
+            { name: '#missing', required: true },
+            { name: '#deep-missing', required: true },
+        ]
+    );
+});

@@ -996,3 +996,28 @@ test('R01 HTML surface regressions: 150k classes, payload collision, script scan
     fPerf.compile();
     assert.ok(performance.now() - tPerf < 1500, 'CSS + contract reconciliation should stay near-linear');
 });
+
+test('R02 html-surface-graph regressions: ASI token classification (++ vs !==) and uppercase hex entities (&#X26;)', () => {
+    // #17: Standalone ++/-- on newline passes ASI; !== / != on newline fails ASI.
+    const incParsed = parseExportedViewerHtml(
+        '<script>let counter = 0;\nwindow.__A__={"x":1}\n++counter;\nwindow.__B__={"y":2}\n--counter;</script>',
+        'out/inc.html'
+    );
+    assert.deepEqual(
+        incParsed.payloadSources.map((p) => p.container),
+        ['__A__', '__B__']
+    );
+
+    assert.throws(
+        () => parseExportedViewerHtml('<script>window.__A__={"x":1}\n!== null;</script>', 'out/neq.html'),
+        /Invalid payload assignment/
+    );
+    assert.throws(
+        () => parseExportedViewerHtml('<script>window.__A__={"x":1}\n!= null;</script>', 'out/ne.html'),
+        /Invalid payload assignment/
+    );
+
+    // #18: Uppercase hex entity &#X26; decodes to &.
+    const entParsed = parseExportedViewerHtml('<div id="a&#X26;b"></div>', 'out/ent.html');
+    assert.ok(entParsed.dom[0].names.includes('#a&b'));
+});

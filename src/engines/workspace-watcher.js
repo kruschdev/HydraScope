@@ -18,6 +18,7 @@ import { DEFAULT_MAX_DELTA_BATCH } from './delta-compiler.js';
 
 const MAX_WATCH_TREE_DEPTH = 16;
 const MAX_FALLBACK_WATCHERS = 512;
+const MAX_SEED_FILES = 10_000;
 
 function isInsideRoot(resolvedRoot, candidateAbs) {
     if (candidateAbs === resolvedRoot) return true;
@@ -116,6 +117,7 @@ export function createWorkspaceWatcher({
     const watchedDirMeta = new Map();
     const pendingPaths = new Set();
     const trackedDataPaths = new Set();
+    const trackedFiles = new Set();
     let debounceTimer = null;
     let flushChain = Promise.resolve();
     let eventsProcessed = 0;
@@ -158,6 +160,52 @@ export function createWorkspaceWatcher({
         }
     }
 
+    function seedTrackedFiles(absDir, depth = 0, gen = generation) {
+        if (cancelled || !active || gen !== generation || depth > MAX_WATCH_TREE_DEPTH) return;
+        if (trackedFiles.size >= MAX_SEED_FILES) return;
+        let entries;
+        try {
+            entries = fs.readdirSync(absDir, { withFileTypes: true });
+        } catch {
+            return;
+        }
+        for (const entry of entries) {
+            if (cancelled || !active || gen !== generation || trackedFiles.size >= MAX_SEED_FILES) return;
+            if (entry.isSymbolicLink()) continue;
+            const childAbs = path.join(absDir, entry.name);
+            const childRel = path.relative(resolvedRoot, childAbs).split(path.sep).join('/');
+            if (entry.isDirectory()) {
+                if (!shouldWatchDirectoryName(entry.name, childAbs, childRel) && !trackedHtmlInput(childRel, true)) {
+                    continue;
+                }
+                seedTrackedFiles(childAbs, depth + 1, gen);
+            } else if (entry.isFile()) {
+                if (isRelevantRelPath(childRel, resolvedRoot) || trackedHtmlInput(childRel)) {
+                    trackedFiles.add(childRel);
+                    if (/(?:^|\/)data\//.test(childRel)) trackedDataPaths.add(childRel);
+                }
+            }
+        }
+    }
+
+    function reconcileTrackedSubtree(relPath) {
+        const prefix = `${relPath}/`;
+        let added = 0;
+        for (const tracked of trackedFiles) {
+            if (tracked === relPath || tracked.startsWith(prefix)) {
+                pendingPaths.add(tracked);
+                added += 1;
+            }
+        }
+        for (const tracked of trackedDataPaths) {
+            if (tracked === relPath || tracked.startsWith(prefix)) {
+                pendingPaths.add(tracked);
+                added += 1;
+            }
+        }
+        return added;
+    }
+
     function enqueueTreeFiles(absDir, depth = 0, gen = generation) {
         if (cancelled || !active || gen !== generation || depth > MAX_WATCH_TREE_DEPTH) return;
         let entries;
@@ -178,7 +226,8 @@ export function createWorkspaceWatcher({
                 enqueueTreeFiles(childAbs, depth + 1, gen);
             } else if (entry.isFile()) {
                 if (isRelevantRelPath(childRel, resolvedRoot) || trackedHtmlInput(childRel)) {
-                    if (childRel.includes('data/')) trackedDataPaths.add(childRel);
+                    trackedFiles.add(childRel);
+                    if (/(?:^|\/)data\//.test(childRel)) trackedDataPaths.add(childRel);
                     pendingPaths.add(childRel);
                 }
             }
@@ -195,9 +244,8 @@ export function createWorkspaceWatcher({
         }
     }
 
-    function handleWatchEvent(_eventType, rawFilename, baseAbsDir = resolvedRoot) {
-        if (!active || cancelled || !rawFilename) return;
-        const gen = generation;
+    function handleWatchEvent(_eventType, rawFilename, baseAbsDir = resolvedRoot, gen = generation) {
+        if (gen !== generation || !active || cancelled || !rawFilename) return;
         const relFromBase = String(rawFilename);
         const absCandidate = path.resolve(baseAbsDir, relFromBase);
         if (!isInsideRoot(resolvedRoot, absCandidate)) {
@@ -217,6 +265,7 @@ export function createWorkspaceWatcher({
                         detachSubtree(absCandidate);
                     }
                     if (!watchedDirs.has(absCandidate) || replaced) {
+                        reconcileTrackedSubtree(relPath);
                         const segs = relPath.split('/');
                         let dirPrefix = '';
                         let watchable = true;
@@ -230,16 +279,20 @@ export function createWorkspaceWatcher({
                         if (watchable || trackedHtmlInput(relPath, true)) {
                             attachFallbackWatchTree(absCandidate, segs.length, gen);
                             enqueueTreeFiles(absCandidate, segs.length, gen);
-                            if (pendingPaths.size > 0) scheduleFlush(gen);
                         }
+                        if (pendingPaths.size > 0) scheduleFlush(gen);
                         return;
                     }
                 } else if (watchedDirs.has(absCandidate)) {
                     detachSubtree(absCandidate);
+                    reconcileTrackedSubtree(relPath);
+                    if (pendingPaths.size > 0) scheduleFlush(gen);
                 }
             } catch (err) {
                 if (isAbsenceError(err) && watchedDirs.has(absCandidate)) {
                     detachSubtree(absCandidate);
+                    reconcileTrackedSubtree(relPath);
+                    if (pendingPaths.size > 0) scheduleFlush(gen);
                 }
                 // File may have been deleted; let it flow through normal classification.
             }
@@ -248,18 +301,20 @@ export function createWorkspaceWatcher({
         const isKnownDataPath = trackedDataPaths.has(relPath);
         let isRelevant = isRelevantRelPath(relPath, resolvedRoot) || trackedHtmlInput(relPath);
         if (!isRelevant && (isKnownDataPath || /(?:^|\/)data\//.test(relPath))) {
-            let absent = false;
+            let absentOrNonFile = false;
             try {
-                fs.lstatSync(absCandidate);
+                const st = fs.lstatSync(absCandidate);
+                absentOrNonFile = st.isSymbolicLink() || st.isDirectory() || !st.isFile();
             } catch (err) {
-                absent = isAbsenceError(err);
+                absentOrNonFile = isAbsenceError(err);
             }
-            if ((absent || isKnownDataPath) && isRelevantRelPath(relPath, resolvedRoot, { allowEmptyDataDir: true })) {
+            if ((absentOrNonFile || isKnownDataPath) && isRelevantRelPath(relPath, resolvedRoot, { allowEmptyDataDir: true })) {
                 isRelevant = true;
             }
         }
         if (!isRelevant) return;
 
+        trackedFiles.add(relPath);
         if (/(?:^|\/)data\//.test(relPath)) trackedDataPaths.add(relPath);
         pendingPaths.add(relPath);
         scheduleFlush(gen);
@@ -297,9 +352,11 @@ export function createWorkspaceWatcher({
         if (cancelled || !active || gen !== generation) return;
         try {
             const w = fs.watch(absDir, { persistent: false }, (eventType, filename) => {
-                handleWatchEvent(eventType, filename, absDir);
+                if (gen !== generation || cancelled || !active) return;
+                handleWatchEvent(eventType, filename, absDir, gen);
             });
             w.on('error', (err) => {
+                if (gen !== generation || cancelled || !active) return;
                 detachWatcher(absDir, w);
                 reportError(err);
             });
@@ -351,6 +408,7 @@ export function createWorkspaceWatcher({
                 st = fs.lstatSync(absPath);
             } catch (err) {
                 if (isAbsenceError(err)) {
+                    trackedFiles.delete(relPath);
                     trackedDataPaths.delete(relPath);
                     deletedPaths.push(relPath);
                 } else {
@@ -359,6 +417,7 @@ export function createWorkspaceWatcher({
                 continue;
             }
             if (st.isSymbolicLink() || st.isDirectory() || !st.isFile()) {
+                trackedFiles.delete(relPath);
                 trackedDataPaths.delete(relPath);
                 deletedPaths.push(relPath);
                 continue;
@@ -370,6 +429,7 @@ export function createWorkspaceWatcher({
                 }
             } catch (err) {
                 if (isAbsenceError(err)) {
+                    trackedFiles.delete(relPath);
                     trackedDataPaths.delete(relPath);
                     deletedPaths.push(relPath);
                 } else {
@@ -377,6 +437,7 @@ export function createWorkspaceWatcher({
                 }
                 continue;
             }
+            trackedFiles.add(relPath);
             changedPaths.push(relPath);
         }
         return { changedPaths, deletedPaths };
@@ -415,6 +476,9 @@ export function createWorkspaceWatcher({
         cancelled = false;
         degraded = false;
         lastError = null;
+        trackedFiles.clear();
+        trackedDataPaths.clear();
+        seedTrackedFiles(resolvedRoot, 0, gen);
 
         try {
             let rootStatNow = null;
@@ -427,7 +491,8 @@ export function createWorkspaceWatcher({
                 resolvedRoot,
                 { recursive: true, persistent: false },
                 (eventType, filename) => {
-                    handleWatchEvent(eventType, filename, resolvedRoot);
+                    if (gen !== generation || cancelled || !active) return;
+                    handleWatchEvent(eventType, filename, resolvedRoot, gen);
                 }
             );
             rootWatcher.on('error', (err) => {

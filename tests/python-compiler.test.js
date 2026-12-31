@@ -702,3 +702,24 @@ test('R01 Python regressions: src-layout private tools isolation, Unicode identi
     ]);
     assert.deepEqual(deps(ns, 'caller'), ['ns_one', 'ns_two']);
 });
+
+test('R02 Python regressions: local regular package shadows shared fallback; split PEP 420 namespace from inside namespace root', () => {
+    const deps = (g, id) => g.edges.filter((e) => e.type === 'IMPACTS' && e.to === id).map((e) => e.from).sort();
+
+    // #15: Local regular package shadow/__init__.py must NOT fall back to shared packages/lib/src/shadow/nested.py.
+    const shadowed = compileArtifactsToGraph([
+        { id: 'local_shadow', path: 'services/app/shadow/__init__.py', content: '' },
+        { id: 'shared_nested', path: 'packages/lib/src/shadow/nested.py', content: 'V = 1' },
+        { id: 'app_main', path: 'services/app/main.py', content: 'import shadow.nested\n' },
+        { id: 'app_from', path: 'services/app/other.py', content: 'from shadow import nested\n' },
+    ]);
+    assert.deepEqual(deps(shadowed, 'app_main'), []);
+    assert.deepEqual(deps(shadowed, 'app_from'), ['local_shadow']);
+
+    // #16: Split PEP 420 namespace import from inside a namespace root resolves sibling namespace module.
+    const splitNs = compileArtifactsToGraph([
+        { id: 'ns_one', path: 'packages/a/src/ns/one.py', content: 'from ns import two\n' },
+        { id: 'ns_two', path: 'packages/b/src/ns/two.py', content: 'Y = 2\n' },
+    ]);
+    assert.deepEqual(deps(splitNs, 'ns_one'), ['ns_two']);
+});

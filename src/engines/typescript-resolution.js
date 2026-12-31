@@ -88,13 +88,27 @@ function* targets(value, depth = 0, mode = 'import') {
     if (typeof value === 'string') {
         yield value;
     } else if (depth < MAX_HOPS && Array.isArray(value)) {
-        for (const item of value) yield* targets(item, depth + 1, mode);
+        for (const item of value) {
+            if (item === null) continue;
+            for (const t of targets(item, depth + 1, mode)) {
+                if (t === null) break;
+                yield t;
+            }
+        }
     } else if (depth < MAX_HOPS && record(value)) {
         const allowed = mode === 'require' ? REQUIRE_CONDITIONS : IMPORT_CONDITIONS;
         let emitted = false;
         for (const [cond, item] of Object.entries(value)) {
             if (!allowed.has(cond)) continue;
+            if (item === null) {
+                yield null;
+                return;
+            }
             for (const t of targets(item, depth + 1, mode)) {
+                if (t === null) {
+                    yield null;
+                    return;
+                }
                 emitted = true;
                 yield t;
             }
@@ -150,6 +164,7 @@ function readScopes(configs, start, namedPackages = new Map()) {
                     const match = map ? matchMapping(exports, subpath ? './' + subpath : '.') : (!subpath ? { value: exports, capture: '' } : null);
                     if (!match) return;
                     for (const pattern of targets(match.value)) {
+                        if (pattern === null) return;
                         if (!pattern.startsWith('./')) continue;
                         const target = pattern.replaceAll('*', () => match.capture);
                         if (!relative(target) || target.split('/').includes('..')) continue;
@@ -352,8 +367,9 @@ export function createTypeScriptResolver(codeByPath, metadata, workspacePrefix =
     }
 
     function packageTarget(pkg, value, capture = '', requireRelative = false, mode = 'import', allowBarePackage = false, depth = 0) {
-        if (depth >= MAX_HOPS) return null;
+        if (depth >= MAX_HOPS || value === null) return null;
         for (const pattern of targets(value, 0, mode)) {
+            if (pattern === null) return null;
             const target = pattern.replaceAll('*', () => capture);
             if (requireRelative && !pattern.startsWith('./')) {
                 if (allowBarePackage && !pattern.startsWith('#') && !pattern.startsWith('/') && relative(target) && !target.split('/').includes('..')) {

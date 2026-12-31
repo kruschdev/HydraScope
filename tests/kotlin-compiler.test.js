@@ -1431,3 +1431,79 @@ test('R01 Lens 1 repo-compiler regressions: env/ADR collisions, whitespace paths
         fs.rmSync(tmp, { recursive: true, force: true });
     }
 });
+
+test('R02 repo-compiler regressions: explicit path-qualified Supersedes, colliding env Governs/READS_ENV, doc: supersession, Rust bin/tests crate roots', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hydrascope-r02-repo-'));
+    try {
+        // #1: Explicit path-qualified Supersedes targets exact ADR ID (not nearest shorthand).
+        writeFile(tmp, 'packages/b/ADR-001.md', '# ADR-001 Package B\n\nLegacy B decision.');
+        writeFile(tmp, 'services/a/ADR-001.md', '# ADR-001 Service A\n\nActive A decision.');
+        writeFile(tmp, 'services/c/ADR-002.md', '# ADR-002 Service C\nSupersedes: adr:packages/b/ADR-001.md\n\nReplaces package B decision.');
+
+        // #2: Colliding .env templates resolve Governs: env:PORT and process.env.PORT to owning service.
+        writeFile(tmp, 'services/a/.env.example', 'PORT=3001\n');
+        writeFile(tmp, 'services/b/.env.example', 'PORT=3002\n');
+        writeFile(tmp, 'services/a/ADR-010.md', '# ADR-010 Port A\nGoverns: env:PORT\n\nService A port rule.');
+        writeFile(tmp, 'services/a/app.js', 'export const p = process.env.PORT;\n');
+        writeFile(tmp, 'services/b/app.js', 'export const p = process.env.PORT;\n');
+        writeFile(tmp, 'shared/util.js', 'export const p = process.env.PORT;\n');
+
+        // #3: Generic Supersedes: doc:<path> retires target doc and emits SUPERSEDES edge.
+        writeFile(tmp, 'a/old.md', '# Old Policy\n\nLegacy prose doc.');
+        writeFile(tmp, 'b/new.md', '# New Policy\nSupersedes: doc:a/old.md\n\nReplacement prose doc.');
+
+        // #4: Rust Cargo binary crate roots (src/bin/*.rs) and integration-test roots (tests/*.rs) act as dir roots.
+        writeFile(tmp, 'rust/src/bin/check.rs', 'mod arg;\nmod helper;\nfn main() {}\n');
+        writeFile(tmp, 'rust/src/bin/arg/mod.rs', 'pub fn parse() {}\n');
+        writeFile(tmp, 'rust/src/bin/helper.rs', 'pub fn help() {}\n');
+        writeFile(tmp, 'rust/tests/smoke.rs', 'mod common;\n#[test] fn ok() {}\n');
+        writeFile(tmp, 'rust/tests/common/mod.rs', 'pub fn setup() {}\n');
+        writeFile(tmp, 'rust/src/bin/check/arg/mod.rs', 'pub fn wrong() {}\n');
+        writeFile(tmp, 'rust/tests/smoke/common/mod.rs', 'pub fn wrong() {}\n');
+
+        const res = compileDirectoryToGraph(tmp, { workspaceName: 'r02-repo' });
+        assert.equal(res.ok, true);
+        const g = res.data;
+
+        // #1 assertions
+        const pkgBAdr = g.nodes.find((n) => n.path === 'packages/b/ADR-001.md');
+        const svcAAdr = g.nodes.find((n) => n.path === 'services/a/ADR-001.md');
+        const svcCAdr = g.nodes.find((n) => n.path === 'services/c/ADR-002.md');
+        assert.ok(pkgBAdr && svcAAdr && svcCAdr);
+        assert.equal(pkgBAdr.isCurrent, false, 'packages/b/ADR-001.md must be retired by explicit Supersedes');
+        assert.equal(pkgBAdr.supersededBy, svcCAdr.id);
+        assert.equal(svcAAdr.isCurrent, true, 'services/a/ADR-001.md must remain current');
+        assert.ok(g.edges.some((e) => e.from === svcCAdr.id && e.to === pkgBAdr.id && e.type === 'SUPERSEDES'));
+        assert.equal(g.edges.some((e) => e.from === svcCAdr.id && e.to === svcAAdr.id && e.type === 'SUPERSEDES'), false);
+
+        // #2 assertions
+        const envA = g.nodes.find((n) => n.kind === 'env' && n.path === 'services/a/.env.example');
+        const envB = g.nodes.find((n) => n.kind === 'env' && n.path === 'services/b/.env.example');
+        const govA = g.nodes.find((n) => n.path === 'services/a/ADR-010.md');
+        assert.ok(envA && envB && govA);
+        assert.ok(g.edges.some((e) => e.from === govA.id && e.to === envA.id && e.type === 'GOVERNS'));
+        assert.equal(g.edges.some((e) => e.from === govA.id && e.to === envB.id && e.type === 'GOVERNS'), false);
+        assert.ok(g.edges.some((e) => e.from === 'file:services/a/app.js' && e.to === envA.id && e.type === 'READS_ENV'));
+        assert.equal(g.edges.some((e) => e.from === 'file:services/a/app.js' && e.to === envB.id && e.type === 'READS_ENV'), false);
+        assert.ok(g.edges.some((e) => e.from === 'file:services/b/app.js' && e.to === envB.id && e.type === 'READS_ENV'));
+        assert.equal(g.edges.some((e) => e.from === 'file:services/b/app.js' && e.to === envA.id && e.type === 'READS_ENV'), false);
+        assert.equal(g.edges.some((e) => e.from === 'file:shared/util.js' && e.type === 'READS_ENV'), false);
+
+        // #3 assertions
+        const oldDoc = g.nodes.find((n) => n.path === 'a/old.md');
+        const newDoc = g.nodes.find((n) => n.path === 'b/new.md');
+        assert.ok(oldDoc && newDoc);
+        assert.equal(oldDoc.isCurrent, false, 'doc:a/old.md must be retired by Supersedes: doc:a/old.md');
+        assert.equal(oldDoc.supersededBy, newDoc.id);
+        assert.ok(g.edges.some((e) => e.from === newDoc.id && e.to === oldDoc.id && e.type === 'SUPERSEDES'));
+
+        // #4 assertions
+        assert.ok(g.edges.some((e) => e.from === 'file:rust/src/bin/arg/mod.rs' && e.to === 'file:rust/src/bin/check.rs' && e.type === 'IMPACTS'));
+        assert.ok(g.edges.some((e) => e.from === 'file:rust/src/bin/helper.rs' && e.to === 'file:rust/src/bin/check.rs' && e.type === 'IMPACTS'));
+        assert.equal(g.edges.some((e) => e.from === 'file:rust/src/bin/check/arg/mod.rs' && e.to === 'file:rust/src/bin/check.rs'), false);
+        assert.ok(g.edges.some((e) => e.from === 'file:rust/tests/common/mod.rs' && e.to === 'file:rust/tests/smoke.rs' && e.type === 'IMPACTS'));
+        assert.equal(g.edges.some((e) => e.from === 'file:rust/tests/smoke/common/mod.rs' && e.to === 'file:rust/tests/smoke.rs'), false);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});

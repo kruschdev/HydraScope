@@ -1707,7 +1707,15 @@ function resolveImportedCodeNode(importerPath, specifier, codeByPath, nodeByPath
         if (!modName) return null;
         const fileName = path.posix.basename(importerPath || '');
         const lowerFile = fileName.toLowerCase();
-        const isDirRootFile = lowerFile === 'lib.rs' || lowerFile === 'main.rs' || lowerFile === 'mod.rs';
+        const normalizedImporter = path.posix.normalize(String(importerPath || '').replace(/\\/g, '/'));
+        const isCargoBinRoot = /(?:^|\/)src\/bin\/[^/]+\.rs$/i.test(normalizedImporter);
+        const isCargoIntegrationTestRoot = /(?:^|\/)tests\/[^/]+\.rs$/i.test(normalizedImporter);
+        const isDirRootFile =
+            lowerFile === 'lib.rs' ||
+            lowerFile === 'main.rs' ||
+            lowerFile === 'mod.rs' ||
+            isCargoBinRoot ||
+            isCargoIntegrationTestRoot;
         const modRoot = isDirRootFile
             ? baseDir
             : path.posix.join(baseDir, path.posix.basename(fileName, path.posix.extname(fileName)));
@@ -2193,6 +2201,61 @@ function compileGraph(artifacts, workspaceName, metadata, workspacePrefix) {
 
             const envKeysRead = meta.analysis?.env ?? extractEnvReads(scanContent, node.path);
             envReadsByNodeId.set(node.id, envKeysRead);
+            const commonEnvDirPrefixDepth = (aRel, bRel) => {
+                const dirA = path.posix.dirname(String(aRel || ''));
+                const dirB = path.posix.dirname(String(bRel || ''));
+                if (dirA === '.' || dirB === '.') return dirA === dirB ? 1 : 0;
+                const segA = dirA.split('/');
+                const segB = dirB.split('/');
+                let common = 0;
+                const limit = Math.min(segA.length, segB.length);
+                while (common < limit && segA[common] === segB[common]) common += 1;
+                return common;
+            };
+            const selectNearestEnvIds = (originPath, candidateIds) => {
+                if (candidateIds.length <= 1) return candidateIds;
+                const originDir = path.posix.dirname(String(originPath || ''));
+                const ancestorHits = [];
+                let bestAncestorDepth = -1;
+                for (const cid of candidateIds) {
+                    const cNode = nodeById.get(cid);
+                    if (!cNode) continue;
+                    const candDir = path.posix.dirname(String(cNode.path || ''));
+                    let depth = -1;
+                    if (candDir === '.') {
+                        depth = 0;
+                    } else if (originDir === candDir || originDir.startsWith(`${candDir}/`)) {
+                        depth = candDir.split('/').length;
+                    }
+                    if (depth >= 0) {
+                        if (depth > bestAncestorDepth) {
+                            bestAncestorDepth = depth;
+                            ancestorHits.length = 0;
+                            ancestorHits.push(cid);
+                        } else if (depth === bestAncestorDepth) {
+                            ancestorHits.push(cid);
+                        }
+                    }
+                }
+                if (ancestorHits.length > 0) return ancestorHits;
+                let bestPrefixDepth = 0;
+                const prefixHits = [];
+                for (const cid of candidateIds) {
+                    const cNode = nodeById.get(cid);
+                    if (!cNode) continue;
+                    const depth = commonEnvDirPrefixDepth(originPath, cNode.path);
+                    if (depth > bestPrefixDepth) {
+                        bestPrefixDepth = depth;
+                        prefixHits.length = 0;
+                        prefixHits.push(cid);
+                    } else if (depth === bestPrefixDepth && depth > 0) {
+                        prefixHits.push(cid);
+                    }
+                }
+                if (prefixHits.length === 0) return [];
+                const dirs = new Set(prefixHits.map((cid) => path.posix.dirname(String(nodeById.get(cid)?.path || ''))));
+                return dirs.size === 1 ? prefixHits : [];
+            };
             for (const envKey of envKeysRead) {
                 const candidateEnvIds = new Set();
                 if (nodeById.has(`env:${envKey}`)) {
@@ -2201,7 +2264,19 @@ function compileGraph(artifacts, workspaceName, metadata, workspacePrefix) {
                 for (const mappedId of envKeyToNodeIds.get(envKey) || []) {
                     candidateEnvIds.add(mappedId);
                 }
-                for (const envNodeId of candidateEnvIds) {
+                const envKindIds = [];
+                const otherKindIds = [];
+                for (const cid of candidateEnvIds) {
+                    const cNode = nodeById.get(cid);
+                    if (!cNode) continue;
+                    if (cNode.kind === 'env') envKindIds.push(cid);
+                    else otherKindIds.push(cid);
+                }
+                const selectedEnvIds = [
+                    ...selectNearestEnvIds(node.path, envKindIds),
+                    ...selectNearestEnvIds(node.path, otherKindIds),
+                ];
+                for (const envNodeId of selectedEnvIds) {
                     addEdge(node.id, envNodeId, 'READS_ENV', `reads env key ${envKey}`);
                     addEdge(node.id, envNodeId, 'IMPACTS', `reads env key ${envKey}`);
                 }
@@ -2423,11 +2498,27 @@ function parseMarkdownArtifactMeta(content, relPath) {
     let supersedesRef = null;
     if (supersedesMatch) {
         const supRaw = supersedesMatch[1].trim();
-        const supAdr = /\b(ADR-\d+)\b/i.exec(supRaw);
-        const supInv = /\b(INV-[A-Z0-9-]+)\b/i.exec(supRaw);
-        if (supAdr) supersedesRef = `adr:${supAdr[1].toUpperCase()}`;
-        else if (supInv) supersedesRef = `inv:${supInv[1].toUpperCase()}`;
-        else if (supRaw.includes(':')) supersedesRef = supRaw.split(/[,\s]/)[0].trim();
+        const firstTok = supRaw.split(/[,\s]/)[0].replace(/^`|`$/g, '').trim();
+        const isExplicitTypedRef = /^(?:adr|inv|inc|pr|doc):/i.test(firstTok);
+        if (isExplicitTypedRef) {
+            const colonIdx = firstTok.indexOf(':');
+            const prefix = firstTok.slice(0, colonIdx).toLowerCase();
+            const rest = firstTok.slice(colonIdx + 1).trim();
+            const isPathQualified = rest.includes('/') || /\.[a-z0-9]+$/i.test(rest);
+            supersedesRef = isPathQualified
+                ? `${prefix}:${rest.replace(/^\.\//, '')}`
+                : `${prefix}:${rest.toUpperCase()}`;
+        } else {
+            const supAdr = /\b(ADR-\d+)\b/i.exec(supRaw);
+            const supInv = /\b(INV-[A-Z0-9-]+)\b/i.exec(supRaw);
+            const supInc = /\b(INC-\d+)\b/i.exec(supRaw);
+            const supPr = /\b(PR-\d+)\b/i.exec(supRaw);
+            if (supAdr) supersedesRef = `adr:${supAdr[1].toUpperCase()}`;
+            else if (supInv) supersedesRef = `inv:${supInv[1].toUpperCase()}`;
+            else if (supInc) supersedesRef = `inc:${supInc[1].toUpperCase()}`;
+            else if (supPr) supersedesRef = `pr:${supPr[1].toUpperCase()}`;
+            else if (firstTok.includes(':')) supersedesRef = firstTok;
+        }
     }
 
     const validFromMatch = /^[*-]?[ \t]*(?:Valid-From|Effective|Date)[ \t]*:[ \t]*(\d{4}-\d{2}-\d{2})/im.exec(text);
@@ -2844,6 +2935,8 @@ export function compileDiscoveredFilesToGraph(
     const stagedArtifacts = [];
     const deferredMarkdownLinks = [];
     const knownCodeRelPaths = new Set();
+    const knownEnvIds = new Set();
+    const knownDocIds = new Set();
     const envKeyToNodes = new Map();
     const mdCodeToNodes = new Map();
 
@@ -2918,6 +3011,7 @@ export function compileDiscoveredFilesToGraph(
         } else if (item.isEnvTemplate) {
             const { sanitizedEnv, definedKeys, baseId } = envMetaByItem.get(item);
             const primaryId = (envIdCounts.get(baseId) || 0) > 1 ? `env:${item.relPath}` : baseId;
+            knownEnvIds.add(primaryId);
             for (const key of definedKeys) {
                 if (!envKeyToNodes.has(key)) envKeyToNodes.set(key, []);
                 envKeyToNodes.get(key).push({ relPath: item.relPath, id: primaryId });
@@ -2943,6 +3037,7 @@ export function compileDiscoveredFilesToGraph(
             const isColliding = (mdIdCounts.get(mdMeta.id) || 0) > 1;
             const prefix = mdMeta.id.includes(':') ? mdMeta.id.slice(0, mdMeta.id.indexOf(':')) : 'doc';
             const resolvedId = isColliding ? `${prefix}:${item.relPath}` : mdMeta.id;
+            knownDocIds.add(resolvedId);
             if (mdMeta.id !== `doc:${item.relPath}`) {
                 if (!mdCodeToNodes.has(mdMeta.id)) mdCodeToNodes.set(mdMeta.id, []);
                 mdCodeToNodes.get(mdMeta.id).push({ relPath: item.relPath, id: resolvedId });
@@ -2972,13 +3067,27 @@ export function compileDiscoveredFilesToGraph(
     const resolveDocReferenceToId = (rawRef, originRelPath) => {
         const ref = String(rawRef || '').trim();
         if (!ref) return null;
-        if (ref.startsWith('adr:') || ref.startsWith('inv:') || ref.startsWith('inc:') || ref.startsWith('pr:')) {
+        if (ref.startsWith('adr:') || ref.startsWith('inv:') || ref.startsWith('inc:') || ref.startsWith('pr:') || ref.startsWith('doc:')) {
+            if (knownDocIds.has(ref)) {
+                return ref;
+            }
             if (mdCodeToNodes.has(ref)) {
                 return pickNearestCandidate(originRelPath, mdCodeToNodes.get(ref));
             }
             return ref;
         }
-        if (ref.startsWith('file:') || ref.startsWith('env:')) {
+        if (ref.startsWith('file:')) {
+            return ref;
+        }
+        if (ref.startsWith('env:')) {
+            if (knownEnvIds.has(ref)) {
+                return ref;
+            }
+            const envTarget = ref.slice(4).trim();
+            if (envKeyToNodes.has(envTarget)) {
+                const picked = pickNearestCandidate(originRelPath, envKeyToNodes.get(envTarget));
+                if (picked) return picked;
+            }
             return ref;
         }
         const envKeyHit = /\b([A-Z][A-Z0-9_]{2,80})\b/.exec(ref);
