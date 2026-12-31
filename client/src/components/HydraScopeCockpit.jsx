@@ -110,6 +110,8 @@ export function HydraScopeCockpit() {
   const hasWorkspaceStateRef = useRef(false);
   const workspaceStateStaleRef = useRef(false);
   const draftRevRef = useRef(0);
+  const asOfDraftRevRef = useRef(0);
+  const asOfInputRef = useRef('');
   const latestDraftRef = useRef({ query: '', asOf: '' });
   const userEditedQueryRef = useRef(false);
   const tabButtonRefs = useRef({});
@@ -117,6 +119,7 @@ export function HydraScopeCockpit() {
 
   useEffect(() => {
     latestDraftRef.current = { query: queryInput, asOf: asOfInput };
+    asOfInputRef.current = asOfInput;
   }, [queryInput, asOfInput]);
 
   const nodeLookup = useMemo(() => {
@@ -421,7 +424,7 @@ export function HydraScopeCockpit() {
   );
 
   const applyPostIngestWorkspaceState = useCallback(
-    (refreshed, { externalSignal, preserveError = false, k = topK } = {}) => {
+    (refreshed, { externalSignal, preserveError = false, k = topK, preRecoveryAsOfRev } = {}) => {
       initializedRef.current = true;
 
       syncDefaultSupersedeTarget(refreshed, { resetDraft: true });
@@ -438,11 +441,16 @@ export function HydraScopeCockpit() {
         (fallbackNode
           ? `What downstream modules and callers are impacted if I modify ${fallbackNode.title || fallbackNode.id}?`
           : '');
-      const nextAsOf = nextFirstScenario?.asOf || '';
+      const preserveEditedAsOf =
+        preRecoveryAsOfRev !== undefined && asOfDraftRevRef.current !== preRecoveryAsOfRev;
+      const nextAsOf = preserveEditedAsOf
+        ? asOfInputRef.current
+        : (nextFirstScenario?.asOf || '');
       const nextBudget = nextFirstScenario?.tokenBudget || 900;
 
       setSelectedScenarioId(nextFirstScenario?.id || '');
       setQueryInput(nextQuery);
+      asOfInputRef.current = nextAsOf;
       setAsOfInput(nextAsOf);
       setTokenBudget(nextBudget);
 
@@ -823,6 +831,7 @@ export function HydraScopeCockpit() {
           setGlobalError(err?.message || 'Directory compilation failed.');
           if (!initializedRef.current || !hasWorkspaceStateRef.current || workspaceStateStaleRef.current) {
             const wasStale = workspaceStateStaleRef.current;
+            const preRecoveryAsOfRev = asOfDraftRevRef.current;
             try {
               const recovered = await reloadWorkspaceState(controller.signal, myWorkspaceGen);
               if (
@@ -833,12 +842,12 @@ export function HydraScopeCockpit() {
               ) {
                 if (wasStale) {
                   applyPostIngestWorkspaceState(recovered, {
-                    externalSignal: controller.signal,
                     preserveError: true,
-                    k: topK
+                    k: topK,
+                    preRecoveryAsOfRev
                   });
                 } else {
-                  hydrateInitialWorkspace(recovered, controller.signal, { preserveError: true });
+                  hydrateInitialWorkspace(recovered, undefined, { preserveError: true });
                 }
               }
             } catch {
@@ -945,6 +954,8 @@ export function HydraScopeCockpit() {
             setAsOfInput={(nextAsOf) => {
               userEditedQueryRef.current = true;
               draftRevRef.current += 1;
+              asOfDraftRevRef.current += 1;
+              asOfInputRef.current = nextAsOf;
               setAsOfInput(nextAsOf);
             }}
             tokenBudget={tokenBudget}

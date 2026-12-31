@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import {
     surrogateVertexId,
@@ -1321,7 +1323,7 @@ test('R02 Lens 3 edge-worker & cockpit: diff lineage exclusion, readiness preser
     assert.match(cockpitSrc, /if \(ingestLoading \|\| ingestInFlightRef\.current \|\| workspaceStateStaleRef\.current\) return;/);
     assert.match(cockpitSrc, /ingestCommitted = true;/);
     assert.match(cockpitSrc, /workspaceStateStaleRef\.current = true;/);
-    assert.match(cockpitSrc, /hydrateInitialWorkspace\(recovered, controller\.signal, \{ preserveError: true \}\)/);
+    assert.match(cockpitSrc, /hydrateInitialWorkspace\(recovered, undefined, \{ preserveError: true \}\)/);
     assert.match(cockpitSrc, /setAsOfInput=\{\(nextAsOf\) => \{[\s\S]*?draftRevRef\.current \+= 1;[\s\S]*?setAsOfInput\(nextAsOf\);/);
     assert.match(cockpitSrc, /draftMatchesLatestCompare/);
 
@@ -1467,18 +1469,21 @@ test('R04 Lens 3 cockpit: commit aborts in-flight requests, stale recovery reset
         /ingestCommitted = true;\s*arenaAbortRef\.current\?\.abort\(\);\s*arenaReqIdRef\.current \+= 1;\s*benchAbortRef\.current\?\.abort\(\);\s*benchReqIdRef\.current \+= 1;\s*continualAbortRef\.current\?\.abort\(\);\s*continualReqIdRef\.current \+= 1;\s*setArenaLoading\(false\);\s*setBenchLoading\(false\);\s*setContinualLoading\(false\);/
     );
 
-    // Finding 2: capture wasStale before reloadWorkspaceState and run shared post-ingest reset helper
+    // Finding 2: capture wasStale and preRecoveryAsOfRev before reloadWorkspaceState and run shared post-ingest reset helper without externalSignal
     assert.match(
         cockpitSrc,
-        /const wasStale = workspaceStateStaleRef\.current;\s*try \{\s*const recovered = await reloadWorkspaceState\(controller\.signal, myWorkspaceGen\);/
+        /const wasStale = workspaceStateStaleRef\.current;\s*const preRecoveryAsOfRev = asOfDraftRevRef\.current;\s*try \{\s*const recovered = await reloadWorkspaceState\(controller\.signal, myWorkspaceGen\);/
     );
     assert.match(
         cockpitSrc,
-        /if \(wasStale\) \{\s*applyPostIngestWorkspaceState\(recovered, \{\s*externalSignal: controller\.signal,\s*preserveError: true,\s*k: topK\s*\}\);\s*\} else \{\s*hydrateInitialWorkspace\(recovered, controller\.signal, \{ preserveError: true \}\);\s*\}/
+        /if \(wasStale\) \{\s*applyPostIngestWorkspaceState\(recovered, \{\s*preserveError: true,\s*k: topK,\s*preRecoveryAsOfRev\s*\}\);\s*\} else \{\s*hydrateInitialWorkspace\(recovered, undefined, \{ preserveError: true \}\);\s*\}/
     );
     const helperIdx = cockpitSrc.indexOf('const applyPostIngestWorkspaceState = useCallback(');
     assert.ok(helperIdx !== -1);
-    const helperBody = cockpitSrc.slice(helperIdx, helperIdx + 1600);
+    const helperBody = cockpitSrc.slice(helperIdx, helperIdx + 1900);
+    assert.match(helperBody, /preRecoveryAsOfRev/);
+    assert.match(helperBody, /asOfDraftRevRef\.current !== preRecoveryAsOfRev/);
+    assert.match(helperBody, /asOfInputRef\.current/);
     assert.match(helperBody, /syncDefaultSupersedeTarget\(refreshed, \{ resetDraft: true \}\);/);
     assert.match(helperBody, /runArenaComparison\(\{[\s\S]*?externalSignal,\s*preserveError/);
     assert.match(helperBody, /runLiveBenchmark\(externalSignal, \{ preserveError \}\);/);
@@ -1506,9 +1511,407 @@ test('R04 Lens 3 cockpit: commit aborts in-flight requests, stale recovery reset
     assert.match(arenaBody, /if \(!preserveError && reqId === arenaReqIdRef\.current\) \{\s*setGlobalError\(/);
     assert.match(arenaBody, /if \(externalSignal\?\.aborted\) return;/);
 
-    // Finding 4: editing #hs-asof-input marks userEditedQueryRef so recovery preserves custom date
+    // Finding 4: editing #hs-asof-input marks userEditedQueryRef and bumps draft/asOf refs so recovery preserves custom date
     assert.match(
         cockpitSrc,
-        /setAsOfInput=\{\(nextAsOf\) => \{\s*userEditedQueryRef\.current = true;\s*draftRevRef\.current \+= 1;\s*setAsOfInput\(nextAsOf\);\s*\}\}/
+        /setAsOfInput=\{\(nextAsOf\) => \{\s*userEditedQueryRef\.current = true;\s*draftRevRef\.current \+= 1;\s*asOfDraftRevRef\.current \+= 1;\s*asOfInputRef\.current = nextAsOf;\s*setAsOfInput\(nextAsOf\);\s*\}\}/
     );
+});
+
+test('R05 Lens 3 cockpit: stale recovery preserves edited asOf, resets supersede draft, and retry ingest does not abort recovery fetches', async () => {
+    const require = createRequire(import.meta.url);
+    const esbuild = require(path.join(PROJECT_ROOT, 'client', 'node_modules', 'esbuild'));
+    const cockpitPath = path.join(PROJECT_ROOT, 'client', 'src', 'components', 'HydraScopeCockpit.jsx');
+    const source = fs.readFileSync(cockpitPath, 'utf8');
+    const transformed = esbuild.transformSync(source, {
+        loader: 'jsx',
+        format: 'cjs',
+        jsx: 'transform'
+    });
+
+    const createDeferred = () => {
+        let resolve;
+        let reject;
+        const promise = new Promise((res, rej) => {
+            resolve = res;
+            reject = rej;
+        });
+        return { promise, resolve, reject };
+    };
+    const flush = async (ticks = 12) => {
+        for (let i = 0; i < ticks; i += 1) {
+            await Promise.resolve();
+        }
+    };
+    const depsEqual = (a, b) =>
+        Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
+
+    function mountCockpit(fetchHandler) {
+        const states = [];
+        const refs = [];
+        const memos = [];
+        const callbacks = [];
+        const effects = [];
+        let stateIdx = 0;
+        let refIdx = 0;
+        let memoIdx = 0;
+        let cbIdx = 0;
+        let effectIdx = 0;
+        let pendingEffects = [];
+        let dirty = false;
+        let rendering = false;
+        let lastTree = null;
+
+        const CompareTab = { __name: 'CompareTab' };
+        const BenchmarksTab = { __name: 'BenchmarksTab' };
+        const StudioTab = { __name: 'StudioTab' };
+
+        const React = {
+            createElement(type, props, ...children) {
+                return { type, props: props || {}, children };
+            },
+            useState(init) {
+                const idx = stateIdx++;
+                if (states.length <= idx) {
+                    states[idx] = typeof init === 'function' ? init() : init;
+                }
+                const setState = (updater) => {
+                    const next = typeof updater === 'function' ? updater(states[idx]) : updater;
+                    if (!Object.is(next, states[idx])) {
+                        states[idx] = next;
+                        dirty = true;
+                        if (!rendering) render();
+                    }
+                };
+                return [states[idx], setState];
+            },
+            useRef(init) {
+                const idx = refIdx++;
+                if (refs.length <= idx) refs[idx] = { current: init };
+                return refs[idx];
+            },
+            useMemo(factory, deps) {
+                const idx = memoIdx++;
+                if (memos.length <= idx || !depsEqual(memos[idx].deps, deps)) {
+                    memos[idx] = { value: factory(), deps };
+                }
+                return memos[idx].value;
+            },
+            useCallback(fn, deps) {
+                const idx = cbIdx++;
+                if (callbacks.length <= idx || !depsEqual(callbacks[idx].deps, deps)) {
+                    callbacks[idx] = { fn, deps };
+                }
+                return callbacks[idx].fn;
+            },
+            useEffect(effect, deps) {
+                const idx = effectIdx++;
+                if (effects.length <= idx || !depsEqual(effects[idx].deps, deps)) {
+                    pendingEffects.push({ idx, effect, deps });
+                }
+            }
+        };
+
+        const moduleObj = { exports: {} };
+        const context = vm.createContext({
+            module: moduleObj,
+            exports: moduleObj.exports,
+            require(spec) {
+                if (spec === 'react') return React;
+                if (spec === '@krusch/toolkit/react') return { fetchApiJson: fetchHandler };
+                if (spec === './CompareTab.jsx') return { __esModule: true, default: CompareTab };
+                if (spec === './BenchmarksAndStudioTabs.jsx') return { BenchmarksTab, StudioTab };
+                if (spec === '../styles.css') return {};
+                throw new Error(`Unexpected import in cockpit test: ${spec}`);
+            },
+            AbortController,
+            Map,
+            Set,
+            Date,
+            Number,
+            String,
+            Array,
+            Boolean,
+            Math,
+            Object,
+            Promise,
+            console
+        });
+
+        vm.runInContext(transformed.code, context, { filename: cockpitPath });
+        const { HydraScopeCockpit } = moduleObj.exports;
+
+        const render = () => {
+            if (rendering) {
+                dirty = true;
+                return lastTree;
+            }
+            rendering = true;
+            try {
+                do {
+                    dirty = false;
+                    stateIdx = 0;
+                    refIdx = 0;
+                    memoIdx = 0;
+                    cbIdx = 0;
+                    effectIdx = 0;
+                    pendingEffects = [];
+                    lastTree = HydraScopeCockpit();
+                    const queued = pendingEffects;
+                    pendingEffects = [];
+                    for (const item of queued) {
+                        if (typeof effects[item.idx]?.cleanup === 'function') {
+                            effects[item.idx].cleanup();
+                        }
+                        const cleanup = item.effect();
+                        effects[item.idx] = { deps: item.deps, cleanup };
+                    }
+                } while (dirty);
+            } finally {
+                rendering = false;
+            }
+            return lastTree;
+        };
+
+        const findNode = (node, predicate) => {
+            if (!node || typeof node !== 'object') return null;
+            if (Array.isArray(node)) {
+                for (const item of node) {
+                    const hit = findNode(item, predicate);
+                    if (hit) return hit;
+                }
+                return null;
+            }
+            if (predicate(node)) return node;
+            return findNode(node.children, predicate);
+        };
+
+        render();
+
+        return {
+            getCompareProps: () => findNode(lastTree, (n) => n.type === CompareTab)?.props,
+            getBenchmarksProps: () => findNode(lastTree, (n) => n.type === BenchmarksTab)?.props,
+            getStudioProps: () => findNode(lastTree, (n) => n.type === StudioTab)?.props,
+            switchTab: (tabKey) => {
+                const btn = findNode(lastTree, (n) => n.type === 'button' && n.props?.id === `hs-tab-${tabKey}`);
+                assert.ok(btn, `Missing tab button hs-tab-${tabKey}`);
+                btn.props.onClick();
+            },
+            unmount: () => {
+                for (const item of effects) {
+                    if (typeof item?.cleanup === 'function') item.cleanup();
+                }
+            }
+        };
+    }
+
+    const calls = [];
+    let handler = async () => {
+        throw new Error('Unhandled fetch');
+    };
+    const app = mountCockpit((url, options = {}) => {
+        const entry = { url, method: options.method || 'GET', body: options.body, signal: options.signal };
+        calls.push(entry);
+        return handler(entry);
+    });
+
+    // Initial bootstrap
+    handler = async ({ url }) => {
+        if (url === '/api/state') {
+            return {
+                ok: true,
+                data: {
+                    workspaceName: 'wsA',
+                    nodeCount: 1,
+                    edgeCount: 0,
+                    scenarios: [{ id: 'S1', query: 'qA', asOf: '2026-02-01', tokenBudget: 900 }],
+                    decisions: [{ id: 'adr:ADR-014', title: 'Old wsA Rule', isCurrent: true }],
+                    nodes: [{ id: 'file:a.js', title: 'a.js' }],
+                    edges: []
+                }
+            };
+        }
+        if (url === '/api/arena/compare') return { ok: true, data: { source: 'init-arena' } };
+        if (url === '/api/benchmark/run') return { ok: true, data: { source: 'init-bench' } };
+        if (url === '/api/continual/run') return { ok: true, data: { source: 'init-continual' } };
+        throw new Error(`Unexpected bootstrap URL: ${url}`);
+    };
+    await flush();
+
+    // Edit supersede draft in Studio before ingest #1 commits
+    app.switchTab('studio');
+    app.getStudioProps().setSupersedeForm((prev) => ({
+        ...prev,
+        title: 'STALE DRAFT TITLE',
+        content: 'STALE DRAFT CONTENT'
+    }));
+
+    // Ingest #1 commits wsB, then /api/state fails with 502 -> workspaceStateStale = true
+    handler = async ({ url }) => {
+        if (url === '/api/workspace/ingest-dir') {
+            return { ok: true, data: { workspaceName: 'wsB', nodeCount: 2, edgeCount: 1 } };
+        }
+        if (url === '/api/state') {
+            throw new Error('HTTP 502 refreshing state');
+        }
+        throw new Error(`Unexpected URL during ingest #1: ${url}`);
+    };
+    await app.getStudioProps().onIngestDirectory('/tmp/ws-b');
+    await flush();
+    assert.equal(app.getStudioProps().ingestLoading, false);
+    assert.equal(app.getStudioProps().activeDecisions.length, 0);
+
+    // Ingest #2 fails pre-commit and enters stale recovery; hold recovery /api/state pending
+    const recoveryStateDef = createDeferred();
+    const recoveryArenaDef = createDeferred();
+    const recoveryBenchDef = createDeferred();
+    let recoveryArenaCall = null;
+    let recoveryBenchCall = null;
+    handler = (entry) => {
+        if (entry.url === '/api/workspace/ingest-dir') {
+            return Promise.reject(new Error('HTTP 400 pre-commit failure'));
+        }
+        if (entry.url === '/api/state') {
+            return recoveryStateDef.promise;
+        }
+        if (entry.url === '/api/arena/compare') {
+            recoveryArenaCall = entry;
+            return recoveryArenaDef.promise;
+        }
+        if (entry.url === '/api/benchmark/run') {
+            recoveryBenchCall = entry;
+            return recoveryBenchDef.promise;
+        }
+        throw new Error(`Unexpected URL during ingest #2 recovery: ${entry.url}`);
+    };
+    const ingest2Promise = app.getStudioProps().onIngestDirectory('/tmp/bad-2');
+    await flush();
+
+    // User edits #hs-asof-input to 2026-12-20 WHILE /api/state recovery is pending
+    app.switchTab('compare');
+    app.getCompareProps().setAsOfInput('2026-12-20');
+    assert.equal(app.getCompareProps().asOfInput, '2026-12-20');
+
+    // Recovery /api/state resolves with scenario asOf: "2026-01-01" and new wsB decision
+    recoveryStateDef.resolve({
+        ok: true,
+        data: {
+            workspaceName: 'wsB',
+            nodeCount: 2,
+            edgeCount: 1,
+            scenarios: [{ id: 'S-wsB', query: 'What impacts b.js?', asOf: '2026-01-01', tokenBudget: 750 }],
+            decisions: [{ id: 'adr:ADR-099', title: 'New wsB Decision', isCurrent: true }],
+            nodes: [{ id: 'file:b.js', title: 'b.js' }],
+            edges: []
+        }
+    });
+    await ingest2Promise;
+    await flush();
+
+    // Assert edited asOf survived in BOTH input and arena comparison payload, and supersede draft reset
+    assert.equal(app.getCompareProps().asOfInput, '2026-12-20');
+    assert.ok(recoveryArenaCall, 'Expected recovery /api/arena/compare call');
+    assert.ok(recoveryBenchCall, 'Expected recovery /api/benchmark/run call');
+    assert.equal(recoveryArenaCall.body.query, 'What impacts b.js?');
+    assert.equal(recoveryArenaCall.body.asOf, '2026-12-20');
+    assert.equal(app.getCompareProps().arenaLoading, true);
+
+    app.switchTab('studio');
+    assert.equal(app.getStudioProps().supersedeForm.oldId, 'adr:ADR-099');
+    assert.equal(app.getStudioProps().supersedeForm.content, '');
+    assert.equal(app.getStudioProps().ingestLoading, false);
+
+    // Non-committing retry Ingest #3 while recovery arena & bench are still in flight MUST NOT abort them
+    handler = (entry) => {
+        if (entry.url === '/api/workspace/ingest-dir') {
+            return Promise.reject(new Error('HTTP 400 retry failure'));
+        }
+        throw new Error(`Unexpected URL during ingest #3: ${entry.url}`);
+    };
+    await app.getStudioProps().onIngestDirectory('/tmp/bad-retry-3');
+    await flush();
+    assert.equal(recoveryArenaCall.signal.aborted, false, 'Retry ingest must not abort recovery arena fetch');
+    assert.equal(recoveryBenchCall.signal.aborted, false, 'Retry ingest must not abort recovery benchmark fetch');
+
+    // Resolving recovery fetches populates Compare and Benchmarks panels with asOf preserved
+    recoveryArenaDef.resolve({ ok: true, data: { recovered: 'arena-wsB' } });
+    recoveryBenchDef.resolve({ ok: true, data: { recovered: 'bench-wsB' } });
+    await flush();
+
+    app.switchTab('compare');
+    assert.deepEqual(JSON.parse(JSON.stringify(app.getCompareProps().arenaResult)), { recovered: 'arena-wsB' });
+    assert.equal(app.getCompareProps().arenaLoading, false);
+    assert.equal(app.getCompareProps().asOfInput, '2026-12-20');
+
+    app.switchTab('benchmarks');
+    assert.deepEqual(JSON.parse(JSON.stringify(app.getBenchmarksProps().benchResult)), { recovered: 'bench-wsB' });
+    assert.equal(app.getBenchmarksProps().benchLoading, false);
+
+    // Also verify sibling initial-recovery branch omits controller.signal so retry ingest does not abort recovery
+    app.unmount();
+
+    const initRecoveryStateDef = createDeferred();
+    const initArenaDef = createDeferred();
+    const initBenchDef = createDeferred();
+    const initContinualDef = createDeferred();
+    let initArenaCall = null;
+    let initBenchCall = null;
+    let initContinualCall = null;
+    handler = (entry) => {
+        throw new Error(`Unexpected initial URL: ${entry.url}`);
+    };
+    let initialStateFailed = false;
+    const initApp = mountCockpit((url, options = {}) => {
+        const entry = { url, method: options.method || 'GET', body: options.body, signal: options.signal };
+        if (!initialStateFailed && url === '/api/state') {
+            initialStateFailed = true;
+            return Promise.reject(new Error('HTTP 503 initial state down'));
+        }
+        return handler(entry);
+    });
+    await flush();
+
+    handler = (entry) => {
+        if (entry.url === '/api/workspace/ingest-dir') {
+            return Promise.reject(new Error('HTTP 400 initial retry failure'));
+        }
+        if (entry.url === '/api/state') return initRecoveryStateDef.promise;
+        if (entry.url === '/api/arena/compare') {
+            initArenaCall = entry;
+            return initArenaDef.promise;
+        }
+        if (entry.url === '/api/benchmark/run') {
+            initBenchCall = entry;
+            return initBenchDef.promise;
+        }
+        if (entry.url === '/api/continual/run') {
+            initContinualCall = entry;
+            return initContinualDef.promise;
+        }
+        throw new Error(`Unexpected URL during initial recovery: ${entry.url}`);
+    };
+    initApp.switchTab('studio');
+    const initIngestPromise = initApp.getStudioProps().onIngestDirectory('/tmp/init-bad');
+    await flush();
+    initRecoveryStateDef.resolve({
+        ok: true,
+        data: {
+            workspaceName: 'wsInit',
+            scenarios: [{ id: 'S-init', query: 'qInit', asOf: '2026-03-01', tokenBudget: 900 }],
+            decisions: [],
+            nodes: [],
+            edges: []
+        }
+    });
+    await initIngestPromise;
+    await flush();
+
+    assert.ok(initArenaCall && initBenchCall && initContinualCall);
+    await initApp.getStudioProps().onIngestDirectory('/tmp/init-bad-2');
+    await flush();
+    assert.equal(initArenaCall.signal.aborted, false, 'Retry ingest must not abort initial-recovery arena fetch');
+    assert.equal(initBenchCall.signal.aborted, false, 'Retry ingest must not abort initial-recovery benchmark fetch');
+    assert.equal(initContinualCall.signal.aborted, false, 'Retry ingest must not abort initial-recovery continual fetch');
+
+    initApp.unmount();
 });
