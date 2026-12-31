@@ -1299,3 +1299,16 @@ test('R05 typescript regressions: ASI after keyword-named type members and >= af
         assert.deepEqual(scanTypeScript(src).env, expected, `unexpected env reads for: ${src}`);
     }
 });
+
+test('R06 typescript regressions: dot-preceded .as and .satisfies members preserve ASI in advanceEnvPostfix', () => {
+    for (const [src, expected] of [
+        ["const config = { as: 'base' };\nconst value = process.env.MODE as typeof config.as\nconst next = 1;", ['MODE']],
+        ["const config = { satisfies: 'base' };\nconst value = process.env.MODE_SAT as typeof config.satisfies\nconst next = 1;", ['MODE_SAT']],
+        ["const config = { as: 'base' };\nconst value = process.env.MODE_OPT as typeof config?.as\nconst next = 1;", ['MODE_OPT']],
+        ["const config = { satisfies: 'base' };\nconst value = process.env.MODE_OPT_SAT satisfies typeof config?.satisfies\nconst next = 1;", ['MODE_OPT_SAT']],
+        ["const config = { as: 'base' };\nconst ok = process.env.MODE_CMP as typeof config.as >= 'a';", ['MODE_CMP']],
+        ["const config = { as: 'base' };\nprocess.env.MODE_ASSIGN as typeof config.as as string = 'a';", []],
+    ]) {
+        assert.deepEqual(scanTypeScript(src).env, expected, `unexpected env reads for: ${src}`);
+    }
+});

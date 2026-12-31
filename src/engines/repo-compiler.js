@@ -1728,6 +1728,9 @@ function isCargoIntegrationTestFile(normalizedImporter, cargoManifestDirs, codeB
         if (codeByPath.has(`${srcDir}/lib.rs`) || codeByPath.has(`${srcDir}/main.rs`)) {
             return false;
         }
+        if (codeByPath.has(`${testsDir}/mod.rs`) || codeByPath.has(`${testsDir}.rs`)) {
+            return false;
+        }
         for (const dir of underSrc) {
             if (
                 codeByPath.has(`${dir}/mod.rs`) ||

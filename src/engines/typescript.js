@@ -2674,7 +2674,7 @@ export function scanTypeScript(content, _tsData, options = {}) {
                         k++;
                         continue;
                     }
-                    if (w[k] === 'as' || w[k] === 'satisfies') {
+                    if ((w[k] === 'as' || w[k] === 'satisfies') && w[k - 1] !== '.') {
                         k++;
                         let angleDepth = 0;
                         let typeToks = 0;
@@ -2694,7 +2694,8 @@ export function scanTypeScript(content, _tsData, options = {}) {
                             if (tk === '<<') { angleDepth += 2; k++; typeToks++; continue; }
                             if (tk === '>' && angleDepth > 0) { angleDepth--; k++; typeToks++; continue; }
                             if (angleDepth === 0) {
-                                if (tk === 'as' || tk === 'satisfies' || tk === '=' || tk === '==' || tk === '!=' ||
+                                if (((tk === 'as' || tk === 'satisfies') && w[k - 1] !== '.') ||
+                                    tk === '=' || tk === '==' || tk === '!=' ||
                                     tk === '>' ||
                                     tk === ';' || tk === ',' || tk === '?' || tk === ':' || tk === '+' || tk === '-' ||
                                     tk === '*' || tk === '/' || tk === '%' || tk === '??' || tk === ')' ||

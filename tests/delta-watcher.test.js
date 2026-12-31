@@ -1462,3 +1462,53 @@ test('R05 delta-compiler regression: confirmed deletions under partial data/ EAC
         fs.rmSync(repo, { recursive: true, force: true });
     }
 });
+
+test('R06 delta-compiler regression: confirmed absence passed via changedPaths (or both arrays) under partial data/ EACCES is deleted', () => {
+    const writeFile = (root, rel, text) => {
+        const abs = path.join(root, rel);
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, text);
+    };
+    for (const payload of [
+        { changedPaths: ['tsconfig.json', 'data/guide.md'] },
+        { changedPaths: ['tsconfig.json', 'data/guide.md'], deletedPaths: ['data/guide.md'] },
+    ]) {
+        const repo = makeTempRepo();
+        const origReaddir = fs.readdirSync;
+        try {
+            writeFile(repo, 'tsconfig.json', '{}');
+            writeFile(repo, 'data/guide.md', '# Guide\nTo be deleted.\n');
+            writeFile(repo, 'data/lib/helper.ts', 'export const helper = 1;\n');
+            const snapRes = createWorkspaceSnapshot(repo, { workspaceName: 'r06-data-delete' });
+            assert.equal(snapRes.ok, true);
+            const snap = snapRes.data.snapshot;
+            const guideNodeId = snap.graph.nodes.find((n) => n.path === 'data/guide.md')?.id;
+            assert.ok(guideNodeId);
+
+            fs.unlinkSync(path.join(repo, 'data/guide.md'));
+            const dataLibAbs = path.resolve(snap.resolvedRoot, 'data/lib');
+            fs.readdirSync = (target, opts) => {
+                if (path.resolve(String(target)) === dataLibAbs) {
+                    const err = new Error('permission denied');
+                    err.code = 'EACCES';
+                    throw err;
+                }
+                return origReaddir(target, opts);
+            };
+
+            const res = applyFileDeltas(snap, payload);
+            assert.equal(res.ok, true);
+            assert.equal(res.data.mode, 'full_fallback');
+            assert.equal(snap.discoveredFilesByRelPath.has('data/guide.md'), false, `deleted guide resurrected for ${JSON.stringify(payload)}`);
+            assert.equal(res.data.changedFiles.includes('data/guide.md'), false, `deleted guide stayed in changedFiles for ${JSON.stringify(payload)}`);
+            assert.ok(res.data.deletedFiles.includes('data/guide.md'), `deleted guide missing from deletedFiles for ${JSON.stringify(payload)}`);
+            assert.ok(res.data.diff.removedNodeIds.includes(guideNodeId), `expected ${guideNodeId} removed for ${JSON.stringify(payload)}`);
+            assert.ok(snap.discoveredFilesByRelPath.has('data/lib/helper.ts'), 'inaccessible helper must stay preserved');
+            assert.ok(res.data.rejectedPaths.some((r) => r.path === 'data/lib/helper.ts' && r.reason === 'fs_error' && r.code === 'EACCES'));
+            assert.equal(res.data.rejectedPaths.some((r) => r.path === 'data/guide.md'), false);
+        } finally {
+            fs.readdirSync = origReaddir;
+            fs.rmSync(repo, { recursive: true, force: true });
+        }
+    }
+});

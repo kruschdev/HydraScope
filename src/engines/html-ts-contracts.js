@@ -168,14 +168,21 @@ function scan(src, relPath, c, unguarded) {
             if (tok === '[') { bracketDepth++; continue; }
             if (tok === ']') { if (bracketDepth > 0) bracketDepth--; continue; }
             if (tok === ':') {
-                if (braceDepth === 0) {
-                    while (k < close && t[k] !== ',') k = next(k);
+                if (braceDepth === 0 && bracketDepth === 0) {
+                    k = skipTypeAnnotation(k + 1, close, true);
+                    if (k < close && t[k] === '=') {
+                        k = skipTypeAnnotation(k + 1, close, false);
+                    }
                 }
                 continue;
             }
             if (tok === '=') {
-                while (k < close && t[k] !== ',' && t[k] !== '}' && t[k] !== ']') k = next(k);
-                if (k < close && (t[k] === '}' || t[k] === ']')) k--;
+                if (braceDepth === 0 && bracketDepth === 0) {
+                    k = skipTypeAnnotation(k + 1, close, false);
+                } else {
+                    k = skipTypeAnnotation(k + 1, close, false, true);
+                    if (k < close && (t[k] === '}' || t[k] === ']')) k--;
+                }
                 continue;
             }
             if (identifier(tok) && !isDot(t[k - 1])) {
@@ -186,7 +193,7 @@ function scan(src, relPath, c, unguarded) {
                         register(tok);
                         k = skipTypeAnnotation(colonIdx + 1, close, true);
                         if (k < close && t[k] === '=') {
-                            while (k < close && t[k] !== ',') k = next(k);
+                            k = skipTypeAnnotation(k + 1, close, false);
                         }
                         continue;
                     }
@@ -198,7 +205,7 @@ function scan(src, relPath, c, unguarded) {
             }
         }
     };
-    const skipTypeAnnotation = (k, limit, stopAtEquals = true) => {
+    const skipTypeAnnotation = (k, limit, stopAtEquals = true, stopAtPatternClose = false) => {
         let angleDepth = 0;
         while (k < limit) {
             const tt = t[k];
@@ -207,7 +214,11 @@ function scan(src, relPath, c, unguarded) {
             if (tt === '>' && angleDepth > 0) { angleDepth--; k++; continue; }
             if (tt === '>>' && angleDepth > 0) { angleDepth = Math.max(0, angleDepth - 2); k++; continue; }
             if (tt === '>>>' && angleDepth > 0) { angleDepth = Math.max(0, angleDepth - 3); k++; continue; }
-            if (angleDepth === 0 && (tt === ',' || (stopAtEquals && tt === '='))) break;
+            if (angleDepth === 0 && (
+                tt === ',' ||
+                (stopAtEquals && tt === '=') ||
+                (stopAtPatternClose && (tt === '}' || tt === ']'))
+            )) break;
             k = next(k);
         }
         return k;
@@ -250,9 +261,10 @@ function scan(src, relPath, c, unguarded) {
         }
         let i = next(start);
         if (t[i] === ':') {
-            const RETURN_TYPE_JOIN_TOKS = new Set([':', '|', '&', '?', 'extends', 'infer', 'readonly', 'keyof', 'typeof', 'is']);
+            const RETURN_TYPE_JOIN_TOKS = new Set([':', '|', '&', '?', 'extends', 'infer', 'readonly', 'keyof', 'typeof']);
             const RETURN_TYPE_AFTER_BRACE = new Set(['=>', '|', '&', 'extends', 'as', 'satisfies']);
             i = next(i);
+            const typeStart = i;
             let angleDepth = 0;
             let expectTypeOperand = true;
             for (let n = 0; n < 80 && i < t.length && t[i]; n++) {
@@ -273,7 +285,11 @@ function scan(src, relPath, c, unguarded) {
                         }
                         break;
                     }
-                    expectTypeOperand = (RETURN_TYPE_JOIN_TOKS.has(tok) || tok === '(') && pair[i] === undefined;
+                    const isPredicateOp = tok === 'is' && !isDot(t[i - 1]) && (
+                        (i === typeStart + 1 && identifier(t[typeStart])) ||
+                        (i === typeStart + 2 && t[typeStart] === 'asserts' && identifier(t[typeStart + 1]))
+                    );
+                    expectTypeOperand = isPredicateOp || (!isDot(t[i - 1]) && RETURN_TYPE_JOIN_TOKS.has(tok)) || (tok === '(' && pair[i] === undefined);
                 }
                 i = next(i);
             }
@@ -428,7 +444,8 @@ function scan(src, relPath, c, unguarded) {
                     prevTok === 'await' || prevTok === 'yield' ||
                     prevTok === 'typeof' || prevTok === 'void' ||
                     prevTok === 'delete' || prevTok === 'new' ||
-                    prevTok === 'in' || prevTok === 'instanceof'
+                    prevTok === 'in' || prevTok === 'instanceof' ||
+                    prevTok === 'as' || prevTok === 'satisfies'
                 )) {
                     return false;
                 }
@@ -439,7 +456,8 @@ function scan(src, relPath, c, unguarded) {
                     curTok === '==' || curTok === '===' || curTok === '!=' || curTok === '!==' ||
                     curTok === '<' || curTok === '>' || curTok === '<=' || curTok === '>=' ||
                     curTok === '<<' || curTok === '>>' || curTok === '>>>' || curTok === '&' ||
-                    curTok === '|' || curTok === '^' || curTok === 'in' || curTok === 'instanceof') {
+                    curTok === '|' || curTok === '^' || curTok === 'in' || curTok === 'instanceof' ||
+                    curTok === 'as' || curTok === 'satisfies') {
                     return false;
                 }
                 return true;
@@ -454,9 +472,11 @@ function scan(src, relPath, c, unguarded) {
                     ARROW_PARAM_PREV_OK.has(beforeOpen) ||
                     (beforeOpen === 'default' && t[openIdx - 2] === 'export');
             };
-            const isUnambiguousParamList = (openIdx, closeIdx) => {
-                if (closeIdx <= openIdx) return false;
-                if (closeIdx === openIdx + 1) return true;
+            const isTernaryTrueOpen = (openIdx) =>
+                openIdx >= 0 && (t[openIdx - 1] === '?' || (t[openIdx - 1] === 'async' && t[openIdx - 2] === '?'));
+            const classifyParamList = (openIdx, closeIdx) => {
+                if (closeIdx <= openIdx) return 'invalid';
+                if (closeIdx === openIdx + 1) return 'unambiguous';
                 let sawParamMarker = false;
                 let k = openIdx + 1;
                 while (k < closeIdx) {
@@ -469,7 +489,7 @@ function scan(src, relPath, c, unguarded) {
                     if (identifier(head) || ((head === '{' || head === '[') && pair[k] !== undefined && pair[k] < closeIdx)) {
                         k = (head === '{' || head === '[') ? pair[k] + 1 : k + 1;
                     } else {
-                        return false;
+                        return 'invalid';
                     }
                     if (t[k] === '?' && (t[k + 1] === ':' || t[k + 1] === ',' || k + 1 === closeIdx)) {
                         sawParamMarker = true;
@@ -482,19 +502,63 @@ function scan(src, relPath, c, unguarded) {
                     if (t[k] === '=') {
                         k = skipTypeAnnotation(k + 1, closeIdx, false);
                     }
-                    if (k === itemStart) return false;
+                    if (k === itemStart) return 'invalid';
                     if (k < closeIdx) {
-                        if (t[k] !== ',') return false;
+                        if (t[k] !== ',') return 'invalid';
                         k++;
                         if (k === closeIdx) break;
                     }
                 }
-                return sawParamMarker;
+                return sawParamMarker ? 'unambiguous' : 'ambiguous';
             };
-            const findTernaryColonAfterArrow = (arrowIdx) => {
+            const skipNestedArrowReturnType = (colonIdx) => {
+                if (t[colonIdx] !== ':' || t[colonIdx - 1] !== ')' || pair[colonIdx - 1] === undefined) {
+                    return -1;
+                }
+                const RETURN_TYPE_JOIN_TOKS = new Set([':', '|', '&', '?', 'extends', 'infer', 'readonly', 'keyof', 'typeof']);
+                const RETURN_TYPE_AFTER_BRACE = new Set(['=>', '|', '&', 'extends', 'as', 'satisfies']);
+                let p = colonIdx + 1;
+                let angleDepth = 0;
+                let expectTypeOperand = true;
+                for (let n = 0; n < 80 && p < t.length && t[p]; n++) {
+                    const tok = t[p];
+                    if (tok === '<') { angleDepth++; expectTypeOperand = true; p++; continue; }
+                    if (tok === '<<') { angleDepth += 2; expectTypeOperand = true; p++; continue; }
+                    if (tok === '>' && angleDepth > 0) { angleDepth--; expectTypeOperand = false; p++; continue; }
+                    if (tok === '>>' && angleDepth > 0) { angleDepth = Math.max(0, angleDepth - 2); expectTypeOperand = false; p++; continue; }
+                    if (tok === '>>>' && angleDepth > 0) { angleDepth = Math.max(0, angleDepth - 3); expectTypeOperand = false; p++; continue; }
+                    if (angleDepth === 0) {
+                        if (tok === '=>') return p + 1;
+                        if (tok === ';' || tok === ',' || tok === ')' || tok === ']' || tok === '}') return -1;
+                        if (tok === ':' && !expectTypeOperand) return -1;
+                        if (tok === '{') {
+                            const afterBrace = pair[p] !== undefined ? t[pair[p] + 1] : undefined;
+                            if (expectTypeOperand || (afterBrace !== undefined && RETURN_TYPE_AFTER_BRACE.has(afterBrace))) {
+                                p = next(p);
+                                expectTypeOperand = false;
+                                continue;
+                            }
+                            return -1;
+                        }
+                        if (p > colonIdx + 1 && nl[p] && isAsiBoundary(t[p - 1], tok, t[p - 2])) {
+                            return -1;
+                        }
+                        const isPredOp = tok === 'is' && !isDot(t[p - 1]) && (
+                            (p === colonIdx + 2 && identifier(t[colonIdx + 1])) ||
+                            (p === colonIdx + 3 && t[colonIdx + 1] === 'asserts' && identifier(t[colonIdx + 2]))
+                        );
+                        expectTypeOperand = isPredOp || (!isDot(t[p - 1]) && RETURN_TYPE_JOIN_TOKS.has(tok)) || (tok === '(' && pair[p] === undefined);
+                    }
+                    p = next(p);
+                }
+                return -1;
+            };
+            const scanTernaryColonsAfterArrow = (arrowIdx, maxCount = 1) => {
+                const colons = [];
                 if (t[arrowIdx + 1] === '{' && pair[arrowIdx + 1] !== undefined) {
                     const afterBlock = pair[arrowIdx + 1] + 1;
-                    return t[afterBlock] === ':' ? afterBlock : -1;
+                    if (t[afterBlock] === ':') colons.push(afterBlock);
+                    return colons;
                 }
                 let k = arrowIdx + 1;
                 let ternaryDepth = 0;
@@ -503,19 +567,63 @@ function scan(src, relPath, c, unguarded) {
                     if (tok === '?') {
                         ternaryDepth++;
                     } else if (tok === ':') {
-                        if (ternaryDepth === 0) return k;
-                        ternaryDepth--;
+                        if (t[k - 1] === ')' && pair[k - 1] !== undefined &&
+                            (ternaryDepth === 0 || classifyParamList(pair[k - 1], k - 1) === 'unambiguous')) {
+                            const afterNestedReturn = skipNestedArrowReturnType(k);
+                            if (afterNestedReturn >= 0) {
+                                k = afterNestedReturn;
+                                continue;
+                            }
+                        }
+                        if (ternaryDepth === 0) {
+                            colons.push(k);
+                            if (colons.length >= maxCount) return colons;
+                        } else {
+                            ternaryDepth--;
+                        }
                     } else if (k > arrowIdx + 1 && nl[k] && isAsiBoundary(t[k - 1], tok, t[k - 2])) {
                         break;
                     }
                     k = next(k);
                 }
-                return -1;
+                return colons;
+            };
+            const findTernaryColonAfterArrow = (arrowIdx) => {
+                const colons = scanTernaryColonsAfterArrow(arrowIdx, 1);
+                return colons.length > 0 ? colons[0] : -1;
+            };
+            const countPendingTernariesBefore = (openIdx) => {
+                let pendingQ = 0;
+                let pendingColon = 0;
+                let k = t[openIdx - 1] === 'async' ? openIdx - 2 : openIdx - 1;
+                while (k >= 0) {
+                    const tok = t[k];
+                    if (tok === ')' || tok === ']' || tok === '}') {
+                        if (pair[k] !== undefined) { k = pair[k] - 1; continue; }
+                        break;
+                    }
+                    if (tok === '(' || tok === '[' || tok === '{' || tok === ';' || tok === ',' ||
+                        tok === '=' || tok === '=>' || tok === 'return' || tok === 'throw' || tok === 'case') {
+                        break;
+                    }
+                    if (tok === ':') {
+                        pendingColon++;
+                    } else if (tok === '?') {
+                        if (pendingColon > 0) pendingColon--;
+                        else pendingQ++;
+                    }
+                    k--;
+                }
+                return pendingQ;
             };
             const isValidTernaryArrowParam = (openIdx, closeIdx, arrowIdx) => {
-                if (t[openIdx - 1] !== '?') return true;
-                if (isUnambiguousParamList(openIdx, closeIdx)) return true;
-                return findTernaryColonAfterArrow(arrowIdx) >= 0;
+                if (!isTernaryTrueOpen(openIdx)) return true;
+                const paramKind = classifyParamList(openIdx, closeIdx);
+                if (paramKind === 'unambiguous') return true;
+                if (paramKind === 'invalid') return false;
+                const requiredColons = countPendingTernariesBefore(openIdx);
+                if (requiredColons <= 0) return findTernaryColonAfterArrow(arrowIdx) >= 0;
+                return scanTernaryColonsAfterArrow(arrowIdx, requiredColons).length >= requiredColons;
             };
             const findArrowParamOpen = (arrowIdx) => {
                 if (t[arrowIdx - 1] === ')' && pair[arrowIdx - 1] !== undefined) {
@@ -589,7 +697,7 @@ function scan(src, relPath, c, unguarded) {
                 }
             }
             const arrowParamOpen = findArrowParamOpen(i);
-            if (arrowParamOpen >= 0 && t[arrowParamOpen - 1] === '?' && !isBlockArrow) {
+            if (isTernaryTrueOpen(arrowParamOpen) && !isBlockArrow) {
                 const ternaryColon = findTernaryColonAfterArrow(i);
                 if (ternaryColon > i && ternaryColon < arrowEnd) arrowEnd = ternaryColon;
             }

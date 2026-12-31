@@ -572,6 +572,7 @@ export function applyFileDeltas(
             rejectedPaths.push({ path: sanitizeSafeLabel(norm.relPath), reason: 'symlink_rejected' });
             continue;
         }
+        let isAbsent = !chain.exists;
         if (chain.exists) {
             try {
                 const realEntry = fs.realpathSync(norm.candidateAbs);
@@ -590,8 +591,14 @@ export function applyFileDeltas(
                     });
                     continue;
                 }
-                // Disappeared concurrently; fall through to deletion handling below.
+                // Disappeared concurrently; fall through to deletion reconciliation below.
+                isAbsent = true;
             }
+        }
+        if (isAbsent && (validDeleted.has(norm.relPath) || snapshot.discoveredFilesByRelPath.has(norm.relPath))) {
+            validChanged.delete(norm.relPath);
+            validDeleted.add(norm.relPath);
+            continue;
         }
         validChanged.add(norm.relPath);
         validDeleted.delete(norm.relPath);
@@ -623,7 +630,23 @@ export function applyFileDeltas(
         let nextHashes = nextSnap.sha256ByRelPath;
         let nextGraph = nextSnap.graph;
 
+        const confirmedAbsentChanged = new Set();
         if ((readErrors && readErrors.size > 0) || (dirReadErrors && dirReadErrors.size > 0)) {
+            for (const relPath of validChanged) {
+                if (nextFiles.has(relPath) || readErrors?.has(relPath)) continue;
+                if (absentFiles?.has(relPath)) {
+                    confirmedAbsentChanged.add(relPath);
+                    validChanged.delete(relPath);
+                    validDeleted.add(relPath);
+                    continue;
+                }
+                const chain = hasSymlinkInChain(resolvedRoot, relPath);
+                if (!chain.error && !chain.isSymlink && !chain.exists) {
+                    confirmedAbsentChanged.add(relPath);
+                    validChanged.delete(relPath);
+                    validDeleted.add(relPath);
+                }
+            }
             const preserved = [];
             for (const [relPath, entry] of snapshot.discoveredFilesByRelPath.entries()) {
                 if (nextFiles.has(relPath)) continue;
@@ -631,6 +654,7 @@ export function applyFileDeltas(
                 if (!errorCode && dirReadErrors) {
                     const isConfirmedAbsent =
                         absentFiles?.has(relPath) ||
+                        confirmedAbsentChanged.has(relPath) ||
                         (validDeleted.has(relPath) && (() => {
                             const chain = hasSymlinkInChain(resolvedRoot, relPath);
                             return !chain.error && !chain.isSymlink && !chain.exists;

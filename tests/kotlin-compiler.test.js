@@ -1648,3 +1648,32 @@ test('R05 repo-compiler regressions: Rust nested unit modules without Cargo.toml
         fs.rmSync(tmp, { recursive: true, force: true });
     }
 });
+
+test('R06 repo-compiler regression: immediate tests/mod.rs and tests.rs ancestry resolves unit submodules without Cargo.toml', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hydrascope-r06-rust-'));
+    try {
+        // Immediate `tests/mod.rs` ancestry under root `src/` without Cargo.toml.
+        writeFile(tmp, 'src/rust/sub/tests/mod.rs', 'mod smoke;\nmod helper;\n');
+        writeFile(tmp, 'src/rust/sub/tests/smoke.rs', 'mod helper;\n#[test] fn ok() {}\n');
+        writeFile(tmp, 'src/rust/sub/tests/helper.rs', 'pub fn wrong() {}\n');
+        writeFile(tmp, 'src/rust/sub/tests/smoke/helper.rs', 'pub fn ok() {}\n');
+
+        // Immediate sibling `tests.rs` ancestry under root `src/` without Cargo.toml.
+        writeFile(tmp, 'src/other/pkg/tests.rs', 'mod smoke;\nmod helper;\n');
+        writeFile(tmp, 'src/other/pkg/tests/smoke.rs', 'mod helper;\n#[test] fn ok() {}\n');
+        writeFile(tmp, 'src/other/pkg/tests/helper.rs', 'pub fn wrong() {}\n');
+        writeFile(tmp, 'src/other/pkg/tests/smoke/helper.rs', 'pub fn ok() {}\n');
+
+        const res = compileDirectoryToGraph(tmp, { workspaceName: 'r06-rust' });
+        assert.equal(res.ok, true);
+        const g = res.data;
+
+        assert.ok(g.edges.some((e) => e.from === 'file:src/rust/sub/tests/smoke/helper.rs' && e.to === 'file:src/rust/sub/tests/smoke.rs' && e.type === 'IMPACTS'));
+        assert.equal(g.edges.some((e) => e.from === 'file:src/rust/sub/tests/helper.rs' && e.to === 'file:src/rust/sub/tests/smoke.rs'), false);
+
+        assert.ok(g.edges.some((e) => e.from === 'file:src/other/pkg/tests/smoke/helper.rs' && e.to === 'file:src/other/pkg/tests/smoke.rs' && e.type === 'IMPACTS'));
+        assert.equal(g.edges.some((e) => e.from === 'file:src/other/pkg/tests/helper.rs' && e.to === 'file:src/other/pkg/tests/smoke.rs'), false);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
