@@ -34,6 +34,29 @@ export function surrogateVertexId(namespace, logicalId) {
     return digest.readUIntBE(0, 6) + 1000;
 }
 
+const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+const INTEGER_LEXEME_RE = /^-?\d+$/;
+
+/**
+ * Parse raw JSON while preserving integer lexemes outside JS safe-integer range as exact decimal strings.
+ * Safe 48-bit vertex IDs stay native JS numbers.
+ *
+ * @param {string} rawText
+ * @returns {any}
+ */
+function parseJsonPreservingUnsafeInt64(rawText) {
+    return JSON.parse(rawText, (_key, val, ctx) => {
+        if (typeof val === 'number' && typeof ctx?.source === 'string' && INTEGER_LEXEME_RE.test(ctx.source)) {
+            const big = BigInt(ctx.source);
+            if (big < MIN_SAFE_BIGINT || big > MAX_SAFE_BIGINT) {
+                return ctx.source;
+            }
+        }
+        return val;
+    });
+}
+
 /**
  * Decode a single HydraDB v0.4.0 typed cell (`{ type, value }`) into a native JS value.
  *
@@ -367,11 +390,12 @@ export function createHydraOpenCypherClient(options = {}) {
         tool: TOOL_NAME,
     });
 
-    const buildHeaders = ({ includeContentType = true } = {}) => {
+    const buildHeaders = ({ includeContentType = true, namespace } = {}) => {
+        const effectiveNamespace = cleanHeaderToken(namespace) || safeNamespace;
         /** @type {Record<string, string>} */
         const headers = {
             Accept: 'application/json',
-            'X-Graph-Namespace': safeNamespace,
+            'X-Graph-Namespace': effectiveNamespace,
         };
         if (includeContentType) {
             headers['Content-Type'] = 'application/json';
@@ -495,7 +519,7 @@ export function createHydraOpenCypherClient(options = {}) {
      * @param {Record<string, unknown>} [parameters={}] - Query parameters (nulls stripped)
      * @returns {Promise<ReturnType<typeof okEnvelope> | ReturnType<typeof errorEnvelope>>}
      */
-    async function queryCypher(cypher, parameters = {}) {
+    async function queryCypher(cypher, parameters = {}, queryOptions = {}) {
         if (typeof cypher !== 'string' || cypher.trim().length === 0) {
             return errorEnvelope(
                 'INVALID_CYPHER',
@@ -515,6 +539,10 @@ export function createHydraOpenCypherClient(options = {}) {
         }
 
         const cleanParams = sanitizeCypherParameters(parameters);
+        const effectiveNamespace =
+            cleanHeaderToken(queryOptions?.namespace) ||
+            (typeof cleanParams.ns === 'string' ? cleanHeaderToken(cleanParams.ns) : '') ||
+            safeNamespace;
         const endpoint = `${cleanBaseUrl}/v1/graphs/${encodeURIComponent(safeGraphId)}/query`;
         const requestBody = JSON.stringify({
             cell_id: safeCellId,
@@ -527,7 +555,7 @@ export function createHydraOpenCypherClient(options = {}) {
             endpoint,
             {
                 method: 'POST',
-                headers: buildHeaders({ includeContentType: true }),
+                headers: buildHeaders({ includeContentType: true, namespace: effectiveNamespace }),
                 body: requestBody,
             },
             buildSafeFetchOptions()
@@ -571,7 +599,7 @@ export function createHydraOpenCypherClient(options = {}) {
         let parsed = null;
         if (rawText.trim().length > 0) {
             try {
-                parsed = JSON.parse(rawText);
+                parsed = parseJsonPreservingUnsafeInt64(rawText);
             } catch {
                 return errorEnvelope(
                     'HYDRADB_INVALID_JSON',
@@ -640,10 +668,7 @@ export function createHydraOpenCypherClient(options = {}) {
     async function syncGraphSnapshot({ nodes = [], edges = [], namespace: snapshotNamespace } = {}) {
         const safeNodes = Array.isArray(nodes) ? nodes : [];
         const safeEdges = Array.isArray(edges) ? edges : [];
-        const effectiveNamespace =
-            typeof snapshotNamespace === 'string' && snapshotNamespace.trim()
-                ? snapshotNamespace.trim()
-                : safeNamespace;
+        const effectiveNamespace = cleanHeaderToken(snapshotNamespace) || safeNamespace;
 
         const rootVertexId = surrogateVertexId(effectiveNamespace, 'workspace:root');
         const baseNodeCypher =
@@ -822,7 +847,7 @@ export function createHydraOpenCypherClient(options = {}) {
         // Probe with the very first operation before fanning out so offline endpoints fail fast without stalling.
         const firstIsNode = nodeOps.length > 0;
         const firstOp = firstIsNode ? nodeOps[0] : edgeOps[0];
-        const firstRes = await queryCypher(firstOp.cypher, firstOp.parameters);
+        const firstRes = await queryCypher(firstOp.cypher, firstOp.parameters, { namespace: effectiveNamespace });
         if (!firstRes.ok) {
             const latencyMs = Number((performance.now() - startedAt).toFixed(2));
             return okEnvelope(
@@ -859,7 +884,7 @@ export function createHydraOpenCypherClient(options = {}) {
         for (let i = 0; i < remainingNodes.length; i += DEFAULT_SYNC_CONCURRENCY) {
             const chunk = remainingNodes.slice(i, i + DEFAULT_SYNC_CONCURRENCY);
             const results = await Promise.all(
-                chunk.map((op) => queryCypher(op.cypher, op.parameters))
+                chunk.map((op) => queryCypher(op.cypher, op.parameters, { namespace: effectiveNamespace }))
             );
             for (const res of results) {
                 if (res.ok) {
@@ -977,7 +1002,14 @@ export function createHydraOpenCypherClient(options = {}) {
      * @param {string|null} [params.asOf=null] - Optional ISO timestamp for historical supersession replay
      * @returns {Promise<ReturnType<typeof okEnvelope>>}
      */
-    async function traverseMultiHop({ seedLogicalIds = [], seedIds, maxHops = 3, asOf = null } = {}) {
+    async function traverseMultiHop({
+        seedLogicalIds = [],
+        seedIds,
+        maxHops = 3,
+        asOf = null,
+        namespace: traversalNamespace,
+    } = {}) {
+        const effectiveNamespace = cleanHeaderToken(traversalNamespace) || safeNamespace;
         const rawSeeds =
             Array.isArray(seedLogicalIds) && seedLogicalIds.length > 0
                 ? seedLogicalIds
@@ -1098,7 +1130,9 @@ export function createHydraOpenCypherClient(options = {}) {
                 const settled = await Promise.all(
                     slice.map(async (task) => {
                         executedStatements.add(task.cypher);
-                        const res = await queryCypher(task.cypher, task.parameters);
+                        const res = await queryCypher(task.cypher, task.parameters, {
+                            namespace: effectiveNamespace,
+                        });
                         return { task, res };
                     })
                 );
@@ -1109,9 +1143,13 @@ export function createHydraOpenCypherClient(options = {}) {
 
         // Fast-trip probe using the first seed's multi-hop impact query.
         const firstSeed = cleanSeeds[0];
-        const firstSeedVertexId = surrogateVertexId(safeNamespace, firstSeed);
+        const firstSeedVertexId = surrogateVertexId(effectiveNamespace, firstSeed);
         executedStatements.add(cypherImpacts);
-        const firstProbe = await queryCypher(cypherImpacts, { seedId: firstSeedVertexId });
+        const firstProbe = await queryCypher(
+            cypherImpacts,
+            { seedId: firstSeedVertexId, ns: effectiveNamespace },
+            { namespace: effectiveNamespace }
+        );
 
         if (!firstProbe.ok) {
             const latencyMs = Number((performance.now() - startedAt).toFixed(2));
@@ -1122,6 +1160,7 @@ export function createHydraOpenCypherClient(options = {}) {
                     liveQueried: false,
                     mode: 'embedded_graph_fallback',
                     graphId: safeGraphId,
+                    namespace: effectiveNamespace,
                     cypherStatements: plannedStatements,
                     cypherUsed: cypherImpacts,
                     discoveredLogicalIds: [],
@@ -1149,28 +1188,31 @@ export function createHydraOpenCypherClient(options = {}) {
                 relation: 'IMPACTS',
                 anchor: seed,
                 cypher: cypherImpacts,
-                parameters: { seedId: surrogateVertexId(safeNamespace, seed) },
+                parameters: {
+                    seedId: surrogateVertexId(effectiveNamespace, seed),
+                    ns: effectiveNamespace,
+                },
             });
         }
         for (const seed of cleanSeeds) {
-            const targetId = surrogateVertexId(safeNamespace, seed);
+            const targetId = surrogateVertexId(effectiveNamespace, seed);
             phase1Tasks.push({
                 relation: 'TOUCHED_OUT',
                 anchor: seed,
                 cypher: cypherTouchedOut,
-                parameters: { targetId },
+                parameters: { targetId, ns: effectiveNamespace },
             });
             phase1Tasks.push({
                 relation: 'TOUCHED_IN',
                 anchor: seed,
                 cypher: cypherTouchedIn,
-                parameters: { targetId },
+                parameters: { targetId, ns: effectiveNamespace },
             });
             phase1Tasks.push({
                 relation: 'TUNED_OUT',
                 anchor: seed,
                 cypher: cypherTunedOut,
-                parameters: { targetId },
+                parameters: { targetId, ns: effectiveNamespace },
             });
         }
 
@@ -1213,7 +1255,10 @@ export function createHydraOpenCypherClient(options = {}) {
                     relation: 'IMPACTS',
                     anchor: id,
                     cypher: cypherExtraImpacts,
-                    parameters: { seedId: surrogateVertexId(safeNamespace, id) },
+                    parameters: {
+                        seedId: surrogateVertexId(effectiveNamespace, id),
+                        ns: effectiveNamespace,
+                    },
                 }))
             );
             for (const { task, res } of extraOut) {
@@ -1236,37 +1281,37 @@ export function createHydraOpenCypherClient(options = {}) {
 
         const phase2Tasks = [];
         for (const targetLogicalId of reachedTargets) {
-            const targetId = surrogateVertexId(safeNamespace, targetLogicalId);
+            const targetId = surrogateVertexId(effectiveNamespace, targetLogicalId);
             phase2Tasks.push({
                 relation: 'GOVERNS',
                 anchor: targetLogicalId,
                 cypher: cypherGoverns,
-                parameters: { targetId },
+                parameters: { targetId, ns: effectiveNamespace },
             });
             phase2Tasks.push({
                 relation: 'GOVERNS_OUT',
                 anchor: targetLogicalId,
                 cypher: cypherGovernsOut,
-                parameters: { targetId },
+                parameters: { targetId, ns: effectiveNamespace },
             });
             phase2Tasks.push({
                 relation: 'READS_ENV',
                 anchor: targetLogicalId,
                 cypher: cypherReadsEnv,
-                parameters: { targetId },
+                parameters: { targetId, ns: effectiveNamespace },
             });
             phase2Tasks.push({
                 relation: 'READS_ENV_IN',
                 anchor: targetLogicalId,
                 cypher: cypherReadsEnvIn,
-                parameters: { targetId },
+                parameters: { targetId, ns: effectiveNamespace },
             });
             if (!seenSeeds.has(targetLogicalId)) {
                 phase2Tasks.push({
                     relation: 'TOUCHED_IN',
                     anchor: targetLogicalId,
                     cypher: cypherTouchedIn,
-                    parameters: { targetId },
+                    parameters: { targetId, ns: effectiveNamespace },
                 });
             }
         }
@@ -1314,7 +1359,10 @@ export function createHydraOpenCypherClient(options = {}) {
                     relation: 'TUNED_IN',
                     anchor: envLogicalId,
                     cypher: cypherTunedIn,
-                    parameters: { envId: surrogateVertexId(safeNamespace, envLogicalId) },
+                    parameters: {
+                        envId: surrogateVertexId(effectiveNamespace, envLogicalId),
+                        ns: effectiveNamespace,
+                    },
                 }))
             );
             for (const { task, res } of envOut) {
@@ -1337,19 +1385,19 @@ export function createHydraOpenCypherClient(options = {}) {
             for (const docLogicalId of frontierDocs) {
                 if (checkedDocs.has(docLogicalId)) continue;
                 checkedDocs.add(docLogicalId);
-                const docId = surrogateVertexId(safeNamespace, docLogicalId);
+                const docId = surrogateVertexId(effectiveNamespace, docLogicalId);
                 supTasks.push({
                     relation: 'SUPERSEDES',
                     anchor: docLogicalId,
                     cypher: cypherSupersedes,
-                    parameters: { docId },
+                    parameters: { docId, ns: effectiveNamespace },
                 });
                 if (depth === 0 && typeof asOf === 'string' && asOf.trim().length > 0) {
                     supTasks.push({
                         relation: 'SUPERSEDES_HISTORICAL',
                         anchor: docLogicalId,
                         cypher: cypherSupersedesOut,
-                        parameters: { docId },
+                        parameters: { docId, ns: effectiveNamespace },
                     });
                 }
             }
@@ -1399,6 +1447,7 @@ export function createHydraOpenCypherClient(options = {}) {
                 failedQueries,
                 mode: 'hydradb_opencypher_live',
                 graphId: safeGraphId,
+                namespace: effectiveNamespace,
                 cypherStatements,
                 cypherUsed: cypherStatements[0] || cypherImpacts,
                 discoveredLogicalIds,
@@ -1431,6 +1480,7 @@ export function createHydraOpenCypherClient(options = {}) {
     } = {}) {
         const safeUpsertNodes = Array.isArray(upsertNodes) ? upsertNodes : [];
         const safeUpsertEdges = Array.isArray(upsertEdges) ? upsertEdges : [];
+        const effectiveNamespace = cleanHeaderToken(deltaNamespace) || safeNamespace;
         const precomputedRemovedIdByLogicalId = new Map();
         const combinedRemoveIds = [];
         for (const rawNode of Array.isArray(removeNodes) ? removeNodes : []) {
@@ -1438,11 +1488,7 @@ export function createHydraOpenCypherClient(options = {}) {
             const logicalId = String(rawNode.logicalId ?? rawNode.id ?? '').trim();
             if (!logicalId) continue;
             combinedRemoveIds.push(logicalId);
-            const effectiveNsForNode =
-                typeof deltaNamespace === 'string' && deltaNamespace.trim()
-                    ? deltaNamespace.trim()
-                    : safeNamespace;
-            const matchesNs = !rawNode.namespace || String(rawNode.namespace).trim() === effectiveNsForNode;
+            const matchesNs = !rawNode.namespace || String(rawNode.namespace).trim() === effectiveNamespace;
             if (matchesNs) {
                 if (
                     Number.isSafeInteger(rawNode.surrogateId) &&
@@ -1464,10 +1510,6 @@ export function createHydraOpenCypherClient(options = {}) {
             if (clean) combinedRemoveIds.push(clean);
         }
         const safeRemoveIds = [...new Set(combinedRemoveIds)];
-        const effectiveNamespace =
-            typeof deltaNamespace === 'string' && deltaNamespace.trim()
-                ? deltaNamespace.trim()
-                : safeNamespace;
 
         const rootVertexId = surrogateVertexId(effectiveNamespace, 'workspace:root');
         const vertexIdByLogicalId = new Map();
@@ -1662,7 +1704,9 @@ export function createHydraOpenCypherClient(options = {}) {
         };
 
         const first = allOps[0];
-        const firstRes = await queryCypher(first.op.cypher, first.op.parameters);
+        const firstRes = await queryCypher(first.op.cypher, first.op.parameters, {
+            namespace: effectiveNamespace,
+        });
         if (!firstRes.ok) {
             return okEnvelope(
                 TOOL_NAME,
@@ -1693,7 +1737,9 @@ export function createHydraOpenCypherClient(options = {}) {
         for (let i = 0; i < remaining.length; i += DEFAULT_SYNC_CONCURRENCY) {
             const chunk = remaining.slice(i, i + DEFAULT_SYNC_CONCURRENCY);
             const results = await Promise.all(
-                chunk.map((item) => queryCypher(item.op.cypher, item.op.parameters))
+                chunk.map((item) =>
+                    queryCypher(item.op.cypher, item.op.parameters, { namespace: effectiveNamespace })
+                )
             );
             for (let j = 0; j < results.length; j++) {
                 const res = results[j];

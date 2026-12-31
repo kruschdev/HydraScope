@@ -1292,7 +1292,7 @@ test('10. R01 regressions: hydradb-client, scrubber, structural-retriever, vecto
     });
     assert.equal(futureSup.ok, true);
     assert.equal(supGraph.nodes.find((n) => n.id === 'adr:ADR-1').isCurrent, true);
-    assert.equal(supGraph.nodes.find((n) => n.id === 'adr:ADR-2').isCurrent, false);
+    assert.equal(supGraph.nodes.find((n) => n.id === 'adr:ADR-2').isCurrent, true);
     assert.equal(supGraph.totalRepoTokens, 105 + futureSup.data.newNode.tokens);
 
     const mbTrav = await traverseStructuralContext(supGraph, { query: 'ADR-1', tokenBudget: 120 });
@@ -1378,4 +1378,386 @@ test('10. R01 regressions: hydradb-client, scrubber, structural-retriever, vecto
     assert.ok(cleanup.cypher.includes('namespace: $ns'));
     assert.equal(cleanup.params.ns, 'bench-ns');
     assert.ok(cleanup.params.runId);
+});
+
+test('11. R02 regressions: int64 precision, namespace propagation, future/emergency decisions, qualified governsIds, cross-org supersede, 2nd governed node provenance, IPv6 ULA, file: case sensitivity, trapBlockPct, same-dim embedding fallback', async () => {
+    const http = await import('node:http');
+    const { createHydraOpenCypherClient, surrogateVertexId } =
+        await import('../src/connectors/hydradb-client.js');
+    const { scrubSensitiveText } = await import('../src/utils/scrubber.js');
+    const { isNodeActiveAt, supersedeDecisionInGraph, traverseStructuralContext } =
+        await import('../src/engines/structural-retriever.js');
+    const { runBenchmarkSuite } = await import('../src/engines/vector-benchmark.js');
+    const { runAgentContextContinualEval } = await import('../src/engines/agent-context-layer.js');
+
+    // #1: Raw JSON int64 precision preserved via JSON.parse reviver ctx.source; 48-bit IDs remain numbers
+    const safeVertexId = surrogateVertexId('ns-int64', 'node:a');
+    const int64Client = createHydraOpenCypherClient({
+        baseUrl: 'http://192.168.1.240:18445',
+        namespace: 'ns-int64',
+        allowPrivateLan: true,
+        lookupFn: async () => [{ address: '192.168.1.240', family: 4 }],
+        async fetchImpl() {
+            return {
+                ok: true,
+                status: 200,
+                headers: new Headers({ 'content-type': 'application/json' }),
+                async text() {
+                    return `{"columns":["vid","bigPos","bigNeg","safeNum"],"rows":[[{"type":"int64","value":${safeVertexId}},{"type":"int64","value":9007199254740993},{"type":"int64","value":-9223372036854775808},{"type":"int64","value":42}]]}`;
+                },
+            };
+        },
+    });
+    const int64Res = await int64Client.queryCypher('MATCH (n) RETURN n');
+    assert.equal(int64Res.ok, true);
+    const int64Row = int64Res.data.records[0];
+    assert.equal(typeof int64Row.vid, 'number');
+    assert.equal(int64Row.vid, safeVertexId);
+    assert.equal(int64Row.bigPos, '9007199254740993');
+    assert.equal(int64Row.bigNeg, '-9223372036854775808');
+    assert.equal(int64Row.safeNum, 42);
+
+    // #2: Namespace override propagates to X-Graph-Namespace header, traversal params, and seed vertex IDs
+    const seenRequests = [];
+    const nsClient = createHydraOpenCypherClient({
+        baseUrl: 'http://192.168.1.240:18445',
+        namespace: 'default-ns',
+        allowPrivateLan: true,
+        lookupFn: async () => [{ address: '192.168.1.240', family: 4 }],
+        async fetchImpl(_url, init) {
+            seenRequests.push({
+                headerNs: init?.headers?.['X-Graph-Namespace'],
+                body: JSON.parse(String(init?.body || '{}')),
+            });
+            return {
+                ok: true,
+                status: 200,
+                headers: new Headers({ 'content-type': 'application/json' }),
+                async text() {
+                    return '{"columns":[],"rows":[]}';
+                },
+            };
+        },
+    });
+    const expectedOverrideSeedVid = surrogateVertexId('tenant-override', 'file:src/app.js');
+    assert.notEqual(expectedOverrideSeedVid, surrogateVertexId('default-ns', 'file:src/app.js'));
+    const nsTrav = await nsClient.traverseMultiHop({
+        seedLogicalIds: ['file:src/app.js'],
+        maxHops: 2,
+        namespace: 'tenant-override',
+    });
+    assert.equal(nsTrav.ok, true);
+    assert.equal(nsTrav.data.namespace, 'tenant-override');
+    assert.ok(seenRequests.length > 0);
+    assert.ok(seenRequests.every((r) => r.headerNs === 'tenant-override'));
+    assert.ok(seenRequests.every((r) => r.body.parameters.ns === 'tenant-override'));
+    assert.equal(seenRequests[0].body.parameters.seedId, expectedOverrideSeedVid);
+
+    const nsGraph = {
+        workspaceName: 'ns-graph',
+        namespace: 'graph-ns-override',
+        nodes: [{ id: 'file:src/app.js', kind: 'code', title: 'app', content: 'app', tokens: 5, isCurrent: true }],
+        edges: [],
+    };
+    const seenGraphTrav = [];
+    await traverseStructuralContext(nsGraph, {
+        query: 'app',
+        hydraClient: {
+            isConfigured: () => true,
+            async traverseMultiHop(params) {
+                seenGraphTrav.push(params);
+                return { ok: true, data: { liveQueried: true, discoveredLogicalIds: [] } };
+            },
+        },
+    });
+    assert.equal(seenGraphTrav.length, 1);
+    assert.equal(seenGraphTrav[0].namespace, 'graph-ns-override');
+
+    // #7: Scheduled future-effective decision + emergency revocation + double-supersede rejection
+    const schedGraph = {
+        workspaceName: 'sched-r02',
+        nodes: [
+            { id: 'file:src/charge.js', kind: 'code', title: 'chargeFile', content: 'charge file', tokens: 5, isCurrent: true },
+            { id: 'fn:charge', kind: 'symbol', title: 'chargeFn', content: 'charge fn', tokens: 5, isCurrent: true },
+            { id: 'adr:ADR-10', kind: 'adr', title: 'ADR-10', content: 'current policy', validFrom: '2025-01-01', tokens: 5, isCurrent: true },
+        ],
+        edges: [{ from: 'adr:ADR-10', to: 'file:src/charge.js', type: 'GOVERNS' }],
+    };
+    const schedSup = await supersedeDecisionInGraph(schedGraph, {
+        oldId: 'adr:ADR-10',
+        newId: 'adr:ADR-11',
+        title: 'Future ADR-11',
+        content: 'future policy',
+        effectiveAt: '2099-01-01',
+    });
+    assert.equal(schedSup.ok, true);
+    const adr10 = schedGraph.nodes.find((n) => n.id === 'adr:ADR-10');
+    const adr11 = schedGraph.nodes.find((n) => n.id === 'adr:ADR-11');
+    assert.equal(adr10.isCurrent, true);
+    assert.equal(adr10.retiredAt, '2099-01-01');
+    assert.equal(adr10.supersededBy, 'adr:ADR-11');
+    assert.equal(adr11.isCurrent, true);
+    assert.equal(adr11.validFrom, '2099-01-01');
+    assert.equal(isNodeActiveAt(adr10, null), true);
+    assert.equal(isNodeActiveAt(adr11, null), false);
+    assert.equal(isNodeActiveAt(adr10, '2099-01-01'), false);
+    assert.equal(isNodeActiveAt(adr11, '2099-01-01'), true);
+
+    // Not-yet-effective decision must NOT appear in retiredBlockedNodes today
+    const todayTrav = await traverseStructuralContext(schedGraph, { query: 'ADR-10' });
+    assert.equal(todayTrav.ok, true);
+    assert.equal(todayTrav.data.retiredBlockedNodes.some((r) => r.id === 'adr:ADR-11'), false);
+
+    // Double-superseding already-superseded scheduled decision must fail
+    const doubleSup = await supersedeDecisionInGraph(schedGraph, {
+        oldId: 'adr:ADR-10',
+        newId: 'adr:ADR-12',
+        title: 'Dup',
+        content: 'Dup',
+        effectiveAt: '2099-06-01',
+    });
+    assert.equal(doubleSup.ok, false);
+    assert.equal(doubleSup.error.code, 'DECISION_ALREADY_SUPERSEDED');
+
+    // Emergency revocation (`isCurrent: false` with future `retiredAt`)
+    const emergencyRevoked = {
+        id: 'adr:ADR-EMERG',
+        kind: 'adr',
+        validFrom: '2025-01-01',
+        retiredAt: '2099-01-01',
+        isCurrent: false,
+    };
+    assert.equal(isNodeActiveAt(emergencyRevoked, null), false);
+    assert.equal(isNodeActiveAt(emergencyRevoked, new Date().toISOString().slice(0, 10)), false);
+    assert.equal(isNodeActiveAt(emergencyRevoked, '2099-06-01'), false);
+    assert.equal(isNodeActiveAt(emergencyRevoked, '2025-06-01'), true);
+
+    // #8: Qualified governsIds require exact match (file:charge must NOT match fn:charge); bare allows only unambiguous match
+    const qualBad = await supersedeDecisionInGraph(schedGraph, {
+        oldId: 'adr:ADR-11',
+        newId: 'adr:ADR-13',
+        title: 'Bad Qual',
+        content: 'Bad Qual',
+        effectiveAt: '2099-07-01',
+        governsIds: ['file:charge'],
+    });
+    assert.equal(qualBad.ok, false);
+    assert.equal(qualBad.error.code, 'GOVERNED_TARGET_NOT_FOUND');
+
+    const bareOk = await supersedeDecisionInGraph(schedGraph, {
+        oldId: 'adr:ADR-11',
+        newId: 'adr:ADR-14',
+        title: 'Bare Unambiguous',
+        content: 'Bare OK',
+        effectiveAt: '2099-07-01',
+        governsIds: ['charge'],
+    });
+    assert.equal(bareOk.ok, true);
+    assert.ok(schedGraph.edges.some((e) => e.from === 'adr:ADR-14' && e.to === 'fn:charge' && e.type === 'GOVERNS'));
+
+    // #9: Same-org supersession under cross-org brickId@hash collision
+    const HASH_V1 = 'a'.repeat(64);
+    const HASH_V2 = 'b'.repeat(64);
+    const crossOrgColl = compileExchangeSnapshotToHydraGraph({
+        bricks: [
+            { brickId: 'fee-kit', sourceHash: HASH_V1, orgId: 'alpha', ontology: { validFrom: '2026-01-01', stacks: ['node-esm'] } },
+            { brickId: 'fee-kit', sourceHash: HASH_V1, orgId: 'beta', ontology: { validFrom: '2026-01-01', stacks: ['node-esm'] } },
+            {
+                brickId: 'fee-kit',
+                sourceHash: HASH_V2,
+                orgId: 'alpha',
+                ontology: { validFrom: '2026-06-01', stacks: ['node-esm'], supersedes: [`brick:fee-kit@${HASH_V1}`] },
+            },
+        ],
+    });
+    assert.equal(crossOrgColl.ok, true);
+    const alphaV1 = crossOrgColl.data.nodes.find((n) => n.id === `brick:fee-kit@${HASH_V1}~alpha`);
+    const betaV1 = crossOrgColl.data.nodes.find((n) => n.id === `brick:fee-kit@${HASH_V1}~beta`);
+    const alphaV2 = crossOrgColl.data.nodes.find((n) => n.id === `brick:fee-kit@${HASH_V2}`);
+    assert.ok(alphaV1 && betaV1 && alphaV2);
+    assert.equal(alphaV1.isCurrent, false);
+    assert.equal(alphaV1.supersededBy, alphaV2.id);
+    assert.equal(betaV1.isCurrent, true);
+    assert.ok(crossOrgColl.data.edges.some((e) => e.from === alphaV2.id && e.to === alphaV1.id && e.type === 'SUPERSEDES'));
+
+    // #10: Governance provenance propagates through a 2nd governed node (`a.js` (A) -> `b.js` (B) -> `sink.js`)
+    const chainedGov = await syncAndQueryBrickOntology({
+        snapshot: {
+            bricks: [
+                { brickId: 'brick-a', sourceHash: HASH_V1, governs: ['file:src/a.js'], ontology: { stacks: ['node-esm'] } },
+                { brickId: 'brick-b', sourceHash: HASH_V2, governs: ['file:src/b.js'], ontology: { stacks: ['node-esm'] } },
+            ],
+        },
+        baseRepoGraph: {
+            workspaceName: 'chained-gov',
+            nodes: [
+                { id: 'file:src/a.js', kind: 'code', path: 'src/a.js', tokens: 5, isCurrent: true },
+                { id: 'file:src/b.js', kind: 'code', path: 'src/b.js', tokens: 5, isCurrent: true },
+                { id: 'file:src/sink.js', kind: 'code', path: 'src/sink.js', tokens: 5, isCurrent: true },
+            ],
+            edges: [
+                { from: 'file:src/a.js', to: 'file:src/b.js', type: 'IMPACTS' },
+                { from: 'file:src/b.js', to: 'file:src/sink.js', type: 'IMPACTS' },
+            ],
+        },
+        targetStack: 'node-esm',
+        maxHops: 2,
+    });
+    assert.equal(chainedGov.ok, true);
+    const chainedSink = chainedGov.data.downstreamRepoCallers.find((c) => c.id === 'file:src/sink.js');
+    assert.ok(chainedSink);
+    assert.deepEqual(
+        chainedSink.governedByBrickIds,
+        [`brick:brick-a@${HASH_V1}`, `brick:brick-b@${HASH_V2}`]
+    );
+
+    const chainedGovHop1 = await syncAndQueryBrickOntology({
+        snapshot: {
+            bricks: [
+                { brickId: 'brick-a', sourceHash: HASH_V1, governs: ['file:src/a.js'], ontology: { stacks: ['node-esm'] } },
+                { brickId: 'brick-b', sourceHash: HASH_V2, governs: ['file:src/b.js'], ontology: { stacks: ['node-esm'] } },
+            ],
+        },
+        baseRepoGraph: {
+            workspaceName: 'chained-gov-1',
+            nodes: [
+                { id: 'file:src/a.js', kind: 'code', path: 'src/a.js', tokens: 5, isCurrent: true },
+                { id: 'file:src/b.js', kind: 'code', path: 'src/b.js', tokens: 5, isCurrent: true },
+                { id: 'file:src/sink.js', kind: 'code', path: 'src/sink.js', tokens: 5, isCurrent: true },
+            ],
+            edges: [
+                { from: 'file:src/a.js', to: 'file:src/b.js', type: 'IMPACTS' },
+                { from: 'file:src/b.js', to: 'file:src/sink.js', type: 'IMPACTS' },
+            ],
+        },
+        targetStack: 'node-esm',
+        maxHops: 1,
+    });
+    assert.deepEqual(
+        chainedGovHop1.data.downstreamRepoCallers.find((c) => c.id === 'file:src/sink.js').governedByBrickIds,
+        [`brick:brick-b@${HASH_V2}`]
+    );
+
+    // #12: Compressed IPv6 ULA/link-local addresses redact completely
+    assert.equal(scrubSensitiveText('fd12:3456:789a::dead:beef'), '[REDACTED_INTERNAL_HOST]');
+    assert.equal(scrubSensitiveText('fd12:3456:789a::1'), '[REDACTED_INTERNAL_HOST]');
+    assert.equal(scrubSensitiveText('fe80:0:0:0::1234'), '[REDACTED_INTERNAL_HOST]');
+    assert.equal(scrubSensitiveText('fd00:1111:2222:3333:4444::abcd'), '[REDACTED_INTERNAL_HOST]');
+
+    // #13: Exact case-sensitive identity for qualified file: IDs & reject ambiguous case-folded matches
+    const caseGraph = {
+        workspaceName: 'case-r02',
+        nodes: [
+            { id: 'file:src/Auth.ts', kind: 'code', title: 'AuthUpper', path: 'src/Auth.ts', content: 'export const upper = 1;', tokens: 6, isCurrent: true },
+            { id: 'fn:Charge', kind: 'symbol', title: 'ChargeUpper', content: 'charge upper', tokens: 4, isCurrent: true },
+            { id: 'fn:charge', kind: 'symbol', title: 'ChargeLower', content: 'charge lower', tokens: 4, isCurrent: true },
+        ],
+        edges: [],
+    };
+    const caseBench = await runBenchmarkSuite({
+        graph: caseGraph,
+        scenarios: [
+            {
+                id: 'case-file-miss',
+                category: 'multi_hop',
+                query: 'AuthUpper',
+                requiredNodeIds: ['file:src/auth.ts'],
+            },
+            {
+                id: 'case-file-hit',
+                category: 'multi_hop',
+                query: 'AuthUpper',
+                requiredNodeIds: ['file:src/Auth.ts'],
+            },
+            {
+                id: 'case-ambig-fn',
+                category: 'multi_hop',
+                query: 'ChargeUpper ChargeLower',
+                requiredNodeIds: ['fn:CHARGE'],
+            },
+        ],
+    });
+    assert.equal(caseBench.ok, true);
+    assert.equal(caseBench.data.scenarioResults.find((s) => s.id === 'case-file-miss').vectorRecallPct, 0);
+    assert.equal(caseBench.data.scenarioResults.find((s) => s.id === 'case-file-hit').vectorRecallPct, 100);
+    assert.equal(caseBench.data.scenarioResults.find((s) => s.id === 'case-ambig-fn').vectorRecallPct, 0);
+
+    // #14: hallucinationTrapBlockPct computed strictly from error-free hydraBlockedTrap === true
+    const trapBench = await runBenchmarkSuite({
+        graph: {
+            workspaceName: 'trap-err',
+            nodes: [{ id: 'file:src/real.js', kind: 'code', title: 'real', content: 'real code', tokens: 4, isCurrent: true }],
+            edges: [],
+        },
+        scenarios: [
+            {
+                id: 'trap-bad-asof',
+                category: 'ungrounded_trap',
+                query: 'nonexistent kafka cluster',
+                expectAnswerable: false,
+                asOf: 'not-a-date',
+            },
+        ],
+    });
+    assert.equal(trapBench.ok, true);
+    assert.equal(trapBench.data.scenarioResults[0].hydraBlockedTrap, false);
+    assert.equal(trapBench.data.arms.hydraScope.hallucinationTrapBlockPct, 0);
+    assert.equal(trapBench.data.hallucinationTrapBlockPct, 0);
+
+    // #15: Same-dimension (256d) deterministic prompt fallback scores against 256d deterministic tool vectors
+    let embedCallCount = 0;
+    const mockEmbedServer = http.createServer((req, res) => {
+        let body = '';
+        req.on('data', (chunk) => { body += chunk; });
+        req.on('end', () => {
+            embedCallCount += 1;
+            const parsed = JSON.parse(body || '{}');
+            const inputs = Array.isArray(parsed.input) ? parsed.input : [parsed.prompt || ''];
+            if (inputs.length > 1) {
+                const vecs = inputs.map((_, idx) => {
+                    const v = Array.from({ length: 256 }, () => 0);
+                    v[idx % 256] = 1;
+                    return v;
+                });
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ embeddings: vecs }));
+                return;
+            }
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'prompt embed transient failure' }));
+        });
+    });
+    await new Promise((resolve) => mockEmbedServer.listen(0, '127.0.0.1', resolve));
+    const prevEmbedDims = process.env.EMBED_DIMS;
+    process.env.EMBED_DIMS = '256';
+    try {
+        const port = mockEmbedServer.address().port;
+        const hostUrl = `http://127.0.0.1:${port}`;
+        const withFallback = await runAgentContextContinualEval({
+            preferOllama: true,
+            ollamaHost: hostUrl,
+            model: 'mock-256d-r02',
+        });
+        const pureDeterministic = await runAgentContextContinualEval({
+            preferOllama: false,
+        });
+        assert.ok(embedCallCount >= 2);
+        assert.equal(withFallback.ok, true);
+        assert.ok(withFallback.data.embeddingBackend.startsWith('ollama-'));
+        assert.equal(
+            withFallback.data.baselines.vectorTopK.toolRecallPct,
+            pureDeterministic.data.baselines.vectorTopK.toolRecallPct
+        );
+        assert.equal(
+            withFallback.data.baselines.vectorTopK.toolPrecisionPct,
+            pureDeterministic.data.baselines.vectorTopK.toolPrecisionPct
+        );
+    } finally {
+        if (prevEmbedDims === undefined) {
+            delete process.env.EMBED_DIMS;
+        } else {
+            process.env.EMBED_DIMS = prevEmbedDims;
+        }
+        await new Promise((resolve) => mockEmbedServer.close(resolve));
+    }
 });

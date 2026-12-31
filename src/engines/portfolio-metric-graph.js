@@ -227,7 +227,30 @@ function evaluateDerivedMetricsTopologically(baseValues, derivedDefs = []) {
         const current = queue.shift();
         order.push(current);
         const def = defByKey.get(current);
-        resolved[current] = cloneMetricValue(def.compute(cloneMetricValue(resolved)));
+        const computeView = Object.create(null);
+        const resolvedEntries = Object.entries(resolved);
+        for (const [resolvedKey, resolvedVal] of resolvedEntries) {
+            computeView[resolvedKey] = cloneMetricValue(resolvedVal);
+        }
+        for (const [resolvedKey, resolvedVal] of resolvedEntries) {
+            const resolvedCanon = canonicalMetricKey(resolvedKey);
+            const resolvedPrefixed = metricLogicalIdFor(resolvedKey);
+            if (
+                resolvedCanon &&
+                !FORBIDDEN_OBJECT_KEYS.has(resolvedCanon) &&
+                !Object.hasOwn(computeView, resolvedCanon)
+            ) {
+                computeView[resolvedCanon] = cloneMetricValue(resolvedVal);
+            }
+            if (
+                resolvedPrefixed &&
+                !FORBIDDEN_OBJECT_KEYS.has(resolvedPrefixed) &&
+                !Object.hasOwn(computeView, resolvedPrefixed)
+            ) {
+                computeView[resolvedPrefixed] = cloneMetricValue(resolvedVal);
+            }
+        }
+        resolved[current] = cloneMetricValue(def.compute(computeView));
 
         for (const nextKey of dependents.get(current) || []) {
             const nextDeg = (inDegree.get(nextKey) || 0) - 1;
@@ -380,11 +403,14 @@ export function compileMetricPropagationGraph(input = {}) {
         const val = cloneMetricValue(resolvedValues[key]);
         const serialized = stableSerializeValue(val);
 
-        const rawPriorList = Array.isArray(prevHistory[key])
-            ? prevHistory[key]
-            : Array.isArray(prevHistory[canonKey])
-              ? prevHistory[canonKey]
-              : [];
+        const rawPriorList =
+            Object.hasOwn(prevHistory, key) && Array.isArray(prevHistory[key])
+                ? prevHistory[key]
+                : Object.hasOwn(prevHistory, canonKey) && Array.isArray(prevHistory[canonKey])
+                  ? prevHistory[canonKey]
+                  : Object.hasOwn(prevHistory, metricLogicalId) && Array.isArray(prevHistory[metricLogicalId])
+                    ? prevHistory[metricLogicalId]
+                    : [];
         const priorChain = rawPriorList.map((item) => ({
             ...item,
             value: cloneMetricValue(item.value)
@@ -736,7 +762,18 @@ export function traverseImpactedSurfaceSlots(compiledGraph, seedMetricKeys) {
  * @param {string|null} [asOfIso=null]
  */
 export function resolveMetricAsOf(ledger, metricKey, asOfIso = null) {
-    const chain = ledger && Array.isArray(ledger[metricKey]) ? ledger[metricKey] : [];
+    const canonKey = canonicalMetricKey(metricKey);
+    const metricLogicalId = metricLogicalIdFor(metricKey);
+    const chain =
+        ledger && typeof ledger === 'object'
+            ? Object.hasOwn(ledger, metricKey) && Array.isArray(ledger[metricKey])
+                ? ledger[metricKey]
+                : Object.hasOwn(ledger, canonKey) && Array.isArray(ledger[canonKey])
+                  ? ledger[canonKey]
+                  : Object.hasOwn(ledger, metricLogicalId) && Array.isArray(ledger[metricLogicalId])
+                    ? ledger[metricLogicalId]
+                    : []
+            : [];
     if (chain.length === 0) return { found: false, value: undefined, fact: null };
 
     if (!asOfIso) {
@@ -752,9 +789,15 @@ export function resolveMetricAsOf(ledger, metricKey, asOfIso = null) {
 
     // Find the latest fact recorded at or before targetMs that was not yet retired at targetMs
     const matching = chain.filter((f) => {
-        const recMs = Date.parse(f.recordedAt);
-        const retMs = f.retiredAt ? Date.parse(f.retiredAt) : Number.POSITIVE_INFINITY;
-        return Number.isFinite(recMs) && recMs <= targetMs && targetMs < retMs;
+        const recCheck = normalizeOptionalTimestamp(f.recordedAt);
+        if (!recCheck.ok || recCheck.targetMs === null) return false;
+        let retMs = Number.POSITIVE_INFINITY;
+        if (f.retiredAt) {
+            const retCheck = normalizeOptionalTimestamp(f.retiredAt);
+            if (!retCheck.ok || retCheck.targetMs === null) return false;
+            retMs = retCheck.targetMs;
+        }
+        return recCheck.targetMs <= targetMs && targetMs < retMs;
     });
 
     if (matching.length > 0) {
@@ -842,6 +885,7 @@ export async function syncMetricGraphToHydra(compiledGraph, hydraClient, options
     const verifyKeys = Array.isArray(options.verifyMetricKeys) ? options.verifyMetricKeys : [];
     const hydraVerifiedSlots = [];
     let obsoleteEdgesRemoved = 0;
+    const obsoleteEdgeFailures = [];
 
     const queryFn =
         typeof hydraClient.queryCypher === 'function'
@@ -869,6 +913,12 @@ export async function syncMetricGraphToHydra(compiledGraph, hydraClient, options
             );
             if (delRes?.ok) {
                 obsoleteEdgesRemoved += 1;
+            } else {
+                obsoleteEdgeFailures.push({
+                    edge: { from: edge.from, to: edge.to, type: edge.type },
+                    code: delRes?.error?.code || 'HYDRADB_QUERY_ERROR',
+                    message: String(delRes?.error?.message || 'Obsolete edge deletion failed')
+                });
             }
         }
     }
@@ -893,16 +943,33 @@ export async function syncMetricGraphToHydra(compiledGraph, hydraClient, options
         }
     }
 
+    const hasDeleteFailures = obsoleteEdgeFailures.length > 0;
+    const failedOps = (Number(syncRes.data?.failedOps) || 0) + obsoleteEdgeFailures.length;
+    const finalLiveSynced = liveSynced && !hasDeleteFailures;
+    const finalMode = hasDeleteFailures ? 'hydradb_partial_failure' : syncRes.data?.mode;
+
     return scrubSensitiveStrings(
         okEnvelope(
             TOOL_NAME,
-            liveSynced
-                ? `Synced ${compiledGraph.nodes.length} metric vertices & ${compiledGraph.edges.length} edges to live HydraDB`
-                : 'Retained metric propagation graph in embedded fallback mode',
+            hasDeleteFailures
+                ? `Synced metric graph with ${obsoleteEdgeFailures.length} failed obsolete edge deletion(s)`
+                : finalLiveSynced
+                  ? `Synced ${compiledGraph.nodes.length} metric vertices & ${compiledGraph.edges.length} edges to live HydraDB`
+                  : 'Retained metric propagation graph in embedded fallback mode',
             {
                 ...syncRes.data,
+                liveSynced: finalLiveSynced,
+                mode: finalMode,
                 namespace: ns,
                 obsoleteEdgesRemoved,
+                failedOps,
+                ...(hasDeleteFailures
+                    ? {
+                          obsoleteEdgeFailures,
+                          errorCode: obsoleteEdgeFailures[0].code,
+                          fallbackReason: obsoleteEdgeFailures[0].message
+                      }
+                    : {}),
                 hydraVerifiedSlots
             }
         )

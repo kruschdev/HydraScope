@@ -68,7 +68,7 @@ export function mapNodeKindToSelfGraphType(kind) {
     const clean = String(kind || '').trim().toLowerCase();
     if (clean === 'skill' || clean === 'workflow') return 'Skill';
     if (clean === 'mcptool' || clean === 'mcp_tool' || clean === 'tool') return 'McpTool';
-    if (clean === 'decision' || clean === 'adr' || clean === 'invariant') return 'AdrRule';
+    if (clean === 'decision' || clean === 'adr' || clean === 'invariant' || clean === 'rule') return 'AdrRule';
     if (clean === 'entity' || clean === 'resolved_entity' || clean === 'partner') {
         return 'ResolvedEntity';
     }
@@ -103,7 +103,14 @@ function inferEntityTypeFromId(sgId, fallback = 'CodeSymbol') {
     const prefix = String(sgId || '').split(':')[0].toLowerCase();
     if (prefix === 'skill' || prefix === 'workflow') return 'Skill';
     if (prefix === 'mcptool' || prefix === 'mcp_tool' || prefix === 'tool') return 'McpTool';
-    if (prefix === 'adrrule' || prefix === 'adr' || prefix === 'decision' || prefix === 'inv' || prefix === 'invariant') {
+    if (
+        prefix === 'adrrule' ||
+        prefix === 'adr' ||
+        prefix === 'decision' ||
+        prefix === 'inv' ||
+        prefix === 'invariant' ||
+        prefix === 'rule'
+    ) {
         return 'AdrRule';
     }
     if (prefix === 'resolvedentity' || prefix === 'entity' || prefix === 'partner') {

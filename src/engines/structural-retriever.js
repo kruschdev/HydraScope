@@ -381,36 +381,34 @@ function buildOntologyIndex(graph) {
  * @param {string | null} [asOf=null]
  * @returns {boolean}
  */
+function currentUtcDate() {
+    return new Date().toISOString().slice(0, 10);
+}
+
 export function isNodeActiveAt(node, asOf = null) {
     if (!node || typeof node !== 'object') return false;
     const asOfCheck = validateOptionalAsOf(asOf);
     const cleanAsOf = asOfCheck.ok ? asOfCheck.value : null;
     const validFrom = normalizeIsoDateOrTimestamp(node.validFrom);
     const retiredAt = normalizeIsoDateOrTimestamp(node.retiredAt);
-    const todayUtc = new Date().toISOString().slice(0, 10);
-    if (!cleanAsOf) {
-        if (validFrom && validFrom > todayUtc) {
+    const todayUtc = currentUtcDate();
+    const targetDate = cleanAsOf || todayUtc;
+
+    if (validFrom && targetDate < validFrom) {
+        return false;
+    }
+
+    if (node.isCurrent === false) {
+        if (!retiredAt) {
             return false;
         }
-        if (retiredAt) {
-            return retiredAt > todayUtc;
+        if (retiredAt > todayUtc && (!cleanAsOf || cleanAsOf >= todayUtc)) {
+            return false;
         }
-        return node.isCurrent !== false;
+        return Boolean(cleanAsOf && cleanAsOf < retiredAt);
     }
-    if (validFrom && validFrom > cleanAsOf) {
-        return false;
-    }
-    if (retiredAt) {
-        return retiredAt > cleanAsOf;
-    }
-    if (node.isCurrent === false) {
-        // Future-effective decisions carry `isCurrent: false` today, but become active at `cleanAsOf >= validFrom`.
-        if (validFrom && validFrom > todayUtc && validFrom <= cleanAsOf) {
-            return true;
-        }
-        return false;
-    }
-    return true;
+
+    return !retiredAt || targetDate < retiredAt;
 }
 
 /**
@@ -867,12 +865,18 @@ function resolveSupersedesComponent(startNodeId, nodeById, edges, asOf, adj = nu
         } else {
             const memberValidFrom = normalizeIsoDateOrTimestamp(member.validFrom);
             const memberRetiredAt = normalizeIsoDateOrTimestamp(member.retiredAt);
-            const retiredByDate = cleanAsOf
-                ? Boolean(memberRetiredAt && memberRetiredAt <= cleanAsOf) ||
-                  (member.isCurrent === false &&
-                      !memberRetiredAt &&
-                      (!memberValidFrom || memberValidFrom <= cleanAsOf))
-                : (member.isCurrent === false || Boolean(memberRetiredAt));
+            const todayUtc = currentUtcDate();
+            const targetDate = cleanAsOf || todayUtc;
+            const notYetEffective = Boolean(memberValidFrom && targetDate < memberValidFrom);
+            const emergencyRevoked =
+                member.isCurrent === false &&
+                Boolean(memberRetiredAt && memberRetiredAt > todayUtc) &&
+                (!cleanAsOf || cleanAsOf >= todayUtc);
+            const retiredByDate =
+                !notYetEffective &&
+                (emergencyRevoked ||
+                    Boolean(memberRetiredAt && memberRetiredAt <= targetDate) ||
+                    (member.isCurrent === false && !memberRetiredAt));
             if (retiredByDate) {
                 let supersededBy = member.supersededBy || null;
                 if (!supersededBy) {
@@ -1080,6 +1084,9 @@ export async function traverseStructuralContext(
                 seedIds,
                 maxHops: effectiveMaxHops,
                 asOf: cleanAsOf,
+                ...(typeof graph?.namespace === 'string' && graph.namespace.trim()
+                    ? { namespace: graph.namespace.trim() }
+                    : {}),
             });
             const payload = rawHydra?.data && typeof rawHydra.data === 'object' ? rawHydra.data : rawHydra;
             if (Array.isArray(payload?.discoveredLogicalIds)) {
@@ -1542,10 +1549,13 @@ export async function supersedeDecisionInGraph(
         );
     }
 
-    if (oldNode.isCurrent === false) {
+    if (oldNode.isCurrent === false || oldNode.supersededBy) {
+        const errCode = oldNode.isCurrent === false ? 'DECISION_ALREADY_RETIRED' : 'DECISION_ALREADY_SUPERSEDED';
         return errorEnvelope(
-            'DECISION_ALREADY_RETIRED',
-            `Decision node "${oldNode.id}" is already retired${oldNode.supersededBy ? ` by ${oldNode.supersededBy}` : ''}. Supersede the currently active replacement instead.`,
+            errCode,
+            oldNode.isCurrent === false
+                ? `Decision node "${oldNode.id}" is already retired${oldNode.supersededBy ? ` by ${oldNode.supersededBy}` : ''}. Supersede the currently active replacement instead.`
+                : `Decision node "${oldNode.id}" is already superseded by ${oldNode.supersededBy}. Supersede the scheduled replacement instead.`,
             { oldId: oldNode.id, supersededBy: oldNode.supersededBy || null },
             'hydrascope.supersede'
         );
@@ -1593,9 +1603,16 @@ export async function supersedeDecisionInGraph(
         const resolvedTargets = [];
         const unresolvedTargets = [];
         for (const gid of sanitizedGovernsIds) {
-            const match =
-                graph.nodes.find((n) => n.id === gid) ||
-                graph.nodes.find((n) => bareLogicalId(n.id).toLowerCase() === bareLogicalId(gid).toLowerCase());
+            let match = graph.nodes.find((n) => n.id === gid) || null;
+            if (!match && !gid.includes(':')) {
+                const targetBare = gid.toLowerCase();
+                const bareMatches = graph.nodes.filter(
+                    (n) => bareLogicalId(n.id).toLowerCase() === targetBare
+                );
+                if (bareMatches.length === 1) {
+                    match = bareMatches[0];
+                }
+            }
             if (match) {
                 resolvedTargets.push(match.id);
             } else {
@@ -1613,7 +1630,7 @@ export async function supersedeDecisionInGraph(
         requestedTargets = resolvedTargets;
     }
 
-    const todayUtc = new Date().toISOString().slice(0, 10);
+    const todayUtc = currentUtcDate();
     const isFutureEffective = cleanEffectiveAt > todayUtc;
 
     oldNode.isCurrent = isFutureEffective ? true : false;
@@ -1654,7 +1671,7 @@ export async function supersedeDecisionInGraph(
         tokens: estimateStructuralTokens(cleanContent),
         validFrom: cleanEffectiveAt,
         retiredAt: null,
-        isCurrent: !isFutureEffective,
+        isCurrent: true,
         supersededBy: null,
         _dynamicSupersede: true,
     };

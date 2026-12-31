@@ -575,18 +575,43 @@ function matchesLogicalId(selectedIds, targetId) {
     if (!targetId) return false;
     const cleanTarget = String(targetId).trim();
     if (selectedIds.has(cleanTarget)) return true;
+    const targetIsFileQualified = /^file:/i.test(cleanTarget);
     const lowerTarget = cleanTarget.toLowerCase();
     const targetQualified = /^[a-z_]+:/i.test(cleanTarget);
     const bareTarget = cleanTarget.replace(/^[a-z_]+:/i, '').toLowerCase();
+    const caseFoldMatches = [];
     const bareMatches = [];
     for (const sid of selectedIds) {
+        const sidIsFileQualified = /^file:/i.test(sid);
+        if (targetIsFileQualified || sidIsFileQualified) {
+            if (targetIsFileQualified && sidIsFileQualified) {
+                // Qualified file: IDs are case-sensitive (e.g. file:src/Auth.ts !== file:src/auth.ts).
+                continue;
+            }
+            if (targetIsFileQualified) {
+                if (!/^[a-z_]+:/i.test(sid) && sid === cleanTarget.replace(/^file:/i, '')) {
+                    bareMatches.push(sid);
+                }
+                continue;
+            }
+            if (!targetQualified && sid.replace(/^file:/i, '') === cleanTarget) {
+                bareMatches.push(sid);
+            }
+            continue;
+        }
         const lowerSid = sid.toLowerCase();
-        if (lowerSid === lowerTarget) return true;
+        if (lowerSid === lowerTarget) {
+            caseFoldMatches.push(sid);
+            continue;
+        }
         const sidQualified = /^[a-z_]+:/i.test(sid);
         if (targetQualified && sidQualified) continue;
         if (sid.replace(/^[a-z_]+:/i, '').toLowerCase() === bareTarget) {
             bareMatches.push(sid);
         }
+    }
+    if (caseFoldMatches.length > 0) {
+        return caseFoldMatches.length === 1;
     }
     return bareMatches.length === 1;
 }
@@ -784,9 +809,13 @@ function summarizeBenchmarkArm(armId, label, evaluations, scenarios, fullStuffin
     const temporalPoisoningPct = Number(((poisonedCount / Math.max(1, poisonDenom.length)) * 100).toFixed(1));
 
     const trappedCount = trapScenarios.filter((e) => e.trappedHallucination).length;
+    const hasExplicitTrapOutcome = trapScenarios.some((e) => typeof e.hydraBlockedTrap === 'boolean');
+    const blockedTrapCount = hasExplicitTrapOutcome
+        ? trapScenarios.filter((e) => e.hydraBlockedTrap === true && !e.error).length
+        : trapScenarios.filter((e) => !e.error && !e.trappedHallucination).length;
     const hallucinationTrapBlockPct =
         trapScenarios.length > 0
-            ? Number((((trapScenarios.length - trappedCount) / trapScenarios.length) * 100).toFixed(1))
+            ? Number(((blockedTrapCount / trapScenarios.length) * 100).toFixed(1))
             : 100;
     const trappedHallucinationPct =
         trapScenarios.length > 0 ? Number(((trappedCount / trapScenarios.length) * 100).toFixed(1)) : 0;
@@ -920,14 +949,21 @@ export async function runBenchmarkSuite({
             error: hydraError,
         });
 
-        fullEvals.push(fullArm);
-        vectorEvals.push(vectorArm);
-        hydraEvals.push(hydraArm);
-
         const expectAns =
             scenario.expectAnswerable !== undefined
                 ? Boolean(scenario.expectAnswerable)
                 : scenario.category !== 'ungrounded_trap';
+
+        const hydraBlockedTrap =
+            !expectAns &&
+            !hydraError &&
+            hydraData.answerability?.answerable === false &&
+            !hydraArm.trappedHallucination;
+        hydraArm.hydraBlockedTrap = hydraBlockedTrap;
+
+        fullEvals.push(fullArm);
+        vectorEvals.push(vectorArm);
+        hydraEvals.push(hydraArm);
 
         scenarioResults.push({
             id: scenario.id,
@@ -943,11 +979,7 @@ export async function runBenchmarkSuite({
             hydraPoisoned: hydraArm.poisoned,
             vectorTokens: vectorArm.tokenCount,
             hydraTokens: hydraArm.tokenCount,
-            hydraBlockedTrap:
-                !expectAns &&
-                !hydraError &&
-                hydraData.answerability?.answerable === false &&
-                !hydraArm.trappedHallucination,
+            hydraBlockedTrap,
             requiredNodeIds: scenario.requiredNodeIds || [],
             forbiddenPoisonNodeIds: scenario.forbiddenPoisonNodeIds || [],
             explanation: scenario.explanation || '',

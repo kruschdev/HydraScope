@@ -672,23 +672,32 @@ export async function runAgentContextContinualEval({
         toolVectors = getFallbackToolVectors();
     }
 
+    const toolVectorsBackend = embeddingBackend.startsWith('ollama-') ? 'ollama' : 'deterministic';
+
     async function embedPrompt(prompt) {
         if (embeddingBackend.startsWith('ollama-')) {
             const activeCache = CONTINUAL_EMBED_CACHE.get(cacheKey);
             if (activeCache?.promptCache?.has(prompt)) {
-                return activeCache.promptCache.get(prompt);
+                const cached = activeCache.promptCache.get(prompt);
+                if (cached && Array.isArray(cached.vector)) {
+                    return cached;
+                }
+                if (Array.isArray(cached) && cached.length === toolVectors[0].length) {
+                    return { vector: cached, backend: 'ollama' };
+                }
             }
             try {
                 const res = await embedBatch([prompt], { host: ollamaHost, model, timeoutMs: 2000 });
                 if (Array.isArray(res) && Array.isArray(res[0]) && res[0].length === toolVectors[0].length) {
-                    activeCache?.promptCache?.set(prompt, res[0]);
-                    return res[0];
+                    const entry = { vector: res[0], backend: 'ollama' };
+                    activeCache?.promptCache?.set(prompt, entry);
+                    return entry;
                 }
             } catch {
                 // Fallback only if transient failure
             }
         }
-        return buildHashedLexicalVector(prompt, 256);
+        return { vector: buildHashedLexicalVector(prompt, 256), backend: 'deterministic' };
     }
 
     // 2. Build embedded Skill -> McpTool -> REQUIRES_POST_CHECK & SUPERSEDES graph and seed into isolated HydraDB namespace
@@ -800,9 +809,10 @@ export async function runAgentContextContinualEval({
     const perTaskVector = [];
 
     for (const task of continualTasks) {
-        const qVec = await embedPrompt(task.prompt);
+        const { vector: qVec, backend: qBackend } = await embedPrompt(task.prompt);
+        const backendMismatch = qBackend !== toolVectorsBackend;
         const dimMismatch = qVec.length !== toolVectors[0].length;
-        const activeToolVectors = dimMismatch ? getFallbackToolVectors() : toolVectors;
+        const activeToolVectors = backendMismatch || dimMismatch ? getFallbackToolVectors() : toolVectors;
         const scored = tools
             .map((t, idx) => ({
                 tool: t,

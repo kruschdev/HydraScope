@@ -349,3 +349,101 @@ test('4. R01 regressions: immutable fact cloning, out-of-order rejection, namesp
     assert.ok(queries.some((q) => q.cypher.includes('DELETE r') && q.cypher.includes('RENDERS_LIVE')));
     assert.ok(queries.some((q) => q.cypher.includes('namespace: $ns') && q.params.ns === 'metrics-r01'));
 });
+
+test('5. R02 regressions: symmetric prefix ledger lookup, consistent ISO timestamp intervals, compute(v) alias view, failed obsolete edge deletion', async () => {
+    // #3: Switching metric:hits <-> hits preserves history, emits :SUPERSEDES + obsoleteEdges, rejects out-of-order updates
+    const a1 = compileMetricPropagationGraph({
+        namespace: 'sym-r02',
+        recordedAt: '2026-11-10T10:00:00Z',
+        baseMetrics: { 'metric:hits': 10 }
+    });
+    assert.equal(a1.ok, true);
+    const a2OutOfOrder = compileMetricPropagationGraph({
+        namespace: 'sym-r02',
+        recordedAt: '2026-11-09T10:00:00Z',
+        previousLedger: a1.data.ledger,
+        baseMetrics: { hits: 20 }
+    });
+    assert.equal(a2OutOfOrder.ok, false);
+    assert.equal(a2OutOfOrder.error.code, 'OUT_OF_ORDER_METRIC_UPDATE');
+    const a2 = compileMetricPropagationGraph({
+        namespace: 'sym-r02',
+        recordedAt: '2026-11-11T10:00:00Z',
+        previousLedger: a1.data.ledger,
+        baseMetrics: { hits: 20 }
+    });
+    assert.equal(a2.ok, true);
+    assert.ok(a2.data.edges.some((e) => e.type === 'SUPERSEDES'));
+    assert.ok(a2.data.obsoleteEdges.some((e) => e.type === 'CURRENT_FACT'));
+
+    // Reverse direction: hits -> metric:hits
+    const b2 = compileMetricPropagationGraph({
+        namespace: 'sym-r02',
+        recordedAt: '2026-11-12T10:00:00Z',
+        previousLedger: a2.data.ledger,
+        baseMetrics: { 'metric:hits': 30 }
+    });
+    assert.equal(b2.ok, true);
+    assert.equal(b2.data.ledger['metric:hits'].length, 3);
+    assert.equal(resolveMetricAsOf(b2.data.ledger, 'hits', '2026-11-10T12:00:00Z').value, 10);
+
+    // #4: Consistent ISO normalization avoids inverted [recordedAt, retiredAt) for YYYY-MM-DD vs datetime
+    const dt1 = compileMetricPropagationGraph({
+        recordedAt: '2026-11-10T12:00:00Z',
+        baseMetrics: { lat: 100 }
+    });
+    const dt2 = compileMetricPropagationGraph({
+        recordedAt: '2026-11-10',
+        previousLedger: dt1.data.ledger,
+        baseMetrics: { lat: 200 }
+    });
+    assert.equal(dt2.ok, true);
+    assert.equal(resolveMetricAsOf(dt2.data.ledger, 'lat', '2026-11-10T15:00:00Z').found, true);
+    assert.equal(resolveMetricAsOf(dt2.data.ledger, 'lat', '2026-11-10T15:00:00Z').value, 100);
+    assert.equal(resolveMetricAsOf(dt2.data.ledger, 'lat', '2026-11-10').value, 200);
+
+    // #5: Derived compute(v) exposes canonKey and metric:<canonKey> aliases without polluting resolvedValues
+    const aliased = compileMetricPropagationGraph({
+        baseMetrics: { 'metric:hits': 7, misses: 3 },
+        derivedDefinitions: [
+            {
+                key: 'total_events',
+                dependsOn: ['hits', 'metric:misses'],
+                compute: (v) => Number(v.hits) + Number(v['metric:misses'])
+            }
+        ]
+    });
+    assert.equal(aliased.ok, true);
+    assert.equal(aliased.data.resolvedValues.total_events, 10);
+    assert.equal(Object.hasOwn(aliased.data.resolvedValues, 'hits'), false);
+    assert.equal(Object.hasOwn(aliased.data.resolvedValues, 'metric:misses'), false);
+
+    // #6: Failed obsolete edge deletion returns liveSynced: false, mode: 'hydradb_partial_failure', failedOps
+    const failDelClient = {
+        async syncGraphSnapshot(payload) {
+            return {
+                ok: true,
+                data: {
+                    liveSynced: true,
+                    mode: 'hydradb_opencypher_live',
+                    nodesWritten: payload.nodes.length,
+                    edgesWritten: payload.edges.length
+                }
+            };
+        },
+        async queryCypher(cypher) {
+            if (cypher.includes('DELETE r')) {
+                return { ok: false, error: { code: 'HYDRADB_QUERY_ERROR', message: 'delete failed' } };
+            }
+            return { ok: true, data: { records: [] } };
+        }
+    };
+    const partialRes = await syncMetricGraphToHydra(b2.data, failDelClient);
+    assert.equal(partialRes.ok, true);
+    assert.equal(partialRes.data.liveSynced, false);
+    assert.equal(partialRes.data.mode, 'hydradb_partial_failure');
+    assert.equal(partialRes.data.failedOps, 1);
+    assert.equal(partialRes.data.obsoleteEdgesRemoved, 0);
+    assert.equal(partialRes.data.obsoleteEdgeFailures.length, 1);
+    assert.equal(partialRes.data.errorCode, 'HYDRADB_QUERY_ERROR');
+});

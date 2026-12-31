@@ -189,4 +189,45 @@ describe('HydraScope SelfGraph PPR & Bi-Temporal Adapter', () => {
         });
         assert.equal(toolRule.ok, true);
     });
+
+    it('R02 regression: maps kind rule and rule: prefix to AdrRule', async () => {
+        const { mapNodeKindToSelfGraphType, toSelfGraphEntityId } =
+            await import('../src/connectors/selfgraph-store.js');
+
+        assert.equal(mapNodeKindToSelfGraphType('rule'), 'AdrRule');
+        assert.equal(mapNodeKindToSelfGraphType('RULE'), 'AdrRule');
+
+        const adapter = await createHydraScopeSelfGraphAdapter({
+            backend: 'kuzu',
+            kuzuPath: path.join(tmpDir, 'r02-rule-mapping.kuzu'),
+            namespace: 'hs_r02'
+        });
+        cleanups.push(() => adapter.close());
+
+        const syncRes = await adapter.syncHydraScopeGraph({
+            nodes: [
+                { id: 'rule:no-raw-sql', kind: 'rule', title: 'No Raw SQL Rule', tokens: 20 },
+                { id: 'file:src/db.js', kind: 'symbol', title: 'DB Module', tokens: 15 }
+            ],
+            edges: [
+                { from: 'rule:no-raw-sql', to: 'file:src/db.js', type: 'GOVERNS' }
+            ]
+        });
+        assert.equal(syncRes.ok, true);
+        assert.equal(syncRes.data.warningCount, 0);
+
+        // Also verify un-synced rule: prefix infers AdrRule in recordActiveRule
+        const activeRuleRes = await adapter.recordActiveRule({
+            targetLogicalId: 'file:src/db.js',
+            decisionLogicalId: 'rule:modern-guard',
+            title: 'Modern Guard Rule',
+            effectiveAt: '2026-12-01T00:00:00Z'
+        });
+        assert.equal(activeRuleRes.ok, true);
+        assert.equal(activeRuleRes.data.warnings.length, 0);
+        const modernEntity = activeRuleRes.data.entities.find((e) => e.id.startsWith('adrrule:modern-guard-'));
+        assert.ok(modernEntity);
+        assert.equal(modernEntity.type, 'AdrRule');
+        assert.ok(toSelfGraphEntityId('rule:modern-guard', mapNodeKindToSelfGraphType('rule')).startsWith('adrrule:'));
+    });
 });
