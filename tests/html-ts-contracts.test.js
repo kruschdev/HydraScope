@@ -258,3 +258,437 @@ test('P1-3: create preserves empty data-* values and >256-char values up to 4096
     assert.ok(c.creates.includes('data-huge'));
     assert.ok(!c.creates.includes('data-huge=' + hugeVal));
 });
+
+test('R01 html-ts-contracts regressions: scoped iframe/payload aliases, template ${} DOM, regex prefix, querySelectorAll & comma selectors', () => {
+    // 1. Function-local iframe aliases do not overwrite each other.
+    const cFrames = scan(`
+        function a() {
+            const f = document.getElementById('one');
+            f.contentWindow.postMessage({ cmd: 'goOne' }, '*');
+        }
+        function b() {
+            const f = document.getElementById('two');
+            f.contentWindow.postMessage({ cmd: 'goTwo' }, '*');
+        }
+    `);
+    assert.deepEqual(cFrames.targetedSends, [
+        { cmd: 'goOne', iframeId: 'one' },
+        { cmd: 'goTwo', iframeId: 'two' },
+    ]);
+
+    // 2. Payload aliases stay lexically scoped and honor parameter shadowing.
+    const cPayload = scan(`
+        function a() {
+            const data = window.__EXAMPLE_DATA__;
+            return data.realKey;
+        }
+        function b(data) {
+            return data.elsewhere;
+        }
+    `);
+    const readKeys = cPayload.reads.map((r) => r.container + '.' + r.key);
+    assert.ok(readKeys.includes('__EXAMPLE_DATA__.realKey'));
+    assert.ok(!readKeys.includes('__EXAMPLE_DATA__.elsewhere'));
+
+    // 3. innerHTML scans nested template literals inside ${...} interpolations.
+    const cTpl = scan('el.innerHTML = `<ul>${items.map(x => `<li id="row-item">${x}</li>`).join("")}</ul>`;');
+    assert.ok(cTpl.creates.includes('#row-item'));
+
+    // 4. Expanded regex prefix heuristic keeps quote-bearing regexes from swallowing DOM bindings.
+    const cRegex = scan(`
+        const rx = cond ? /"/ : /'/;
+        const r2 = typeof /"/;
+        const r3 = a + /'/;
+        document.getElementById('after-regex')!.focus();
+    `);
+    assert.deepEqual(cRegex.bindings.map((b) => b.name), ['#after-regex']);
+
+    // 5. querySelectorAll and comma-separated selectors are not hard required.
+    const cSel = scan(`
+        document.querySelectorAll('#list-item').forEach(() => {});
+        document.querySelector('#ok, #missing')!.focus();
+        document.querySelector('#solo')!.focus();
+    `);
+    assert.equal(cSel.bindings.find((b) => b.name === '#list-item')?.required, false);
+    assert.equal(cSel.bindings.find((b) => b.name === '#ok')?.required, false);
+    assert.equal(cSel.bindings.find((b) => b.name === '#missing')?.required, false);
+    assert.equal(cSel.bindings.find((b) => b.name === '#solo')?.required, true);
+});
+
+test('R02 html-ts-contracts regressions: param binding depths, generic fn, return-typed arrow, concise arrow ASI, nested generic DOM call', () => {
+    // #19: Destructured rename, typed params, generic function declarations, and return-typed arrows shadow outer payload aliases.
+    const cParams = scan(`
+        const data = window.__TEST_DATA__;
+        function f1(x: { a: string }, { raw: data }: { raw: number }) {
+            return data.shadowedByRename;
+        }
+        function f2<T>(data: T) {
+            return data.shadowedByGenericFn;
+        }
+        const f3 = (data: HTMLElement): void => {
+            console.log(data.shadowedByReturnTypedArrow);
+        };
+        console.log(data.realOuter);
+    `);
+    const keys19 = cParams.reads.map((r) => `${r.container}.${r.key}`);
+    assert.ok(keys19.includes('__TEST_DATA__.realOuter'));
+    assert.ok(!keys19.includes('__TEST_DATA__.shadowedByRename'));
+    assert.ok(!keys19.includes('__TEST_DATA__.shadowedByGenericFn'));
+    assert.ok(!keys19.includes('__TEST_DATA__.shadowedByReturnTypedArrow'));
+
+    // #20: Concise arrow scope stops at ASI newline boundary.
+    const cAsi = scan(`
+        const data = window.__TEST_DATA__;
+        const f = data => data.key
+        console.log(data.row)
+    `);
+    const keys20 = cAsi.reads.map((r) => `${r.container}.${r.key}`);
+    assert.ok(keys20.includes('__TEST_DATA__.row'));
+    assert.ok(!keys20.includes('__TEST_DATA__.key'));
+
+    // #21: Nested generic DOM call with combined >> / >>> closing tokens.
+    const cGen = scan(`
+        document.querySelector<Box<Item>>('#missing')!.focus();
+        document.querySelector<A<B<C>>>('#deep-missing')!.focus();
+    `);
+    assert.deepEqual(
+        cGen.bindings.map((b) => ({ name: b.name, required: b.required })),
+        [
+            { name: '#missing', required: true },
+            { name: '#deep-missing', required: true },
+        ]
+    );
+});
+
+test('R03 html-ts-contracts regressions: ternary arrow colon, generic fn object return type, multiline concise arrow continuations', () => {
+    // #14: Conditional-expression colon must not be mistaken for a return-typed arrow parameter list.
+    const cTernary = scan(`
+        const data = window.__TEST_DATA__;
+        const f = enabled ? makeFn() : data => data.local;
+        console.log(data.outer);
+    `);
+    const keys14 = cTernary.reads.map((r) => `${r.container}.${r.key}`);
+    assert.ok(keys14.includes('__TEST_DATA__.outer'));
+    assert.ok(!keys14.includes('__TEST_DATA__.local'));
+
+    // #15: Generic function with object-literal return type must bind parameter scope to body `{`, not return type `{`.
+    const cObjRet = scan(`
+        const data = window.__TEST_DATA__;
+        function f<T extends { name: string }>(data: T): { name: string } {
+            return { name: data.name };
+        }
+        console.log(data.outerRead);
+    `);
+    const keys15 = cObjRet.reads.map((r) => `${r.container}.${r.key}`);
+    assert.ok(keys15.includes('__TEST_DATA__.outerRead'));
+    assert.ok(!keys15.includes('__TEST_DATA__.name'));
+
+    // #16: Multiline concise arrow continuations across division `/` and prefix `await`.
+    const cMulti = scan(`
+        const data = window.__TEST_DATA__;
+        const ratio = data => data.value /
+            data.total;
+        const load = async data => await
+            data.load();
+        console.log(data.afterArrows);
+    `);
+    const keys16 = cMulti.reads.map((r) => `${r.container}.${r.key}`);
+    assert.ok(keys16.includes('__TEST_DATA__.afterArrows'));
+    assert.ok(!keys16.includes('__TEST_DATA__.value'));
+    assert.ok(!keys16.includes('__TEST_DATA__.total'));
+    assert.ok(!keys16.includes('__TEST_DATA__.load'));
+});
+
+test('R04 html-ts-contracts regressions: return-type brace boundary, ternary paren branch, export default typed arrow', () => {
+    // #9: Standalone `[...]` or `{...}` after a typed function body must NOT cause the body `{` to be skipped.
+    const cAfterArr = scan(`
+        const data = window.__TEST_DATA__;
+        function f(data: any): string {
+            return data.local;
+        }
+        [1, 2].forEach(() => console.log(data.afterArray));
+    `);
+    const keysArr = cAfterArr.reads.map((r) => `${r.container}.${r.key}`);
+    assert.ok(keysArr.includes('__TEST_DATA__.afterArray'));
+    assert.ok(!keysArr.includes('__TEST_DATA__.local'));
+
+    const cAfterBlock = scan(`
+        const data = window.__TEST_DATA__;
+        function f(data: any): string {
+            return data.local;
+        }
+        {
+            console.log(data.afterBlock);
+        }
+    `);
+    const keysBlock = cAfterBlock.reads.map((r) => `${r.container}.${r.key}`);
+    assert.ok(keysBlock.includes('__TEST_DATA__.afterBlock'));
+    assert.ok(!keysBlock.includes('__TEST_DATA__.local'));
+
+    // #10: Ternary parenthesized branches must not misbind as arrow params; unambiguous typed arrow in true branch still binds.
+    for (const expr of [
+        'enabled ? (a) : data => data.local',
+        'enabled ? (a + b) : data => data.local',
+        'enabled ? (x => x.id) : data => data.local',
+    ]) {
+        const c = scan(`
+            const data = window.__TEST_DATA__;
+            const f = ${expr};
+            console.log(data.outer);
+        `);
+        const keys = c.reads.map((r) => `${r.container}.${r.key}`);
+        assert.ok(keys.includes('__TEST_DATA__.outer'), `outer read missing for: ${expr}`);
+        assert.ok(!keys.includes('__TEST_DATA__.local'), `data.local leaked for: ${expr}`);
+        assert.ok(!keys.includes('__TEST_DATA__.id'), `x.id leaked for: ${expr}`);
+    }
+
+    const cTypedTrueBranch = scan(`
+        const data = window.__TEST_DATA__;
+        const f = enabled ? (data: Payload): string => data.typedLocal : fallback;
+        console.log(data.outerAfterTernary);
+    `);
+    const keysTrue = cTypedTrueBranch.reads.map((r) => `${r.container}.${r.key}`);
+    assert.ok(keysTrue.includes('__TEST_DATA__.outerAfterTernary'));
+    assert.ok(!keysTrue.includes('__TEST_DATA__.typedLocal'));
+
+    // #11: Default-exported typed arrows keep parameter shadowing.
+    const cExportDefault = scan(`
+        const data = window.__TEST_DATA__;
+        export default (data: Payload): string => data.local;
+        console.log(data.outer);
+    `);
+    const keysDefault = cExportDefault.reads.map((r) => `${r.container}.${r.key}`);
+    assert.ok(keysDefault.includes('__TEST_DATA__.outer'));
+    assert.ok(!keysDefault.includes('__TEST_DATA__.local'));
+
+    const cExportDefaultObj = scan(`
+        const data = window.__TEST_DATA__;
+        export default (data: Payload): { id: string } => data.localObj;
+        console.log(data.outerObj);
+    `);
+    const keysDefaultObj = cExportDefaultObj.reads.map((r) => `${r.container}.${r.key}`);
+    assert.ok(keysDefaultObj.includes('__TEST_DATA__.outerObj'));
+    assert.ok(!keysDefaultObj.includes('__TEST_DATA__.localObj'));
+});
+
+test('R05 html-ts-contracts regressions: object type predicates, generic ternary params, assignment vs param ternary disambiguation', () => {
+    // #5: Object type predicates (`is { ... }`, `asserts ... is { ... }`) skip the predicate object as part of return type.
+    for (const src of [
+        `
+        const data = window.__TEST_DATA__;
+        function isRow(data: any): data is { id: string } {
+            return typeof data.id === 'string';
+        }
+        console.log(data.outer);
+        `,
+        `
+        const data = window.__TEST_DATA__;
+        function assertRow(data: any): asserts data is { id: string } {
+            if (!data?.id) throw new Error('invalid');
+        }
+        console.log(data.outer);
+        `,
+        `
+        const data = window.__TEST_DATA__;
+        const isRowArrow = (data: any): data is { id: string } => typeof data.id === 'string';
+        console.log(data.outer);
+        `,
+    ]) {
+        const c = scan(src);
+        const keys = c.reads.map((r) => `${r.container}.${r.key}`);
+        assert.ok(keys.includes('__TEST_DATA__.outer'), `outer missing in: ${src}`);
+        assert.ok(!keys.includes('__TEST_DATA__.id'), `predicate param leaked in: ${src}`);
+    }
+
+    // #6: Generic commas inside typed ternary arrow parameter annotations preserve shadowing.
+    for (const expr of [
+        'enabled ? (data: Record<string, string>): string => data.local : fallback',
+        'ok ? (data: Map<string, number>): void => data.local : fallback',
+    ]) {
+        const c = scan(`
+            const data = window.__TEST_DATA__;
+            const f = ${expr};
+            console.log(data.outer);
+        `);
+        const keys = c.reads.map((r) => `${r.container}.${r.key}`);
+        assert.ok(keys.includes('__TEST_DATA__.outer'), `outer missing for: ${expr}`);
+        assert.ok(!keys.includes('__TEST_DATA__.local'), `generic ternary param leaked for: ${expr}`);
+    }
+
+    // #7: Ternary assignment vs parenthesized param list disambiguation.
+    for (const expr of [
+        'enabled ? (cached = pick()) : data => data.local',
+        'ok ? ({a: 1} = x) : data => data.local',
+        'enabled ? (data): string => data.local : fallback',
+        'ok ? (data = 1): string => data.local : other',
+    ]) {
+        const c = scan(`
+            const data = window.__TEST_DATA__;
+            const f = ${expr};
+            console.log(data.outer);
+        `);
+        const keys = c.reads.map((r) => `${r.container}.${r.key}`);
+        assert.ok(keys.includes('__TEST_DATA__.outer'), `outer missing for: ${expr}`);
+        assert.ok(!keys.includes('__TEST_DATA__.local'), `data.local leaked for: ${expr}`);
+    }
+
+    // Assignment consequent must NOT shadow `a` inside the alternate arrow body.
+    const cAssign = scan(`
+        const data = window.__TEST_DATA__;
+        const a = window.__A_DATA__;
+        const f = ok ? (a = fallback) : data => { console.log(a.realRead); return data.local; };
+        console.log(data.outer);
+    `);
+    const keysAssign = cAssign.reads.map((r) => `${r.container}.${r.key}`);
+    assert.ok(keysAssign.includes('__A_DATA__.realRead'), `expected __A_DATA__.realRead, got ${JSON.stringify(keysAssign)}`);
+    assert.ok(keysAssign.includes('__TEST_DATA__.outer'));
+    assert.ok(!keysAssign.includes('__TEST_DATA__.local'));
+
+    // Alternate branch after a ternary parenthesized arrow must NOT be shadowed by the true-branch param.
+    const cAlt = scan(`
+        const data = window.__TEST_DATA__;
+        const f = enabled ? (data): string => data.local : data.outer;
+    `);
+    const keysAlt = cAlt.reads.map((r) => `${r.container}.${r.key}`);
+    assert.ok(keysAlt.includes('__TEST_DATA__.outer'), `expected __TEST_DATA__.outer, got ${JSON.stringify(keysAlt)}`);
+    assert.ok(!keysAlt.includes('__TEST_DATA__.local'), `data.local leaked, got ${JSON.stringify(keysAlt)}`);
+});
+
+test('R06 html-ts-contracts regressions: multiline as/satisfies, async ternary clamp, qualified .is, destructured generics, nested ternaries & arrows', () => {
+    // Carbon #1: Multiline `as` / `satisfies` inside ternary arrow body preserves shadowing of `(data = 1): T => ... : ...`.
+    for (const expr of [
+        'ok ? (data = 1): string => data.local\n  as string : data.outer',
+        'ok ? (data = 1): string => data.local\n  satisfies string : data.outer',
+        'ok ? (data = 1): string => data.local as\n  string : data.outer',
+        'ok ? (data): string => data.local\n  as string : data.outer',
+    ]) {
+        const c = scan(`
+            const data = window.__TEST_DATA__;
+            const f = ${expr};
+        `);
+        const keys = c.reads.map((r) => `${r.container}.${r.key}`);
+        assert.ok(keys.includes('__TEST_DATA__.outer'), `outer missing for: ${expr}`);
+        assert.ok(!keys.includes('__TEST_DATA__.local'), `local leaked for: ${expr}, got ${JSON.stringify(keys)}`);
+    }
+
+    // Carbon #2: `async` ternary arrow clamps arrowEnd before alternate branch.
+    for (const expr of [
+        'ok ? async (data: Map<string, string>): Promise<void> => data.local : data.outer',
+        'ok ? async (data = 1): Promise<void> => data.local : data.outer',
+        'ok ? async (data = 1) => data.local : data.outer',
+    ]) {
+        const c = scan(`
+            const data = window.__TEST_DATA__;
+            const f = ${expr};
+        `);
+        const keys = c.reads.map((r) => `${r.container}.${r.key}`);
+        assert.ok(keys.includes('__TEST_DATA__.outer'), `outer missing for: ${expr}`);
+        assert.ok(!keys.includes('__TEST_DATA__.local'), `local leaked for: ${expr}, got ${JSON.stringify(keys)}`);
+    }
+
+    // Astra #4: Qualified `.is` / `?.is` return types (and type named `is`) do NOT consume function body `{`.
+    for (const src of [
+        `
+        const data = window.__TEST_DATA__;
+        function copy(data: any): typeof schema.is {
+            return data.local;
+        }
+        console.log(data.outer);
+        `,
+        `
+        const data = window.__TEST_DATA__;
+        function copy(data: any): typeof schema?.is {
+            return data.local;
+        }
+        console.log(data.outer);
+        `,
+        `
+        const data = window.__TEST_DATA__;
+        function copy(data: any): is {
+            return data.local;
+        }
+        console.log(data.outer);
+        `,
+    ]) {
+        const c = scan(src);
+        const keys = c.reads.map((r) => `${r.container}.${r.key}`);
+        assert.ok(keys.includes('__TEST_DATA__.outer'), `outer missing for: ${src}`);
+        assert.ok(!keys.includes('__TEST_DATA__.local'), `local leaked for: ${src}`);
+    }
+
+    // Real predicate and asserts predicate still skip predicate object `{ id: string }`.
+    for (const src of [
+        `
+        const data = window.__TEST_DATA__;
+        function isRow(data: any): data is { id: string } {
+            return typeof data.id === 'string';
+        }
+        console.log(data.outer);
+        `,
+        `
+        const data = window.__TEST_DATA__;
+        function assertRow(data: any): asserts data is { id: string } {
+            return data.id;
+        }
+        console.log(data.outer);
+        `,
+    ]) {
+        const c = scan(src);
+        const keys = c.reads.map((r) => `${r.container}.${r.key}`);
+        assert.ok(keys.includes('__TEST_DATA__.outer'), `outer missing for: ${src}`);
+        assert.ok(!keys.includes('__TEST_DATA__.id'), `predicate param leaked for: ${src}`);
+    }
+
+    // Astra #5: Destructured generic annotations (and generic defaults) must NOT register phantom parameters.
+    for (const expr of [
+        'ok ? ({ x }: Record<string, typeof data>): string => data.real : fallback',
+        'ok ? ([x]: Record<string, typeof data>): string => data.real : fallback',
+        'ok ? ({ x = 1 }: Record<string, typeof data> = make<A, typeof data>()): string => data.real : fallback',
+    ]) {
+        const c = scan(`
+            const data = window.__TEST_DATA__;
+            const f = ${expr};
+        `);
+        const keys = c.reads.map((r) => `${r.container}.${r.key}`);
+        assert.ok(keys.includes('__TEST_DATA__.real'), `expected __TEST_DATA__.real for: ${expr}, got ${JSON.stringify(keys)}`);
+    }
+
+    // Astra #6: Enclosing ternary colon must NOT validate an invalid or unbalanced inner param list.
+    for (const expr of [
+        'on ? a ? (cached + 1) : data => data.local : other',
+        'on ? a ? (cached = pick()) : data => data.local : other',
+    ]) {
+        const c = scan(`
+            const data = window.__TEST_DATA__;
+            const f = ${expr};
+            console.log(data.outer);
+        `);
+        const keys = c.reads.map((r) => `${r.container}.${r.key}`);
+        assert.ok(keys.includes('__TEST_DATA__.outer'), `outer missing for: ${expr}`);
+        assert.ok(!keys.includes('__TEST_DATA__.local'), `data.local leaked for: ${expr}, got ${JSON.stringify(keys)}`);
+    }
+    const cNestedValid = scan(`
+        const data = window.__TEST_DATA__;
+        const f = on ? a ? (data = 1): string => data.local : data.outer : fallback;
+    `);
+    const keysNestedValid = cNestedValid.reads.map((r) => `${r.container}.${r.key}`);
+    assert.ok(keysNestedValid.includes('__TEST_DATA__.outer'), `expected __TEST_DATA__.outer, got ${JSON.stringify(keysNestedValid)}`);
+    assert.ok(!keysNestedValid.includes('__TEST_DATA__.local'), `data.local leaked, got ${JSON.stringify(keysNestedValid)}`);
+
+    // Astra #7: Nested arrow return annotation must NOT prematurely end outer ternary arrow shadowing.
+    for (const expr of [
+        'ok ? (data: Row) => (row: Row): string => data.local : data.outer',
+        'ok ? (data: Row) => (row: Row): { id: string } => data.local : data.outer',
+        'ok ? (data: Row) => (row: Row): string => { return data.local; } : data.outer',
+        'ok ? (data: Row) => flag ? (a) : b => b.local : data.outer',
+        'ok ? (data: Row) => flag ? (row: Row): string => data.local : data.alt : data.outer',
+    ]) {
+        const c = scan(`
+            const data = window.__TEST_DATA__;
+            const f = ${expr};
+        `);
+        const keys = c.reads.map((r) => `${r.container}.${r.key}`);
+        assert.ok(keys.includes('__TEST_DATA__.outer'), `outer missing for: ${expr}, got ${JSON.stringify(keys)}`);
+        assert.ok(!keys.includes('__TEST_DATA__.local'), `local leaked for: ${expr}, got ${JSON.stringify(keys)}`);
+    }
+});

@@ -161,10 +161,34 @@ function objectKeys(bytes, start, consumeTrailingSpace = true) {
 }
 
 
+const HTML_NAMED_ENTITIES = Object.freeze({
+    amp: '&',
+    lt: '<',
+    gt: '>',
+    quot: '"',
+    apos: "'",
+    nbsp: '\u00a0',
+});
+
+function decodeHtmlEntities(value) {
+    if (typeof value !== 'string' || !value.includes('&')) return value;
+    return value.replace(/&(#[xX][0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (full, ent) => {
+        if (ent[0] === '#') {
+            const isHex = ent[1] === 'x' || ent[1] === 'X';
+            const code = Number.parseInt(ent.slice(isHex ? 2 : 1), isHex ? 16 : 10);
+            if (Number.isInteger(code) && code >= 0 && code <= 0x10ffff) {
+                return String.fromCodePoint(code);
+            }
+            return full;
+        }
+        return Object.hasOwn(HTML_NAMED_ENTITIES, ent) ? HTML_NAMED_ENTITIES[ent] : full;
+    });
+}
+
 function attrs(raw) {
     const result = Object.create(null);
     for (const m of raw.matchAll(/([:\w-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)) {
-        result[m[1].toLowerCase()] = m[2] ?? m[3] ?? m[4] ?? '';
+        result[m[1].toLowerCase()] = decodeHtmlEntities(m[2] ?? m[3] ?? m[4] ?? '');
     }
     return result;
 }
@@ -182,7 +206,40 @@ function dataSelectors(value) {
 }
 function cssSelectors(text) {
     const clean = text.replace(/\/\*[\s\S]*?\*\//g, '');
-    return [...dataSelectors(clean), ...[...clean.matchAll(/([#.][\w-]+)(?=[^{};]*\{)/g)].map(m => m[1])];
+    const out = dataSelectors(clean);
+    let preludeStart = 0;
+    for (let i = 0; i < clean.length; i++) {
+        const ch = clean[i];
+        if (ch === '{') {
+            const prelude = clean.slice(preludeStart, i).trim();
+            if (prelude && !prelude.startsWith('@')) {
+                for (const m of prelude.matchAll(/([#.][\w-]+)/g)) {
+                    out.push(m[1]);
+                }
+            }
+            preludeStart = i + 1;
+        } else if (ch === '}' || ch === ';') {
+            preludeStart = i + 1;
+        }
+    }
+    return out;
+}
+
+function lowerBound(arr, target) {
+    let lo = 0;
+    let hi = arr.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (arr[mid] < target) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+function reverseStr(s) {
+    let out = '';
+    for (let i = s.length - 1; i >= 0; i--) out += s[i];
+    return out;
 }
 
 function addAttrValue(map, attr, val) {
@@ -196,12 +253,71 @@ function addAttrValue(map, attr, val) {
 
 function indexLiveAttrValues(names) {
     const byAttr = new Map();
+    const seenByAttr = new Map();
     for (const name of names) {
         if (!name.startsWith('data-')) continue;
         const eq = name.indexOf('=');
-        if (eq > 0) addAttrValue(byAttr, name.slice(0, eq), name.slice(eq + 1));
+        if (eq <= 0) continue;
+        const attr = name.slice(0, eq);
+        const val = name.slice(eq + 1);
+        let seen = seenByAttr.get(attr);
+        if (!seen) {
+            seen = new Set();
+            seenByAttr.set(attr, seen);
+        }
+        if (seen.has(val)) continue;
+        seen.add(val);
+        addAttrValue(byAttr, attr, val);
     }
-    return byAttr;
+    const metaByAttr = new Map();
+    for (const [attr, values] of byAttr.entries()) {
+        const entry = {
+            values,
+            words: null,
+            hyphenPrefixes: null,
+            sorted: null,
+            sortedReversed: null,
+            bigrams: null,
+        };
+        if (values.length > 16) {
+            const words = new Set();
+            const hyphenPrefixes = new Set();
+            const sorted = [...values].sort();
+            const sortedReversed = values.map(reverseStr).sort();
+            for (const v of values) {
+                for (const w of v.split(/\s+/)) if (w) words.add(w);
+                hyphenPrefixes.add(v);
+                for (let idx = v.indexOf('-'); idx >= 0; idx = v.indexOf('-', idx + 1)) {
+                    hyphenPrefixes.add(v.slice(0, idx));
+                }
+            }
+            entry.words = words;
+            entry.hyphenPrefixes = hyphenPrefixes;
+            entry.sorted = sorted;
+            entry.sortedReversed = sortedReversed;
+            if (values.length > 32) {
+                const bigrams = new Map();
+                for (let vi = 0; vi < values.length; vi++) {
+                    const v = values[vi];
+                    const seenBg = new Set();
+                    for (let k = 0; k + 1 < v.length; k++) {
+                        const bg = v.slice(k, k + 2);
+                        if (seenBg.has(bg)) continue;
+                        seenBg.add(bg);
+                        let list = bigrams.get(bg);
+                        if (!list) {
+                            list = [];
+                            bigrams.set(bg, list);
+                        }
+                        list.push(vi);
+                    }
+                }
+                entry.bigrams = bigrams;
+            }
+        }
+        metaByAttr.set(attr, entry);
+    }
+    return metaByAttr;
 }
 
 function matchesDataSelector(selector, live, liveAttrValues) {
@@ -210,14 +326,51 @@ function matchesDataSelector(selector, live, liveAttrValues) {
     const [, attr, op, val] = m;
     if (!op) return live.has(attr);
     if (op === '=') return live.has(attr + '=' + val);
-    const values = liveAttrValues.get(attr);
+    const meta = liveAttrValues.get(attr);
+    const values = Array.isArray(meta) ? meta : meta?.values;
     if (!values?.length) return false;
-    if (op === '~=') return val.length > 0 && !/\s/.test(val) && values.some(v => v.split(/\s+/).includes(val));
-    if (op === '|=') return values.some(v => v === val || v.startsWith(val + '-'));
+    if (op === '~=') {
+        if (!val.length || /\s/.test(val)) return false;
+        if (meta?.words) return meta.words.has(val);
+        return values.some(v => v.split(/\s+/).includes(val));
+    }
+    if (op === '|=') {
+        if (meta?.hyphenPrefixes) return meta.hyphenPrefixes.has(val);
+        return values.some(v => v === val || v.startsWith(val + '-'));
+    }
     if (!val.length) return false;
-    if (op === '^=') return values.some(v => v.startsWith(val));
-    if (op === '$=') return values.some(v => v.endsWith(val));
-    if (op === '*=') return values.some(v => v.includes(val));
+    if (op === '^=') {
+        if (meta?.sorted) {
+            const idx = lowerBound(meta.sorted, val);
+            return idx < meta.sorted.length && meta.sorted[idx].startsWith(val);
+        }
+        return values.some(v => v.startsWith(val));
+    }
+    if (op === '$=') {
+        if (meta?.sortedReversed) {
+            const rev = reverseStr(val);
+            const idx = lowerBound(meta.sortedReversed, rev);
+            return idx < meta.sortedReversed.length && meta.sortedReversed[idx].startsWith(rev);
+        }
+        return values.some(v => v.endsWith(val));
+    }
+    if (op === '*=') {
+        if (meta?.bigrams && val.length >= 2) {
+            let rarest = null;
+            for (let k = 0; k + 1 < val.length; k++) {
+                const list = meta.bigrams.get(val.slice(k, k + 2));
+                if (!list) return false;
+                if (!rarest || list.length < rarest.length) rarest = list;
+            }
+            if (rarest) {
+                for (const vi of rarest) {
+                    if (values[vi].includes(val)) return true;
+                }
+                return false;
+            }
+        }
+        return values.some(v => v.includes(val));
+    }
     return false;
 }
 
@@ -228,7 +381,11 @@ function domNames(a) {
         names.push(key);
         if (typeof a[key] === 'string' && a[key].length <= 4096) names.push(key + '=' + a[key]);
     }
-    if (a.class) names.push(...a.class.split(/\s+/).filter(Boolean).map(x => '.' + x));
+    if (a.class) {
+        for (const cls of a.class.split(/\s+/)) {
+            if (cls) names.push('.' + cls);
+        }
+    }
     return names;
 }
 
@@ -311,20 +468,67 @@ export function parseExportedViewerHtml(htmlText, relHtmlPath, { bundled = false
         'in', 'instanceof', 'new', 'yield', 'await', 'of', 'else', 'do',
         'const', 'let', 'var'
     ]);
-    const canStartRegex = prev => !prev || /^[([{,;:?=!&|^~+\-*%<>]$/.test(prev) || REGEX_PREFIX_KEYWORDS.has(prev);
+    const canStartRegex = prev => !prev || /^[([{,;:?=!&|^~+\-*%<>]$/.test(prev) ||
+        prev === '=>' || prev === '&&' || prev === '||' || prev === '??' ||
+        prev === '==' || prev === '===' || prev === '!=' || prev === '!==' ||
+        REGEX_PREFIX_KEYWORDS.has(prev);
+    const skipJsTrivia = (buf, start) => {
+        let p = start;
+        let sawNewline = false;
+        while (p < buf.length) {
+            const b = buf[p];
+            if (b === 32 || b === 9) { p++; continue; }
+            if (b === 10 || b === 13) { sawNewline = true; p++; continue; }
+            if (b === 47 && buf[p + 1] === 47) {
+                const nl = buf.indexOf(10, p + 2);
+                if (nl < 0) { p = buf.length; break; }
+                sawNewline = true;
+                p = nl + 1;
+                continue;
+            }
+            if (b === 47 && buf[p + 1] === 42) {
+                const closeIdx = buf.indexOf('*/', p + 2);
+                check(closeIdx >= 0, 'Unclosed comment after payload assignment');
+                for (let k = p + 2; k < closeIdx; k++) {
+                    if (buf[k] === 10 || buf[k] === 13) { sawNewline = true; break; }
+                }
+                p = closeIdx + 2;
+                continue;
+            }
+            break;
+        }
+        return { pos: p, sawNewline };
+    };
+    const isAsiContinuationToken = (buf, pos) => {
+        const b = buf[pos];
+        const b2 = buf[pos + 1];
+        // Standalone prefix update `++x` / `--x` starts a new statement after a newline (ASI applies).
+        if ((b === 43 && b2 === 43) || (b === 45 && b2 === 45)) {
+            return false;
+        }
+        // Binary inequality operators `!=` / `!==` continue the expression, unlike unary `!x`.
+        if (b === 33) {
+            return b2 === 61;
+        }
+        if (b === 46 || b === 91 || b === 40 || b === 63 || b === 44 || b === 58 ||
+            b === 43 || b === 45 || b === 42 || b === 47 || b === 37 || b === 61 ||
+            b === 60 || b === 62 || b === 38 || b === 124 || b === 94) {
+            return true;
+        }
+        const word = /^(?:instanceof|in)\b/.exec(buf.toString('latin1', pos, pos + 16));
+        return Boolean(word);
+    };
     let cursor = 0, templateDepth = 0;
     try {
         scanTags();
         digest.bundle?.send(null);
         const inline = extractTsDomAndPayloadContracts([{ relPath: relHtmlPath, text: scripts.join('\n') }]);
         for (const key of assetKeys) inline.reads.push({ container: 'folio-inline-assets', key });
-        for (const cmd of commands) if (!inline.sends.includes(cmd)) {
-            inline.sends.push(cmd);
-        }
+        const htmlCommands = distinct(commands);
         return scrubSensitiveStrings({ htmlPath: relHtmlPath, htmlBytes,
             htmlSha256: digest.whole?.finish(() => hash(bytes)) ?? hash(bytes),
             scriptBundleSha256: digest.bundle?.finish(scriptHash) ?? scriptHash(),
-            payloadSources, embeddedIframes, viewerUrls: [...viewerUrls], dom, styles, inline });
+            payloadSources, embeddedIframes, viewerUrls: [...viewerUrls], dom, styles, htmlCommands, inline });
     } catch (error) {
         digest.whole?.abort();
         digest.bundle?.abort();
@@ -416,12 +620,30 @@ export function parseExportedViewerHtml(htmlText, relHtmlPath, { bundled = false
                 continue;
             }
             if ('src' in a || (a.type && !/^(?:module|(?:text|application)\/(?:java|ecma)script)(?:\s*;|$)/i.test(a.type.trim()))) continue;
-            // Only executable assignments count. Skip quoted strings, regex literals and comments before a candidate.
+            // Only executable assignments count. Skip quoted strings, nested templates, regex literals and comments before a candidate.
             let offset = 0, scan = 0, prevToken = '';
+            const templateStack = [];
+            let inTemplateBody = false;
             for (;;) {
                 const candidate = body.indexOf('window.__', scan);
                 if (candidate < 0) break;
                 while (scan < candidate) {
+                    if (inTemplateBody) {
+                        const b = body[scan++];
+                        if (b === 92) { scan++; continue; }
+                        if (b === 96) {
+                            inTemplateBody = false;
+                            prevToken = '__str__';
+                            continue;
+                        }
+                        if (b === 36 && body[scan] === 123) {
+                            scan++;
+                            templateStack.push(0);
+                            inTemplateBody = false;
+                            prevToken = '{';
+                        }
+                        continue;
+                    }
                     const c = body[scan++];
                     if (c === 32 || c === 9 || c === 10 || c === 13) continue;
                     if (c === 47 && body[scan] === 47) {
@@ -430,13 +652,28 @@ export function parseExportedViewerHtml(htmlText, relHtmlPath, { bundled = false
                     } else if (c === 47 && body[scan] === 42) {
                         const end = body.indexOf('*/', scan + 1);
                         scan = end < 0 ? body.length : end + 2;
-                    } else if (c === 34 || c === 39 || c === 96) {
+                    } else if (c === 34 || c === 39) {
                         while (scan < body.length) {
                             const b = body[scan++];
                             if (b === 92) scan++;
                             else if (b === c) break;
                         }
                         prevToken = '__str__';
+                    } else if (c === 96) {
+                        inTemplateBody = true;
+                        prevToken = '__tpl__';
+                    } else if (c === 123 && templateStack.length > 0) {
+                        templateStack[templateStack.length - 1] += 1;
+                        prevToken = '{';
+                    } else if (c === 125 && templateStack.length > 0) {
+                        if (templateStack[templateStack.length - 1] === 0) {
+                            templateStack.pop();
+                            inTemplateBody = true;
+                            prevToken = '__tpl__';
+                        } else {
+                            templateStack[templateStack.length - 1] -= 1;
+                            prevToken = '}';
+                        }
                     } else if (c === 47 && canStartRegex(prevToken)) {
                         let inClass = false;
                         while (scan < body.length) {
@@ -448,6 +685,23 @@ export function parseExportedViewerHtml(htmlText, relHtmlPath, { bundled = false
                             else if (b === 47 && !inClass) break;
                         }
                         prevToken = '__regex__';
+                    } else if ((c === 43 || c === 45) && body[scan] === c) {
+                        scan++;
+                        prevToken = c === 43 ? '++' : '--';
+                    } else if ((c === 61 || c === 33) && body[scan] === 61) {
+                        scan++;
+                        if (body[scan] === 61) {
+                            scan++;
+                            prevToken = c === 61 ? '===' : '!==';
+                        } else {
+                            prevToken = c === 61 ? '==' : '!=';
+                        }
+                    } else if (c === 61 && body[scan] === 62) {
+                        scan++;
+                        prevToken = '=>';
+                    } else if ((c === 38 || c === 124 || c === 63) && body[scan] === c) {
+                        scan++;
+                        prevToken = String.fromCharCode(c, c);
                     } else if ((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95 || c === 36) {
                         const wStart = scan - 1;
                         while (scan < candidate) {
@@ -460,20 +714,20 @@ export function parseExportedViewerHtml(htmlText, relHtmlPath, { bundled = false
                         prevToken = String.fromCharCode(c);
                     }
                 }
+                if (inTemplateBody) {
+                    if (scan <= candidate) scan = candidate + 9;
+                    continue;
+                }
                 if (scan !== candidate) continue;
                 const assignment = /^window\.(__[A-Z0-9_]+__)\s*=\s*\{/.exec(body.toString('latin1', candidate, candidate + 512));
                 if (!assignment || (candidate && /[\w$.]/.test(String.fromCharCode(body[candidate - 1])))) { scan++; prevToken = 'window'; continue; }
                 const { keys, end } = objectKeys(body, candidate + assignment[0].length - 1, false);
-                let term = end;
-                while (term < body.length && (body[term] === 32 || body[term] === 9)) term++;
-                check(
+                const { pos: term, sawNewline } = skipJsTrivia(body, end);
+                const validTermination =
                     term === body.length ||
                     body[term] === 59 ||
-                    body[term] === 10 ||
-                    body[term] === 13 ||
-                    (body[term] === 47 && (body[term + 1] === 47 || body[term + 1] === 42)),
-                    'Invalid payload assignment'
-                );
+                    (sawNewline && !isAsiContinuationToken(body, term));
+                check(validTermination, 'Invalid payload assignment');
                 payloadSources.push({ kind: 'window_global', container: assignment[1], keys });
                 if (!bundled) scripts.push(body.toString('utf8', offset, candidate));
                 offset = scan = term;
@@ -560,10 +814,13 @@ function analyze(parsed, entries, m, add, report) {
     const html = 'html:' + m.htmlPath;
     const builder = 'file:' + m.builderFile;
     const dom = name => 'dom:' + m.htmlPath + ':' + name;
-    const payload = name => 'payload:' + m.htmlPath + ':' + name;
+    const payloadId = (container, key) => 'payload:' + m.htmlPath + ':' + encodeURIComponent(container) + (key ? '#' + encodeURIComponent(key) : '');
+    const payloadIdentity = (container, key) => JSON.stringify([container, key]);
+    const payloadLabel = (container, key) => key ? container + '.' + key : container;
     const global = name => 'global:' + m.htmlPath + ':' + name;
     const live = new Set(), bound = new Set(), styled = new Set(parsed.styles);
-    const required = new Set(), optional = new Set(), reads = new Set(), available = new Set();
+    const required = new Set(), optional = new Set();
+    const reads = new Map(), available = new Map();
     const calls = new Set(), exposes = new Set(), sends = [], handles = [];
     for (const el of parsed.dom) {
         for (const name of el.names) {
@@ -574,10 +831,11 @@ function analyze(parsed, entries, m, add, report) {
     }
     for (const p of parsed.payloadSources) {
         for (const key of ['', ...p.keys]) {
-            const name = p.container + (key ? '.' + key : '');
-            available.add(name);
-            add(html, payload(name), 'CONTAINS_PAYLOAD');
-            add(builder, payload(name), 'EMITS_PAYLOAD');
+            const pKey = payloadIdentity(p.container, key);
+            const pId = payloadId(p.container, key);
+            available.set(pKey, { container: p.container, key, label: payloadLabel(p.container, key) });
+            add(html, pId, 'CONTAINS_PAYLOAD');
+            add(builder, pId, 'EMITS_PAYLOAD');
         }
     }
     function collect(from, c) {
@@ -594,15 +852,25 @@ function analyze(parsed, entries, m, add, report) {
             styled.add(name);
             add(from, dom(name), 'STYLES_DOM');
         }
-        for (const { container, key } of c.reads) {
-            const name = container + (key ? '.' + key : '');
-            reads.add(name);
-            add(from, payload(name), 'READS_PAYLOAD');
+        for (const { container, key = '' } of c.reads) {
+            const pKey = payloadIdentity(container, key);
+            reads.set(pKey, { container, key, label: payloadLabel(container, key) });
+            add(from, payloadId(container, key), 'READS_PAYLOAD');
         }
+        const targetedByCmd = new Map();
+        for (const ts of c.targetedSends || []) {
+            let list = targetedByCmd.get(ts.cmd);
+            if (!list) {
+                list = [];
+                targetedByCmd.set(ts.cmd, list);
+            }
+            list.push(ts.iframeId);
+        }
+        const guardedSet = new Set(c.guardedSends || []);
         for (const cmd of new Set(c.sends)) {
-            const frames = c.targetedSends?.filter(x => x.cmd === cmd).map(x => x.iframeId);
+            const frames = targetedByCmd.get(cmd);
             for (const iframeId of frames?.length ? frames : ['']) {
-                sends.push({ from, cmd, iframeId, guarded: c.guardedSends.includes(cmd) });
+                sends.push({ from, cmd, iframeId, guarded: guardedSet.has(cmd) });
             }
         }
         for (const cmd of c.handles) handles.push({ from, cmd });
@@ -616,6 +884,10 @@ function analyze(parsed, entries, m, add, report) {
         }
     }
     collect(html, parsed.inline);
+    // HTML data-vcmd / data-viewer-cmd attributes are independent unguarded sends.
+    for (const cmd of parsed.htmlCommands || []) {
+        sends.push({ from: html, cmd, iframeId: '', guarded: false });
+    }
     for (const selector of parsed.styles) add(html, dom(selector), 'STYLES_DOM');
     for (const entry of entries) {
         const extracted = extractTsDomAndPayloadContracts([entry]);
@@ -627,9 +899,11 @@ function analyze(parsed, entries, m, add, report) {
     missing(required, live, 'missingRequiredDom');
     missing(optional, new Set([...live, ...required]), 'missingOptionalDom');
     missing(calls, exposes, 'unmatchedGlobals');
-    missing(reads, available, 'missingPayloadKeys');
-    for (const name of available) {
-        if (name.includes('.') && !reads.has(name)) report('unusedPayloadKeys', name);
+    for (const [pKey, meta] of reads.entries()) {
+        if (!available.has(pKey)) report('missingPayloadKeys', meta.label);
+    }
+    for (const [pKey, meta] of available.entries()) {
+        if (meta.key && !reads.has(pKey)) report('unusedPayloadKeys', meta.label);
     }
     const liveAttrValues = indexLiveAttrValues(live);
     for (const selector of styled) {
@@ -637,14 +911,35 @@ function analyze(parsed, entries, m, add, report) {
             report('unmatchedCssSelectors', selector);
         }
     }
-    const dataMatchers = [...new Set([...bound, ...styled])].filter(s => /^data-[\w-]+[*^$~|]=/.test(s));
+    const dataMatchersByAttr = new Map();
+    for (const s of new Set([...bound, ...styled])) {
+        const match = /^(data-[\w-]+)[*^$~|]=/.exec(s);
+        if (!match) continue;
+        let list = dataMatchersByAttr.get(match[1]);
+        if (!list) {
+            list = [];
+            dataMatchersByAttr.set(match[1], list);
+        }
+        list.push(s);
+    }
     for (const el of parsed.dom) {
         if (!el.interactive || !el.names.some(n => n.startsWith('#') || n.startsWith('data-'))) continue;
         if (el.names.some(n => bound.has(n) || styled.has(n))) continue;
-        if (dataMatchers.length) {
+        if (dataMatchersByAttr.size > 0) {
+            let matched = false;
             const elLive = new Set(el.names);
-            const elAttrs = indexLiveAttrValues(elLive);
-            if (dataMatchers.some(s => matchesDataSelector(s, elLive, elAttrs))) continue;
+            let elAttrs = null;
+            for (const n of el.names) {
+                if (!n.startsWith('data-') || n.includes('=')) continue;
+                const matchers = dataMatchersByAttr.get(n);
+                if (!matchers) continue;
+                elAttrs ??= indexLiveAttrValues(elLive);
+                if (matchers.some(s => matchesDataSelector(s, elLive, elAttrs))) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (matched) continue;
         }
         report('orphanHtmlControls', el.id || el.names[0]);
     }
@@ -687,6 +982,7 @@ export function compileHtmlSurfaceGraph({ repoGraph = {}, workspaceRoot, htmlPat
         const entries = renderProbes(m, resolve);
         const viewerInputs = new Map();
         if (!resolve(m.builderFile)) report('driftFiles', m.builderFile);
+        queueEdge('file:' + m.builderFile, html, 'FEEDS_EXPORT');
         for (const [inputs, type] of [[m.sourceModules, 'BUNDLES_INTO'], [m.dataInputs, 'FEEDS_EXPORT']]) {
             for (const input of inputs) {
                 const file = resolve(input.relPath);
@@ -719,8 +1015,12 @@ export function compileHtmlSurfaceGraph({ repoGraph = {}, workspaceRoot, htmlPat
             report('driftFiles', rel);
         if (parsed.payloadSources.length !== m.payloadSources.length ||
             new Set(parsed.payloadSources.map(p => p.container)).size !== parsed.payloadSources.length) report('driftFiles', rel);
+        const parsedPayloadsByKey = new Map();
+        for (const p of parsed.payloadSources) {
+            parsedPayloadsByKey.set(`${p.kind}\0${p.container}`, p);
+        }
         for (const source of m.payloadSources) {
-            const found = parsed.payloadSources.find(p => p.container === source.container && p.kind === source.kind);
+            const found = parsedPayloadsByKey.get(`${source.kind}\0${source.container}`);
             if (!found) report('missingPayloadKeys', source.container);
             else {
                 const keys = new Set(found.keys);
@@ -837,16 +1137,45 @@ export function verifyHtmlSurfaceParity(graph, { strict = false } = {}) {
 export function traceTsChangeToHtml(graph, changedRelPaths) {
     const affected = new Set();
     const paths = new Set(changedRelPaths.map(p => 'file:' + relative(p)));
+    const feedsOut = new Map();
+    const embedsIn = new Map();
+    const pushAdj = (map, k, v) => {
+        let list = map.get(k);
+        if (!list) {
+            list = [];
+            map.set(k, list);
+        }
+        list.push(v);
+    };
     for (const edge of graph.edges) {
-        if (edge.type === 'CALLS_GLOBAL' && paths.has(edge.from)) affected.add('html:' + edge.to.split(':')[1]);
-        if (['BUNDLES_INTO', 'FEEDS_EXPORT'].includes(edge.type) && paths.has(edge.from)) affected.add(edge.to);
+        if (edge.type === 'CALLS_GLOBAL' && paths.has(edge.from)) {
+            affected.add('html:' + edge.to.split(':')[1]);
+        }
+        if (['BUNDLES_INTO', 'FEEDS_EXPORT'].includes(edge.type) && paths.has(edge.from)) {
+            affected.add(edge.to);
+        }
+        if (edge.type === 'FEEDS_EXPORT') {
+            pushAdj(feedsOut, edge.from, edge.to);
+        } else if (edge.type === 'EMBEDS_IFRAME') {
+            pushAdj(embedsIn, edge.to, edge.from);
+        }
     }
-    for (const edge of graph.edges) {
-        if (edge.type === 'FEEDS_EXPORT' && affected.has(edge.from)) affected.add(edge.to);
-    }
-    const direct = new Set(affected);
-    for (const edge of graph.edges) {
-        if (edge.type === 'EMBEDS_IFRAME' && direct.has(edge.to)) affected.add(edge.from);
+    const queue = [...affected];
+    let qi = 0;
+    while (qi < queue.length) {
+        const cur = queue[qi++];
+        for (const next of feedsOut.get(cur) || []) {
+            if (!affected.has(next)) {
+                affected.add(next);
+                queue.push(next);
+            }
+        }
+        for (const parent of embedsIn.get(cur) || []) {
+            if (!affected.has(parent)) {
+                affected.add(parent);
+                queue.push(parent);
+            }
+        }
     }
     const affectedHtml = distinct([...affected].map(id => id.slice(5)));
     return okEnvelope('hydrascope.trace_html', affected.size + ' affected HTML files',

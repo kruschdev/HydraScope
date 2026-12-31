@@ -36,13 +36,14 @@ const ASI_NEXT_CONTINUES = new Set([
     '.', '?', '??', ':', '=', ',', '=>', '*', '%', '&', '|', '^', '==', '!=', '<<',
     'as', 'satisfies', 'extends', 'implements', 'in', 'instanceof', '>',
 ]);
-const ASI_EXPR_NEXT_CONTINUES = new Set(['+', '-', '/', '<', '(', '[', 'template-start']);
-function continuesAcrossNewline(prevTok, nextTok, inOpenGeneric = false, canContinueExpr = false, prevIsPrefixBang = false) {
-    if (ASI_PREV_CONTINUES.has(prevTok) || ASI_NEXT_CONTINUES.has(nextTok)) return true;
+const ASI_EXPR_NEXT_CONTINUES = new Set(['+', '-', '/', '<', '(', '[', 'template-start', 'template-value']);
+function continuesAcrossNewline(prevTok, nextTok, inOpenGeneric = false, canContinueExpr = false, prevIsPrefixBang = false, prevPrevTok = '') {
+    const prevIsMemberProp = prevPrevTok === '.' && identifier.test(prevTok || '');
+    if ((!prevIsMemberProp && ASI_PREV_CONTINUES.has(prevTok)) || ASI_NEXT_CONTINUES.has(nextTok)) return true;
     if (prevTok === '!' && prevIsPrefixBang) return true;
-    if (prevTok === 'async' && (nextTok === '(' || nextTok === 'function' || nextTok === '<' || nextTok === '<<')) return true;
+    if (!prevIsMemberProp && prevTok === 'async' && (nextTok === '(' || nextTok === 'function' || nextTok === '<' || nextTok === '<<')) return true;
     if ((inOpenGeneric || canContinueExpr) && ASI_EXPR_NEXT_CONTINUES.has(nextTok)) return true;
-    return inOpenGeneric && (prevTok === 'const' || prevTok === 'out');
+    return inOpenGeneric && !prevIsMemberProp && (prevTok === 'const' || prevTok === 'out');
 }
 const closing = new Map([['(', ')'], ['{', '}'], ['[', ']']]);
 
@@ -514,8 +515,10 @@ function runJsxAndGenericScanner(src, initialMode, initialStart, initialMeta = n
         exprPrevWord = caller.exprPrevWord;
     };
     const probeNestedJsxInExpr = (j, nestedTag, hasCloseAfter, validTag, backTo) => {
-        const hasGtAfter = j < (cache?.noGtFrom ?? Infinity) && src.indexOf('>', j) >= 0;
-        if (!hasGtAfter && cache) cache.noGtFrom = Math.min(cache.noGtFrom, j);
+        if (cache && cache.lastGtPos === undefined) {
+            cache.lastGtPos = src.lastIndexOf('>');
+        }
+        const hasGtAfter = cache ? j <= cache.lastGtPos : src.indexOf('>', j) >= 0;
         if (!hasGtAfter) {
             setExprWord('<');
             i = backTo + 1;
@@ -1299,6 +1302,23 @@ function indexJsxCloseTags(src, tagEndCache = new Map()) {
     const lastCloseAfter = (tag) => findLastCloseTag(src, tag, lastCloseCache);
     const stack = [];
     const angleRegexStack = [];
+    const angleStackDepths = [];
+    const angleHasExtends = [];
+    const pushAngle = (allowRegex) => {
+        angleRegexStack.push(Boolean(allowRegex));
+        angleStackDepths.push(stack.length);
+        angleHasExtends.push(false);
+    };
+    const popAngle = () => {
+        angleStackDepths.pop();
+        angleHasExtends.pop();
+        return angleRegexStack.pop();
+    };
+    const trimAngles = (len) => {
+        angleRegexStack.length = len;
+        angleStackDepths.length = len;
+        angleHasExtends.length = len;
+    };
     let i = 0;
     let template = false;
     let pendingNewline = false;
@@ -1339,14 +1359,27 @@ function indexJsxCloseTags(src, tagEndCache = new Map()) {
         const curExprObj = Boolean(top && top.kind === '{' && top.exprObject);
         const curTypeBody = Boolean(top && top.isTypeBody);
         const inBlockOrTopScope = !curExprObj && !curTypeBody && (!top || top.kind === '{');
-        const effectiveStmtStart = atStmtStart || (pendingNewline && inBlockOrTopScope && !continuesAcrossNewline(prevWord, w, angleRegexStack.length > 0, Boolean(pendingTypeHeader), prevIsPrefixBang));
+        const effectiveStmtStart = atStmtStart || (pendingNewline && inBlockOrTopScope && !continuesAcrossNewline(prevWord, w, angleRegexStack.length > 0, Boolean(pendingTypeHeader), prevIsPrefixBang, prevPrevWord));
         const isJumpKw = prevWord !== '.' && (w === 'break' || w === 'continue' || w === 'debugger');
         const nextAsiRegex = Boolean(
             (!pendingNewline && prevWasJumpKw && identifier.test(w)) ||
             (w === 'literal' && (prevWord === 'import' || prevWord === 'from') && prevPrevWord !== '.')
         );
         if (isJumpKw) nextRegex = true;
+        if (w === 'extends' && prevWord !== '.' && angleStackDepths.length > 0 && angleStackDepths.at(-1) === stack.length) {
+            angleHasExtends[angleHasExtends.length - 1] = true;
+        }
+        if ((w === '?' && !isOptionalChain) || w === ':') {
+            while (angleStackDepths.length > 0 && angleStackDepths.at(-1) === stack.length && !angleHasExtends.at(-1)) {
+                popAngle();
+            }
+        }
         const atCaseDepth = inCaseClause && stack.length === caseStackDepth && angleRegexStack.length === caseAngleDepth;
+        if (w === '??' || w === '==' || w === '!=' || (prevWord === '&' && w === '&') || (prevWord === '|' && w === '|')) {
+            while (angleStackDepths.length > 0 && angleStackDepths.at(-1) === stack.length) {
+                popAngle();
+            }
+        }
         if (w === ':') {
             if (atCaseDepth && caseTernaryDepth > 0) {
                 caseTernaryDepth--;
@@ -1379,7 +1412,7 @@ function indexJsxCloseTags(src, tagEndCache = new Map()) {
                 labelCandidate = false;
                 atStmtStart = false;
             } else if (w === ';') {
-                angleRegexStack.length = 0;
+                trimAngles(0);
                 inCaseClause = false;
                 caseTernaryDepth = 0;
                 afterBlockColon = false;
@@ -1683,19 +1716,35 @@ function indexJsxCloseTags(src, tagEndCache = new Map()) {
             continue;
         }
         if (c === '<' && src[i + 1] === '<') {
-            if (angleRegexStack.length > 0) angleRegexStack.push(false, false);
+            if (angleRegexStack.length > 0) {
+                pushAngle(false);
+                pushAngle(false);
+            }
             setWord('<<', true);
             i += 2;
             continue;
         }
+        if (c === '<' && src[i + 1] === '=') {
+            setWord('<', true);
+            setWord('=', true);
+            i += 2;
+            continue;
+        }
         if (c === '<') {
-            angleRegexStack.push(Boolean(canStartRegex || (pendingNewline && !identifier.test(prevWord) && prevWord !== ')' && prevWord !== ']')));
+            pushAngle(canStartRegex || (pendingNewline && !identifier.test(prevWord) && prevWord !== ')' && prevWord !== ']'));
             setWord('<', true);
             i++;
             continue;
         }
+        if (c === '>' && src[i + 1] === '=') {
+            if (angleRegexStack.length > 0) popAngle();
+            setWord('>', true);
+            setWord('=', true);
+            i += 2;
+            continue;
+        }
         if (c === '>') {
-            const allowRegex = angleRegexStack.pop() ?? false;
+            const allowRegex = angleRegexStack.length > 0 ? popAngle() : true;
             setWord('>', Boolean(allowRegex));
             i++;
             continue;
@@ -1754,7 +1803,7 @@ function indexJsxCloseTags(src, tagEndCache = new Map()) {
         }
         if ((c === ')' || c === ']') && stack.length && stack.at(-1).kind === (c === ')' ? '(' : '[')) {
             const open = stack.pop();
-            angleRegexStack.length = Math.min(angleRegexStack.length, open.angleDepth ?? 0);
+            trimAngles(Math.min(angleRegexStack.length, open.angleDepth ?? 0));
             setWord(c, c === ')' ? Boolean(open.controlParen) : false);
             if (c === ')' && open.controlParen) {
                 clearTypeHeader();
@@ -1767,7 +1816,7 @@ function indexJsxCloseTags(src, tagEndCache = new Map()) {
         }
         if (c === '}' && stack.length && (stack.at(-1).kind === '{' || stack.at(-1).kind === 'interp' || stack.at(-1).kind === 'jsx-expr')) {
             const open = stack.pop();
-            angleRegexStack.length = Math.min(angleRegexStack.length, open.angleDepth ?? 0);
+            trimAngles(Math.min(angleRegexStack.length, open.angleDepth ?? 0));
             if (open.kind === 'interp') {
                 template = true;
                 setWord('}', false);
@@ -1798,9 +1847,29 @@ function tokenize(src, jsxEnabled = true) {
     const ends = new Map();
     const stack = [];
     const angleRegexStack = [];
+    const angleStackDepths = [];
+    const angleHasExtends = [];
+    const pushAngle = (allowRegex) => {
+        angleRegexStack.push(Boolean(allowRegex));
+        angleStackDepths.push(stack.length);
+        angleHasExtends.push(false);
+    };
+    const popAngle = () => {
+        angleStackDepths.pop();
+        angleHasExtends.pop();
+        return angleRegexStack.pop();
+    };
+    const trimAngles = (len) => {
+        angleRegexStack.length = len;
+        angleStackDepths.length = len;
+        angleHasExtends.length = len;
+    };
     const tagEndCache = new Map();
     let i = 0;
     let template = false;
+    let templateStart = -1;
+    let templateInterpolated = false;
+    let templateBuf = '';
     let pendingNewline = false;
     let canStartRegex = true;
     let jsxGenericDepth = 0;
@@ -1836,14 +1905,27 @@ function tokenize(src, jsxEnabled = true) {
         const curExprObj = Boolean(top && words[top.start] === '{' && top.exprObject);
         const curTypeBody = Boolean(top && top.isTypeBody);
         const inBlockOrTopScope = !curExprObj && !curTypeBody && (!top || (words[top.start] === '{' && !top.interpolation && top.resume === undefined));
-        const effectiveStmtStart = atStmtStart || (pendingNewline && inBlockOrTopScope && !continuesAcrossNewline(prev, tok, angleRegexStack.length > 0, Boolean(pendingTypeHeader), prefixBangAt.has(words.length - 1)));
+        const effectiveStmtStart = atStmtStart || (pendingNewline && inBlockOrTopScope && !continuesAcrossNewline(prev, tok, angleRegexStack.length > 0, Boolean(pendingTypeHeader), prefixBangAt.has(words.length - 1), words.at(-2)));
         const isJumpKw = prev !== '.' && (tok === 'break' || tok === 'continue' || tok === 'debugger');
         const nextAsiRegex = Boolean(
             (!pendingNewline && prevWasJumpKw && identifier.test(tok)) ||
             (tok === 'literal-value' && (prev === 'import' || prev === 'from') && words.at(-2) !== '.')
         );
         if (isJumpKw) nextCanStartRegex = true;
+        if (tok === 'extends' && prev !== '.' && angleStackDepths.length > 0 && angleStackDepths.at(-1) === stack.length) {
+            angleHasExtends[angleHasExtends.length - 1] = true;
+        }
+        if ((tok === '?' && !isOptionalChain) || tok === ':') {
+            while (angleStackDepths.length > 0 && angleStackDepths.at(-1) === stack.length && !angleHasExtends.at(-1)) {
+                popAngle();
+            }
+        }
         const atCaseDepth = inCaseClause && stack.length === caseStackDepth && angleRegexStack.length === caseAngleDepth;
+        if (tok === '??' || tok === '==' || tok === '!=' || (prev === '&' && tok === '&') || (prev === '|' && tok === '|')) {
+            while (angleStackDepths.length > 0 && angleStackDepths.at(-1) === stack.length) {
+                popAngle();
+            }
+        }
         if (tok === ':') {
             if (atCaseDepth && caseTernaryDepth > 0) {
                 caseTernaryDepth--;
@@ -1875,7 +1957,7 @@ function tokenize(src, jsxEnabled = true) {
             labelCandidate = false;
             atStmtStart = false;
         } else if (tok === ';') {
-            angleRegexStack.length = 0;
+            trimAngles(0);
             inCaseClause = false;
             caseTernaryDepth = 0;
             afterBlockColon = false;
@@ -1951,16 +2033,37 @@ function tokenize(src, jsxEnabled = true) {
     while (i < src.length) {
         const c = src[i++];
         if (template) {
-            if (c === '\\') i++;
-            else if (c === '$' && src[i] === '{') {
+            if (c === '\\') {
+                if (!templateInterpolated && i < src.length) {
+                    const esc = src[i];
+                    templateBuf += esc === 'n' ? '\n' : esc === 'r' ? '\r' : esc === 't' ? '\t' : esc;
+                }
+                i++;
+            } else if (c === '$' && src[i] === '{') {
                 i++;
                 template = false;
+                if (!templateInterpolated) {
+                    pushWord('template-start', false);
+                }
+                templateInterpolated = true;
+                templateStart = -1;
+                templateBuf = '';
                 stack.push({ start: words.length, interpolation: true, exprObject: false, angleDepth: angleRegexStack.length, savedTypeHeader: pendingTypeHeader, savedInClassHeritage: inClassHeritage, savedHeritageOuterCount: heritageOuterCount });
                 clearTypeHeader();
                 pushWord('{', true);
             } else if (c === '`') {
                 template = false;
-                pushWord('template-end', false);
+                if (!templateInterpolated && templateStart >= 0) {
+                    literals.set(words.length, templateBuf);
+                    pushWord('template-value', false);
+                } else {
+                    pushWord('template-end', false);
+                }
+                templateStart = -1;
+                templateInterpolated = false;
+                templateBuf = '';
+            } else if (!templateInterpolated) {
+                templateBuf += c;
             }
             continue;
         }
@@ -2084,7 +2187,9 @@ function tokenize(src, jsxEnabled = true) {
         }
         if (c === '`') {
             template = true;
-            pushWord('template-start', false);
+            templateStart = i;
+            templateInterpolated = false;
+            templateBuf = '';
             continue;
         }
         if (c === '"' || c === "'") {
@@ -2133,19 +2238,35 @@ function tokenize(src, jsxEnabled = true) {
             continue;
         }
         if (c === '<' && src[i] === '<') {
-            if (angleRegexStack.length > 0) angleRegexStack.push(false, false);
+            if (angleRegexStack.length > 0) {
+                pushAngle(false);
+                pushAngle(false);
+            }
             pushWord('<<', true);
+            i++;
+            continue;
+        }
+        if (c === '<' && src[i] === '=') {
+            pushWord('<', true);
+            pushWord('=', true);
             i++;
             continue;
         }
         if (c === '<') {
             const prev = prevToken() || '';
-            angleRegexStack.push(Boolean(canStartRegex || (pendingNewline && !identifier.test(prev) && prev !== ')' && prev !== ']')));
+            pushAngle(canStartRegex || (pendingNewline && !identifier.test(prev) && prev !== ')' && prev !== ']'));
             pushWord('<', true);
             continue;
         }
+        if (c === '>' && src[i] === '=') {
+            if (angleRegexStack.length > 0) popAngle();
+            pushWord('>', true);
+            pushWord('=', true);
+            i++;
+            continue;
+        }
         if (c === '>') {
-            const allowRegex = angleRegexStack.pop() ?? false;
+            const allowRegex = angleRegexStack.length > 0 ? popAngle() : true;
             pushWord('>', Boolean(allowRegex));
             continue;
         }
@@ -2203,9 +2324,14 @@ function tokenize(src, jsxEnabled = true) {
         }
         if (stack.length && closing.get(words[stack.at(-1).start]) === c) {
             const open = stack.pop();
-            angleRegexStack.length = Math.min(angleRegexStack.length, open.angleDepth ?? 0);
+            trimAngles(Math.min(angleRegexStack.length, open.angleDepth ?? 0));
             ends.set(open.start, words.length);
             template = !!open.interpolation;
+            if (template) {
+                templateInterpolated = true;
+                templateStart = -1;
+                templateBuf = '';
+            }
             jsx = open.resume || '';
             jsxGenericDepth = open.jsxGenericDepth || 0;
             jsxPrevSlash = false;
@@ -2259,10 +2385,17 @@ function members(words, ends, start, visit, skipGenericFn = null) {
     }
 }
 
+const importKindsByResult = new WeakMap();
+
+export function getImportKinds(analysis) {
+    return analysis && typeof analysis === 'object' ? (importKindsByResult.get(analysis) || null) : null;
+}
+
 export function scanTypeScript(content, _tsData, options = {}) {
     const jsxEnabled = options?.jsxEnabled !== false;
     const { words: w, newlineBefore: nl, prefixBangAt, literals, ends } = tokenize(content, jsxEnabled);
     const imports = new Set();
+    const importKinds = new Map();
     const symbols = new Set();
     const env = new Set();
     const symbol = (name, allowReserved = false) => {
@@ -2273,9 +2406,17 @@ export function scanTypeScript(content, _tsData, options = {}) {
     const variable = (name, vite = false) => {
         if (name && /^[A-Z][A-Z0-9_]{1,80}$/.test(name) && !(vite && viteBuiltins.has(name))) env.add(name);
     };
-    const literal = j => {
+    const literal = (j, kind = 'import') => {
         const value = literals.get(j);
-        if (value) imports.add(value);
+        if (value) {
+            imports.add(value);
+            let kinds = importKinds.get(value);
+            if (!kinds) {
+                kinds = new Set();
+                importKinds.set(value, kinds);
+            }
+            kinds.add(kind);
+        }
     };
     const firstArgument = j => w[j] === '(' && (w[j + 2] === ')' || w[j + 2] === ',')
         ? literals.get(j + 1) : undefined;
@@ -2318,7 +2459,7 @@ export function scanTypeScript(content, _tsData, options = {}) {
                 genericScannedByScope.set(scopeKey, k - 1);
                 return;
             }
-            if (k > start && nl[k] && !continuesAcrossNewline(w[k - 1], t, openAngles.length > 0, true, prefixBangAt.has(k - 1))) {
+            if (k > start && nl[k] && !continuesAcrossNewline(w[k - 1], t, openAngles.length > 0, true, prefixBangAt.has(k - 1), w[k - 2])) {
                 genericScannedByScope.set(scopeKey, k - 1);
                 return;
             }
@@ -2334,7 +2475,7 @@ export function scanTypeScript(content, _tsData, options = {}) {
                 if (t === '<<') {
                     const nx = w[k + 1] || '';
                     if (nx === 'const' || nx === 'in' || nx === 'out' || nx === '{' || nx === '[' || nx === '(' ||
-                        nx === 'literal-value' || nx === 'template-start' || nx === '|' || nx === '&' ||
+                        nx === 'literal-value' || nx === 'template-start' || nx === 'template-value' || nx === '|' || nx === '&' ||
                         /^[\w$]+$/.test(nx) || (nx === '-' && /^\d/.test(w[k + 2] || ''))) {
                         openAngles.push({ idx: k, isOuter: false, allowDefaultEq: true, hasExtends: false, hasQuestion: false, sawEq: false });
                     }
@@ -2394,7 +2535,7 @@ export function scanTypeScript(content, _tsData, options = {}) {
                 break;
             }
             const relGtContinues = w[j - 1] === '>' && j - 1 !== lastGenericClose && (inInitializer || inType);
-            if (j > start && !binding && nl[j] && !relGtContinues && !continuesAcrossNewline(w[j - 1], token, false, inInitializer || inType, prefixBangAt.has(j - 1))) {
+            if (j > start && !binding && nl[j] && !relGtContinues && !continuesAcrossNewline(w[j - 1], token, false, inInitializer || inType, prefixBangAt.has(j - 1), w[j - 2])) {
                 maxVarScanned = j - 1;
                 break;
             }
@@ -2418,7 +2559,7 @@ export function scanTypeScript(content, _tsData, options = {}) {
                 const next = w[j + 1] || '';
                 const canStartGeneric = next === '>' || next === 'const' || next === 'in' || next === 'out' ||
                     next === '{' || next === '[' || next === '(' || next === 'literal-value' ||
-                    next === 'template-start' || next === '|' || next === '&' ||
+                    next === 'template-start' || next === 'template-value' || next === '|' || next === '&' ||
                     /^[\w$]+$/.test(next) || (next === '-' && /^\d/.test(w[j + 2] || ''));
                 if (inType || (inInitializer && canStartGeneric)) {
                     const skipped = skipGeneric(j);
@@ -2506,25 +2647,109 @@ export function scanTypeScript(content, _tsData, options = {}) {
             if (w[j] === 'from') literal(j + 1);
         }
         let call;
-        if (word === 'import' || word === 'require') call = i + 1;
+        let callKind = 'import';
+        if (word === 'import' || word === 'require') {
+            call = i + 1;
+            callKind = word === 'require' ? 'require' : 'import';
+        }
         if (w[i + 1] === '.' && (
             (word === 'require' && w[i + 2] === 'resolve') ||
             (word === 'vi' && (w[i + 2] === 'mock' || w[i + 2] === 'importActual')) ||
             (word === 'jest' && w[i + 2] === 'mock')
-        )) call = i + 3;
-        if (call && firstArgument(call)) literal(call + 1);
+        )) {
+            call = i + 3;
+            callKind = (word === 'require' || word === 'jest') ? 'require' : 'import';
+        }
+        if (call && firstArgument(call)) literal(call + 1, callKind);
 
         const vite = word === 'import' && w[i + 1] === '.' && w[i + 2] === 'meta';
         if (vite || word === 'process' || word === 'Deno') {
             const j = i + (vite ? 3 : 1);
             if (w[j] !== '.' || w[j + 1] !== 'env') continue;
+            const advanceEnvPostfix = (startAfter, stopIdx = w.length) => {
+                let k = startAfter;
+                while (k < stopIdx) {
+                    if (nl[k]) break;
+                    if (w[k] === '!' && !prefixBangAt.has(k)) {
+                        k++;
+                        continue;
+                    }
+                    if ((w[k] === 'as' || w[k] === 'satisfies') && w[k - 1] !== '.') {
+                        k++;
+                        let angleDepth = 0;
+                        let typeToks = 0;
+                        while (k < stopIdx) {
+                            const tk = w[k];
+                            if (angleDepth === 0 && typeToks > 0 && nl[k] &&
+                                !continuesAcrossNewline(w[k - 1], tk, false, false, prefixBangAt.has(k - 1), w[k - 2])) {
+                                break;
+                            }
+                            if (tk === '(' || tk === '[' || tk === '{') {
+                                const pairEnd = ends.get(k);
+                                k = pairEnd !== undefined ? pairEnd + 1 : k + 1;
+                                typeToks++;
+                                continue;
+                            }
+                            if (tk === '<') { angleDepth++; k++; typeToks++; continue; }
+                            if (tk === '<<') { angleDepth += 2; k++; typeToks++; continue; }
+                            if (tk === '>' && angleDepth > 0) { angleDepth--; k++; typeToks++; continue; }
+                            if (angleDepth === 0) {
+                                if (((tk === 'as' || tk === 'satisfies') && w[k - 1] !== '.') ||
+                                    tk === '=' || tk === '==' || tk === '!=' ||
+                                    tk === '>' ||
+                                    tk === ';' || tk === ',' || tk === '?' || tk === ':' || tk === '+' || tk === '-' ||
+                                    tk === '*' || tk === '/' || tk === '%' || tk === '??' || tk === ')' ||
+                                    tk === ']' || tk === '}' || (tk === '&' && w[k + 1] === '&') || (tk === '|' && w[k + 1] === '|')) {
+                                    break;
+                                }
+                                if (tk === '!' && typeToks > 0) break;
+                            }
+                            k++;
+                            typeToks++;
+                        }
+                        if (typeToks === 0) break;
+                        continue;
+                    }
+                    break;
+                }
+                return k;
+            };
+            const envTargetBounds = (startIdx, endIdx) => {
+                let before = startIdx - 1;
+                let after = endIdx + 1;
+                while (before >= 0 && after < w.length) {
+                    if (w[before] === '(') {
+                        const closeIdx = ends.get(before);
+                        if (closeIdx !== undefined && closeIdx >= after && advanceEnvPostfix(after, closeIdx) === closeIdx) {
+                            before--;
+                            after = closeIdx + 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                after = advanceEnvPostfix(after, w.length);
+                return { before, after };
+            };
+            const isOptionalChainAt = (idx) => w[idx] === '?' && w[idx + 1] === '.';
             if (word === 'Deno') {
                 if (w[j + 2] === '.' && w[j + 3] === 'get') variable(firstArgument(j + 4));
-            } else if (w[j + 2] === '.') variable(w[j + 3], vite);
-            else if (w[j + 2] === '[' && w[j + 4] === ']') variable(literals.get(j + 3), vite);
+            } else if (w[j + 2] === '.') {
+                const { before, after: afterIdx } = envTargetBounds(i, j + 3);
+                const isDirectAssign = w[afterIdx] === '=';
+                const isDeleteTarget = w[before] === 'delete' && w[afterIdx] !== '.' && w[afterIdx] !== '[' && !isOptionalChainAt(afterIdx);
+                if (!isDirectAssign && !isDeleteTarget) variable(w[j + 3], vite);
+            } else if (w[j + 2] === '[' && w[j + 4] === ']') {
+                const { before, after: afterIdx } = envTargetBounds(i, j + 4);
+                const isDirectAssign = w[afterIdx] === '=';
+                const isDeleteTarget = w[before] === 'delete' && w[afterIdx] !== '.' && w[afterIdx] !== '[' && !isOptionalChainAt(afterIdx);
+                if (!isDirectAssign && !isDeleteTarget) variable(literals.get(j + 3), vite);
+            }
         } else if (word === 'envOr' || word === 'envInt' || word === 'envBool') {
             variable(firstArgument(i + 1));
         }
     }
-    return { symbols: [...symbols], imports: [...imports], env: [...env] };
+    const result = { symbols: [...symbols], imports: [...imports], env: [...env] };
+    importKindsByResult.set(result, importKinds);
+    return result;
 }

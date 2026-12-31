@@ -51,6 +51,7 @@ const ONTOLOGY_NODE_KINDS = new Set([
     'org',
 ]);
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
+const HEX_DIGEST_RE = /^[0-9a-f]+$/i;
 
 const CANONICAL_STACK_META = Object.freeze({
     'node-esm': Object.freeze({
@@ -353,22 +354,36 @@ function computeShortBrickDigest(payload) {
 }
 
 /**
- * Parse `{ brickId, hash }` from a `brick:<brickId>@<hash>` or `<brickId>@<hash>` identifier.
+ * Return the current UTC calendar date (`YYYY-MM-DD`) for horizon comparisons.
+ *
+ * @returns {string}
+ */
+function currentUtcDate() {
+    return new Date().toISOString().slice(0, 10);
+}
+
+/**
+ * Parse `{ brickId, hash, orgSuffix }` from a `brick:<brickId>@<hash>[~<org>]` or `<brickId>@<hash>[~<org>]` identifier.
  *
  * @param {unknown} rawId
- * @returns {{ brickId: string, hash: string }}
+ * @returns {{ brickId: string, hash: string, orgSuffix: string }}
  */
 function parseBrickLogicalId(rawId) {
     const stripped = normalizeEntitySlug(rawId, 'brick');
-    if (!stripped) return { brickId: '', hash: '' };
+    if (!stripped) return { brickId: '', hash: '', orgSuffix: '' };
     const atIdx = stripped.indexOf('@');
     if (atIdx > 0) {
+        const afterAt = stripped.slice(atIdx + 1);
+        const tildeIdx = afterAt.indexOf('~');
+        const rawHash = tildeIdx >= 0 ? afterAt.slice(0, tildeIdx) : afterAt;
+        const rawOrgSuffix = tildeIdx >= 0 ? afterAt.slice(tildeIdx + 1) : '';
         return {
             brickId: stripped.slice(0, atIdx).trim(),
-            hash: sanitizeBrickHashToken(stripped.slice(atIdx + 1)),
+            hash: sanitizeBrickHashToken(rawHash),
+            orgSuffix: rawOrgSuffix ? normalizeEntitySlug(rawOrgSuffix, 'org').toLowerCase() : '',
         };
     }
-    return { brickId: stripped.trim(), hash: '' };
+    return { brickId: stripped.trim(), hash: '', orgSuffix: '' };
 }
 
 /**
@@ -411,7 +426,7 @@ function buildDefaultOntologyPath(id, kind) {
     if (kind === 'brick' || cleanId.startsWith('brick:')) {
         const { brickId, hash } = parseBrickLogicalId(cleanId);
         const safeBrick = (scrubSensitiveText(brickId) || 'unknown').replace(/[^A-Za-z0-9_-]+/g, '-');
-        const suffix = hash ? `@${hash.slice(0, 12)}` : '';
+        const suffix = hash ? `/${hash.slice(0, 12)}` : '';
         return `ontology/bricks/${safeBrick}${suffix}.json`;
     }
     const safeSlug = cleanId.replace(/:/g, '/').replace(/[^A-Za-z0-9/_-]+/g, '-');
@@ -433,12 +448,19 @@ function isOntologyNodeActiveAt(node, asOf = null, nodeById = null) {
     const cleanAsOf = asOfCheck.ok ? asOfCheck.value : null;
     const nodeValidFrom = extractIsoDate(node.validFrom);
     const nodeRetiredAt = extractIsoDate(node.retiredAt);
+    const todayUtc = currentUtcDate();
     if (!cleanAsOf) {
-        return node.isCurrent !== false && !nodeRetiredAt;
+        if (node.isCurrent === false) return false;
+        if (nodeValidFrom && nodeValidFrom > todayUtc) return false;
+        if (nodeRetiredAt && nodeRetiredAt <= todayUtc) return false;
+        return true;
     }
     const validOk = !nodeValidFrom || nodeValidFrom <= cleanAsOf;
     if (!validOk) return false;
     if (nodeRetiredAt) {
+        if (node.isCurrent === false && nodeRetiredAt > todayUtc && cleanAsOf >= todayUtc) {
+            return false;
+        }
         return cleanAsOf < nodeRetiredAt;
     }
     if (node.isCurrent === false) {
@@ -592,11 +614,27 @@ export function compileExchangeSnapshotToHydraGraph(
     const edgeByKey = new Map();
     /** @type {Map<string, string[]>} */
     const brickAliasIndex = new Map();
-    /** @type {Array<{ newerId: string, olderRef: string }>} */
+    /** @type {Map<string, Map<string, string[]>>} */
+    const orgBrickAliasIndex = new Map();
+    /** @type {Map<string, string[]>} */
+    const supersedesOutAdj = new Map();
+    /** @type {Array<{ newerId: string, olderRef: string, orgId?: string }>} */
     const pendingSupersedes = [];
     /** @type {object | null} */
     let compileError = null;
     let brickNodeCount = 0;
+    const todayUtc = currentUtcDate();
+
+    const recordSupersedesAdj = (newerId, olderId) => {
+        let list = supersedesOutAdj.get(newerId);
+        if (!list) {
+            list = [];
+            supersedesOutAdj.set(newerId, list);
+        }
+        if (!list.includes(olderId)) {
+            list.push(olderId);
+        }
+    };
 
     const registerBrickAlias = (alias, canonicalId) => {
         const key = String(alias ?? '').trim();
@@ -614,12 +652,53 @@ export function compileExchangeSnapshotToHydraGraph(
         }
     };
 
+    const registerOrgBrickAlias = (orgSlug, alias, canonicalId) => {
+        const normOrg = String(orgSlug ?? '').trim().toLowerCase() || 'unowned';
+        const key = String(alias ?? '').trim();
+        if (!key || FORBIDDEN_OBJECT_KEYS.has(key) || FORBIDDEN_OBJECT_KEYS.has(normOrg)) return;
+        let orgMap = orgBrickAliasIndex.get(normOrg);
+        if (!orgMap) {
+            orgMap = new Map();
+            orgBrickAliasIndex.set(normOrg, orgMap);
+        }
+        for (const variant of [key, key.toLowerCase()]) {
+            if (FORBIDDEN_OBJECT_KEYS.has(variant)) continue;
+            let bucket = orgMap.get(variant);
+            if (!bucket) {
+                bucket = [];
+                orgMap.set(variant, bucket);
+            }
+            if (!bucket.includes(canonicalId)) {
+                bucket.push(canonicalId);
+            }
+        }
+    };
+
     const upsertNode = (raw) => {
         if (compileError) return null;
         const cleanId = scrubSensitiveText(String(raw.id ?? '').trim());
         if (!cleanId || FORBIDDEN_OBJECT_KEYS.has(cleanId)) return null;
         if (nodeById.has(cleanId)) {
-            return nodeById.get(cleanId);
+            const existing = nodeById.get(cleanId);
+            const existingKind = existing?.kind || inferOntologyNodeKind(cleanId);
+            const incomingKind = scrubSensitiveText(String(raw.kind || inferOntologyNodeKind(cleanId)).trim()) || 'ontology_entity';
+            if (existingKind === 'brick' || incomingKind === 'brick' || cleanId.startsWith('brick:')) {
+                const existingOrg = String(existing?.orgId || '').toLowerCase();
+                const incomingOrg =
+                    typeof raw.orgId === 'string' && raw.orgId.trim()
+                        ? normalizeEntitySlug(raw.orgId, 'org').toLowerCase()
+                        : '';
+                if (existingOrg !== incomingOrg) {
+                    compileError = errorEnvelope(
+                        'BRICK_OWNERSHIP_CONFLICT',
+                        `Brick node "${cleanId}" is defined by conflicting organizations ("${existingOrg || 'unowned'}" vs "${incomingOrg || 'unowned'}").`,
+                        { id: cleanId, existingOrgId: existingOrg || null, incomingOrgId: incomingOrg || null },
+                        tool
+                    );
+                    return null;
+                }
+            }
+            return existing;
         }
 
         const kind = scrubSensitiveText(String(raw.kind || inferOntologyNodeKind(cleanId)).trim()) || 'ontology_entity';
@@ -658,18 +737,25 @@ export function compileExchangeSnapshotToHydraGraph(
             return null;
         }
 
+        const nodeOrgSlug =
+            typeof raw.orgId === 'string' && raw.orgId.trim()
+                ? normalizeEntitySlug(raw.orgId, 'org').toLowerCase()
+                : '';
         const candidateSupersededBy = raw.supersededBy
             ? scrubSensitiveText(String(raw.supersededBy).trim())
             : null;
         if (candidateSupersededBy) {
-            pendingSupersedes.push({ newerId: candidateSupersededBy, olderRef: cleanId });
+            pendingSupersedes.push({
+                newerId: candidateSupersededBy,
+                olderRef: cleanId,
+                orgId: nodeOrgSlug || (isBrickNode ? 'unowned' : undefined),
+            });
         }
+        const isNotYetRetired = !retiredAt || retiredAt > todayUtc;
         const isCurrent =
             typeof raw.isCurrent === 'boolean'
-                ? candidateSupersededBy
-                    ? !retiredAt
-                    : raw.isCurrent
-                : !retiredAt;
+                ? raw.isCurrent && isNotYetRetired
+                : isNotYetRetired;
 
         const node = {
             id: cleanId,
@@ -746,6 +832,9 @@ export function compileExchangeSnapshotToHydraGraph(
                 edgeObj.reason = scrubSensitiveText(extraReason.trim());
             }
             edgeByKey.set(key, edgeObj);
+            if (cleanType === 'SUPERSEDES') {
+                recordSupersedesAdj(cleanFrom, cleanTo);
+            }
         }
     };
 
@@ -893,6 +982,22 @@ export function compileExchangeSnapshotToHydraGraph(
                 parsedBrick?.brickId ||
                 (kind === 'moe_profile' ? normalizeMoeSlug(rawId) : normalizeEntitySlug(rawId, kind));
 
+            const explicitNodeOrgRaw =
+                rawNode.orgId ??
+                rawNode.org ??
+                rawNode.ontology?.orgId ??
+                rawNode.lineage?.orgId ??
+                rawNode.publisher?.orgId;
+            const explicitNodeOrgSlug =
+                typeof explicitNodeOrgRaw === 'string' && explicitNodeOrgRaw.trim()
+                    ? normalizeEntitySlug(explicitNodeOrgRaw, 'org').toLowerCase()
+                    : '';
+            const fallbackNodeOrgFromSuffix =
+                parsedBrick?.orgSuffix && parsedBrick.orgSuffix !== 'unowned'
+                    ? parsedBrick.orgSuffix
+                    : '';
+            const resolvedNodeOrgSlug = explicitNodeOrgSlug || fallbackNodeOrgFromSuffix;
+
             const created = upsertNode({
                 id: rawId,
                 kind,
@@ -914,12 +1019,7 @@ export function compileExchangeSnapshotToHydraGraph(
                           ? !parsedPort.namespaced
                           : undefined,
                 portNamespace: rawNode.portNamespace || parsedPort?.namespace || undefined,
-                orgId:
-                    rawNode.orgId ??
-                    rawNode.org ??
-                    rawNode.ontology?.orgId ??
-                    rawNode.lineage?.orgId ??
-                    rawNode.publisher?.orgId,
+                orgId: resolvedNodeOrgSlug || undefined,
                 validFrom: rawNode.validFrom ?? rawNode.ontology?.validFrom ?? rawNode.createdAt,
                 retiredAt: rawNode.retiredAt ?? rawNode.ontology?.retiredAt,
                 isCurrent: rawNode.isCurrent,
@@ -927,21 +1027,40 @@ export function compileExchangeSnapshotToHydraGraph(
             });
 
             if (created && (kind === 'brick' || created.id.startsWith('brick:'))) {
+                const nodeOrgSlug =
+                    typeof created.orgId === 'string' && created.orgId.trim()
+                        ? normalizeEntitySlug(created.orgId, 'org').toLowerCase()
+                        : '';
+                const orgKeyForAlias = nodeOrgSlug || 'unowned';
                 registerBrickAlias(created.id, created.id);
+                registerOrgBrickAlias(orgKeyForAlias, created.id, created.id);
                 if (parsedBrick?.brickId && parsedBrick.hash) {
+                    const isHexDigestHash = HEX_DIGEST_RE.test(parsedBrick.hash);
                     if (HEX_64_RE.test(parsedBrick.hash)) {
                         registerBrickAlias(parsedBrick.hash, created.id);
+                        registerOrgBrickAlias(orgKeyForAlias, parsedBrick.hash, created.id);
                     }
-                    registerBrickAlias(`${parsedBrick.brickId}@${parsedBrick.hash}`, created.id);
-                    registerBrickAlias(
-                        `${parsedBrick.brickId}@${parsedBrick.hash.slice(0, 12)}`,
-                        created.id
-                    );
+                    const baseWithPrefix = `brick:${parsedBrick.brickId}@${parsedBrick.hash}`;
+                    const baseShort = `${parsedBrick.brickId}@${parsedBrick.hash}`;
+                    registerBrickAlias(baseWithPrefix, created.id);
+                    registerBrickAlias(baseShort, created.id);
+                    registerOrgBrickAlias(orgKeyForAlias, baseWithPrefix, created.id);
+                    registerOrgBrickAlias(orgKeyForAlias, baseShort, created.id);
+                    if (isHexDigestHash && parsedBrick.hash.length > 12) {
+                        const baseShort12 = `${parsedBrick.brickId}@${parsedBrick.hash.slice(0, 12)}`;
+                        registerBrickAlias(baseShort12, created.id);
+                        registerOrgBrickAlias(orgKeyForAlias, baseShort12, created.id);
+                    }
+                    if (isHexDigestHash && parsedBrick.hash.length > 8) {
+                        const baseShort8 = `${parsedBrick.brickId}@${parsedBrick.hash.slice(0, 8)}`;
+                        registerBrickAlias(baseShort8, created.id);
+                        registerOrgBrickAlias(orgKeyForAlias, baseShort8, created.id);
+                    }
                 }
                 const supRaw = rawNode.supersedes ?? rawNode.ontology?.supersedes;
                 const supList = Array.isArray(supRaw) ? supRaw : supRaw ? [supRaw] : [];
                 for (const olderRef of uniqueSafeStrings(supList)) {
-                    pendingSupersedes.push({ newerId: created.id, olderRef });
+                    pendingSupersedes.push({ newerId: created.id, olderRef, orgId: orgKeyForAlias });
                 }
             }
         }
@@ -1043,6 +1162,102 @@ export function compileExchangeSnapshotToHydraGraph(
     }
 
     const rawBricks = Array.isArray(unwrapped.bricks) ? unwrapped.bricks : [];
+    // Pre-scan base `brickId@hash` keys across orgs so colliding cross-org definitions get order-independent org-scoped IDs.
+    /** @type {Map<string, Set<string>>} */
+    const orgsByBaseBrickKey = new Map();
+    const resolveRawBrickOrg = (rawBrick, ont, isSealedBrick, parsedFromId) => {
+        const brickOrgRaw = isSealedBrick
+            ? (rawBrick.lineage?.orgId ??
+              rawBrick.blueprint?.orgId ??
+              ont.orgId ??
+              rawBrick.orgId ??
+              rawBrick.org ??
+              rawBrick.publisher?.orgId ??
+              null)
+            : (rawBrick.orgId ??
+              rawBrick.org ??
+              ont.orgId ??
+              rawBrick.lineage?.orgId ??
+              rawBrick.publisher?.orgId ??
+              rawBrick.blueprint?.orgId ??
+              null);
+        const explicitOrg =
+            typeof brickOrgRaw === 'string' && brickOrgRaw.trim()
+                ? normalizeEntitySlug(brickOrgRaw, 'org').toLowerCase()
+                : '';
+        if (explicitOrg) return explicitOrg;
+        return parsedFromId?.orgSuffix && parsedFromId.orgSuffix !== 'unowned'
+            ? parsedFromId.orgSuffix
+            : '';
+    };
+    const resolveRawBrickIdentity = (rawEntry) => {
+        if (!isPlainObject(rawEntry)) return null;
+        const rawBrick = isPlainObject(rawEntry.bundle)
+            ? {
+                  ...rawEntry.bundle,
+                  ...(rawEntry.ontology !== undefined && rawEntry.bundle.ontology === undefined
+                      ? { ontology: rawEntry.ontology }
+                      : {}),
+              }
+            : rawEntry;
+        const hasBlueprintOnt = isPlainObject(rawBrick.blueprint?.ontology);
+        const hasTopOnt = isPlainObject(rawBrick.ontology);
+        const ont = hasBlueprintOnt
+            ? rawBrick.blueprint.ontology
+            : hasTopOnt
+              ? rawBrick.ontology
+              : {};
+        const parsedFromId =
+            typeof rawBrick.id === 'string'
+                ? parseBrickLogicalId(scrubSensitiveText(rawBrick.id))
+                : { brickId: '', hash: '', orgSuffix: '' };
+        const rawBrickIdent = scrubSensitiveText(
+            String(
+                rawBrick.brickId ||
+                    rawBrick.blueprint?.id ||
+                    parsedFromId.brickId ||
+                    rawBrick.name ||
+                    ''
+            ).trim()
+        );
+        const brickId = rawBrickIdent
+            .replace(/[^A-Za-z0-9_-]+/g, '-')
+            .replace(/^-+|-+$/g, '');
+        if (!brickId || FORBIDDEN_OBJECT_KEYS.has(brickId)) return null;
+        const isSealedBrick =
+            rawBrick.format === 'krusch-sealed-brick/v1' || isPlainObject(rawBrick.blueprint);
+        const cleanOrg = resolveRawBrickOrg(rawBrick, ont, isSealedBrick, parsedFromId);
+        const explicitHash = sanitizeBrickHashToken(
+            rawBrick.lineage?.sourceHash ||
+                rawBrick.sourceHash ||
+                rawBrick.hash ||
+                rawBrick.version ||
+                ont.version ||
+                parsedFromId.hash ||
+                ''
+        );
+        const resolvedHash =
+            explicitHash ||
+            computeShortBrickDigest({
+                brickId,
+                name: rawBrick.name || '',
+                summary: rawBrick.summary || '',
+                source: rawBrick.source || '',
+                validFrom: ont.validFrom || rawBrick.validFrom || rawBrick.createdAt || '',
+            });
+        return { baseKey: `brick:${brickId}@${resolvedHash}`, cleanOrg };
+    };
+    for (const rawEntry of rawBricks) {
+        const meta = resolveRawBrickIdentity(rawEntry);
+        if (!meta) continue;
+        let orgSet = orgsByBaseBrickKey.get(meta.baseKey);
+        if (!orgSet) {
+            orgSet = new Set();
+            orgsByBaseBrickKey.set(meta.baseKey, orgSet);
+        }
+        orgSet.add(meta.cleanOrg);
+    }
+
     for (const rawEntry of rawBricks) {
         if (compileError) break;
         if (!isPlainObject(rawEntry)) continue;
@@ -1104,7 +1319,7 @@ export function compileExchangeSnapshotToHydraGraph(
         const parsedFromId =
             typeof rawBrick.id === 'string'
                 ? parseBrickLogicalId(scrubSensitiveText(rawBrick.id))
-                : { brickId: '', hash: '' };
+                : { brickId: '', hash: '', orgSuffix: '' };
         const rawBrickIdent = scrubSensitiveText(
             String(
                 rawBrick.brickId ||
@@ -1121,21 +1336,7 @@ export function compileExchangeSnapshotToHydraGraph(
 
         const isSealedBrick =
             rawBrick.format === 'krusch-sealed-brick/v1' || isPlainObject(rawBrick.blueprint);
-        const brickOrgRaw = isSealedBrick
-            ? (rawBrick.lineage?.orgId ??
-              rawBrick.blueprint?.orgId ??
-              ont.orgId ??
-              rawBrick.orgId ??
-              rawBrick.org ??
-              rawBrick.publisher?.orgId ??
-              null)
-            : (rawBrick.orgId ??
-              rawBrick.org ??
-              ont.orgId ??
-              rawBrick.lineage?.orgId ??
-              rawBrick.publisher?.orgId ??
-              rawBrick.blueprint?.orgId ??
-              null);
+        const cleanBrickOrg = resolveRawBrickOrg(rawBrick, ont, isSealedBrick, parsedFromId);
 
         const explicitHash = sanitizeBrickHashToken(
             rawBrick.lineage?.sourceHash ||
@@ -1156,10 +1357,12 @@ export function compileExchangeSnapshotToHydraGraph(
                 validFrom: ont.validFrom || rawBrick.validFrom || rawBrick.createdAt || '',
             });
 
-        const canonicalBrickNodeId =
-            typeof rawBrick.id === 'string' && rawBrick.id.trim().startsWith('brick:') && rawBrick.id.includes('@')
-                ? `brick:${brickId}@${resolvedHash}`
-                : `brick:${brickId}@${resolvedHash}`;
+        const baseBrickNodeId = `brick:${brickId}@${resolvedHash}`;
+        const orgCollisionSet = orgsByBaseBrickKey.get(baseBrickNodeId);
+        const hasCrossOrgCollision = Boolean(orgCollisionSet && orgCollisionSet.size > 1);
+        const canonicalBrickNodeId = hasCrossOrgCollision
+            ? `${baseBrickNodeId}~${(cleanBrickOrg || 'unowned').replace(/[^A-Za-z0-9_-]+/g, '-')}`
+            : baseBrickNodeId;
 
         const stacks = uniqueSafeStrings(
             ont.stacks || ont.targetStacks || ont.targetsStacks || rawBrick.stacks || []
@@ -1214,7 +1417,7 @@ export function compileExchangeSnapshotToHydraGraph(
             symbols: uniqueSafeStrings([brickId, ...capabilities]),
             synonyms: uniqueSafeStrings(rawBrick.synonyms || []),
             brickId,
-            orgId: brickOrgRaw,
+            orgId: cleanBrickOrg || null,
             validFrom,
             retiredAt,
             isCurrent: rawBrick.isCurrent,
@@ -1222,23 +1425,43 @@ export function compileExchangeSnapshotToHydraGraph(
         });
         if (!brickNode) continue;
 
+        const orgKeyForAlias = cleanBrickOrg || 'unowned';
         registerBrickAlias(canonicalBrickNodeId, brickNode.id);
+        registerOrgBrickAlias(orgKeyForAlias, canonicalBrickNodeId, brickNode.id);
+        registerOrgBrickAlias(orgKeyForAlias, baseBrickNodeId, brickNode.id);
+        registerOrgBrickAlias(orgKeyForAlias, `${brickId}@${resolvedHash}`, brickNode.id);
+        const isHexDigestHash = HEX_DIGEST_RE.test(resolvedHash);
         if (HEX_64_RE.test(resolvedHash)) {
-            registerBrickAlias(resolvedHash, brickNode.id);
+            registerOrgBrickAlias(orgKeyForAlias, resolvedHash, brickNode.id);
+            if (!hasCrossOrgCollision) {
+                registerBrickAlias(resolvedHash, brickNode.id);
+            }
         }
-        registerBrickAlias(`${brickId}@${resolvedHash}`, brickNode.id);
-        if (resolvedHash.length > 12) {
-            registerBrickAlias(`${brickId}@${resolvedHash.slice(0, 12)}`, brickNode.id);
+        if (!hasCrossOrgCollision) {
+            registerBrickAlias(`${brickId}@${resolvedHash}`, brickNode.id);
         }
-        if (resolvedHash.length > 8) {
-            registerBrickAlias(`${brickId}@${resolvedHash.slice(0, 8)}`, brickNode.id);
+        if (isHexDigestHash && resolvedHash.length > 12) {
+            registerOrgBrickAlias(orgKeyForAlias, `${brickId}@${resolvedHash.slice(0, 12)}`, brickNode.id);
+            if (!hasCrossOrgCollision) {
+                registerBrickAlias(`${brickId}@${resolvedHash.slice(0, 12)}`, brickNode.id);
+            }
+        }
+        if (isHexDigestHash && resolvedHash.length > 8) {
+            registerOrgBrickAlias(orgKeyForAlias, `${brickId}@${resolvedHash.slice(0, 8)}`, brickNode.id);
+            if (!hasCrossOrgCollision) {
+                registerBrickAlias(`${brickId}@${resolvedHash.slice(0, 8)}`, brickNode.id);
+            }
         }
         if (
             typeof rawBrick.id === 'string' &&
             rawBrick.id.trim() &&
             rawBrick.id.includes('@')
         ) {
-            registerBrickAlias(scrubSensitiveText(rawBrick.id.trim()), brickNode.id);
+            const scrubbedRawBrickId = scrubSensitiveText(rawBrick.id.trim());
+            registerOrgBrickAlias(orgKeyForAlias, scrubbedRawBrickId, brickNode.id);
+            if (!hasCrossOrgCollision) {
+                registerBrickAlias(scrubbedRawBrickId, brickNode.id);
+            }
         }
 
         for (const s of stacks) {
@@ -1272,7 +1495,7 @@ export function compileExchangeSnapshotToHydraGraph(
         const supRaw = ont.supersedes ?? rawBrick.supersedes ?? rawBrick.lineage?.supersedes;
         const supList = Array.isArray(supRaw) ? supRaw : supRaw ? [supRaw] : [];
         for (const olderRef of uniqueSafeStrings(supList)) {
-            pendingSupersedes.push({ newerId: brickNode.id, olderRef });
+            pendingSupersedes.push({ newerId: brickNode.id, olderRef, orgId: orgKeyForAlias });
         }
     }
 
@@ -1291,7 +1514,7 @@ export function compileExchangeSnapshotToHydraGraph(
         return false;
     };
 
-    const resolveBrickRef = (ref, excludeId = '') => {
+    const resolveBrickRef = (ref, excludeId = '', scopeOrg = '') => {
         const cleanRef = scrubSensitiveText(String(ref ?? '').trim());
         if (!cleanRef) return null;
 
@@ -1308,19 +1531,30 @@ export function compileExchangeSnapshotToHydraGraph(
             return null;
         }
 
-        const pickCandidate = (key) => {
-            const candidates =
-                brickAliasIndex.get(key) || brickAliasIndex.get(key.toLowerCase()) || [];
+        const pickCandidate = (key, aliasMap) => {
+            if (!aliasMap) return null;
+            const candidates = aliasMap.get(key) || aliasMap.get(key.toLowerCase()) || [];
             const valid = candidates.filter((cid) => cid !== excludeId && nodeById.has(cid));
             return valid.length === 1 ? valid[0] : null;
         };
 
-        const directMatch = pickCandidate(cleanRef);
+        const stripped = normalizeEntitySlug(cleanRef, 'brick');
+        const normScopeOrg = String(scopeOrg || '').trim().toLowerCase();
+        const scopedMap = normScopeOrg ? orgBrickAliasIndex.get(normScopeOrg) : null;
+        if (scopedMap) {
+            const scopedDirect = pickCandidate(cleanRef, scopedMap);
+            if (scopedDirect) return scopedDirect;
+            if (stripped) {
+                const scopedStripped = pickCandidate(stripped, scopedMap);
+                if (scopedStripped) return scopedStripped;
+            }
+        }
+
+        const directMatch = pickCandidate(cleanRef, brickAliasIndex);
         if (directMatch) return directMatch;
 
-        const stripped = normalizeEntitySlug(cleanRef, 'brick');
         if (stripped) {
-            const strippedMatch = pickCandidate(stripped);
+            const strippedMatch = pickCandidate(stripped, brickAliasIndex);
             if (strippedMatch) return strippedMatch;
         }
         return null;
@@ -1329,9 +1563,22 @@ export function compileExchangeSnapshotToHydraGraph(
     // Resolve and sort `:SUPERSEDES` lineage deterministically (`v2 -> v1`)
     const resolvedSupersedes = [];
     const seenSupersedePairs = new Set();
-    for (const { newerId: rawNewer, olderRef } of pendingSupersedes) {
-        const newerCanonicalId = resolveBrickRef(rawNewer) || (nodeById.has(rawNewer) ? rawNewer : null);
-        const olderCanonicalId = resolveBrickRef(olderRef, newerCanonicalId || '');
+    for (const { newerId: rawNewer, olderRef, orgId: entryOrg } of pendingSupersedes) {
+        const newerCanonicalId =
+            resolveBrickRef(rawNewer, '', entryOrg) || (nodeById.has(rawNewer) ? rawNewer : null);
+        const newerNode = newerCanonicalId ? nodeById.get(newerCanonicalId) : null;
+        const newerNodeOrgRaw = newerNode?.orgId;
+        const newerIsBrick = Boolean(
+            newerNode && (newerNode.kind === 'brick' || String(newerNode.id).startsWith('brick:'))
+        );
+        const resolvedScopeOrg =
+            entryOrg ||
+            (typeof newerNodeOrgRaw === 'string' && newerNodeOrgRaw.trim()
+                ? normalizeEntitySlug(newerNodeOrgRaw, 'org').toLowerCase()
+                : newerIsBrick
+                  ? 'unowned'
+                  : '');
+        const olderCanonicalId = resolveBrickRef(olderRef, newerCanonicalId || '', resolvedScopeOrg);
         if (!newerCanonicalId || !olderCanonicalId || newerCanonicalId === olderCanonicalId) continue;
         const pairKey = `${newerCanonicalId}|${olderCanonicalId}`;
         if (seenSupersedePairs.has(pairKey)) continue;
@@ -1364,10 +1611,11 @@ export function compileExchangeSnapshotToHydraGraph(
         while (stack.length > 0) {
             const curr = stack.pop();
             if (curr === newerId) return true;
-            for (const edge of edgeByKey.values()) {
-                if (edge.type === 'SUPERSEDES' && edge.from === curr && !visited.has(edge.to)) {
-                    visited.add(edge.to);
-                    stack.push(edge.to);
+            const nextTargets = supersedesOutAdj.get(curr) || [];
+            for (const nextId of nextTargets) {
+                if (!visited.has(nextId)) {
+                    visited.add(nextId);
+                    stack.push(nextId);
                 }
             }
         }
@@ -1403,13 +1651,18 @@ export function compileExchangeSnapshotToHydraGraph(
             continue;
         }
 
-        olderNode.isCurrent = false;
         olderNode.supersededBy = newerNode.id;
-        if (!olderNode.retiredAt && newerNode.validFrom) {
-            olderNode.retiredAt =
+        if (newerNode.validFrom) {
+            const clampedReplacementDate =
                 olderNode.validFrom && newerNode.validFrom < olderNode.validFrom
                     ? olderNode.validFrom
                     : newerNode.validFrom;
+            if (!olderNode.retiredAt || clampedReplacementDate < olderNode.retiredAt) {
+                olderNode.retiredAt = clampedReplacementDate;
+            }
+        }
+        if (!olderNode.retiredAt || olderNode.retiredAt <= todayUtc) {
+            olderNode.isCurrent = false;
         }
         addOntologyEdge(newerNode.id, olderNode.id, 'SUPERSEDES');
     }
@@ -1545,6 +1798,7 @@ export function mergeOntologyIntoRepoGraph(repoGraph, ontologyGraph, { namespace
     /** @type {Map<string, any>} */
     const mergedEdgesByKey = new Map();
 
+    const todayUtc = currentUtcDate();
     const cloneNode = (rawNode) => {
         if (!isPlainObject(rawNode) || typeof rawNode.id !== 'string' || !rawNode.id.trim()) return null;
         const cleanId = scrubSensitiveText(rawNode.id.trim());
@@ -1557,6 +1811,10 @@ export function mergeOntologyIntoRepoGraph(repoGraph, ontologyGraph, { namespace
             normalizedValidFrom && rawNormalizedRetiredAt && rawNormalizedRetiredAt < normalizedValidFrom
                 ? normalizedValidFrom
                 : rawNormalizedRetiredAt;
+        const isCurrent =
+            cloned.isCurrent === false
+                ? false
+                : !normalizedRetiredAt || normalizedRetiredAt > todayUtc;
         return {
             ...cloned,
             id: cleanId,
@@ -1568,7 +1826,7 @@ export function mergeOntologyIntoRepoGraph(repoGraph, ontologyGraph, { namespace
             tokens: Number(cloned.tokens) > 0 ? Number(cloned.tokens) : estimateTokens(content),
             validFrom: normalizedValidFrom,
             retiredAt: normalizedRetiredAt,
-            isCurrent: cloned.isCurrent !== false && !normalizedRetiredAt,
+            isCurrent,
             supersededBy: cloned.supersededBy || null,
         };
     };
@@ -1626,16 +1884,39 @@ export function mergeOntologyIntoRepoGraph(repoGraph, ontologyGraph, { namespace
         bricksByBrickId.get(bid).push(node);
     }
 
-    // Link vendored `bricks/<brickId>/index.(js|ts)` repo AST nodes via `:GOVERNS`
+    // Link vendored `bricks/<brickId>/index.(js|ts)` repo AST nodes via `:GOVERNS` (org-isolated)
+    const graphDefaultRepoOrg =
+        typeof baseRepo.orgId === 'string' && baseRepo.orgId.trim()
+            ? normalizeEntitySlug(baseRepo.orgId, 'org').toLowerCase()
+            : '';
     const governsLinks = [];
     for (const repoNode of baseRepo.nodes) {
         const vendoredBrickId = matchVendoredBrickIdFromRepoNode(repoNode);
         if (!vendoredBrickId) continue;
         const repoNodeCleanId = scrubSensitiveText(String(repoNode.id ?? '').trim());
         if (!repoNodeCleanId || !mergedNodesById.has(repoNodeCleanId)) continue;
+        const rawRepoOrg = repoNode.orgId ?? repoNode.org ?? null;
+        const repoOrg =
+            typeof rawRepoOrg === 'string' && rawRepoOrg.trim()
+                ? normalizeEntitySlug(rawRepoOrg, 'org').toLowerCase()
+                : graphDefaultRepoOrg;
 
         const matchingBricks = bricksByBrickId.get(vendoredBrickId.toLowerCase()) || [];
+        const normalizedBrickOrg = (brickNode) =>
+            typeof brickNode.orgId === 'string' && brickNode.orgId.trim()
+                ? normalizeEntitySlug(brickNode.orgId, 'org').toLowerCase()
+                : '';
+        if (!repoOrg) {
+            const distinctBrickOrgs = new Set(matchingBricks.map(normalizedBrickOrg).filter(Boolean));
+            if (distinctBrickOrgs.size > 1) {
+                continue;
+            }
+        }
         for (const brickNode of matchingBricks) {
+            const brickOrg = normalizedBrickOrg(brickNode);
+            if (repoOrg && repoOrg !== brickOrg) {
+                continue;
+            }
             const added = addMergedEdge({
                 from: brickNode.id,
                 to: repoNodeCleanId,
@@ -1656,9 +1937,35 @@ export function mergeOntologyIntoRepoGraph(repoGraph, ontologyGraph, { namespace
     const mergedEdges = [...mergedEdgesByKey.values()];
     const totalRepoTokens = mergedNodes.reduce((sum, n) => sum + (Number(n.tokens) || 0), 0);
 
-    // Merge ontology facets non-destructively
+    // Merge ontology facets non-destructively (preserving term -> nodeId mappings when present)
     const autoFacet = buildHydraOntologyFacet(mergedNodes);
     const termSet = new Set(autoFacet.terms);
+    const hasMappedTerms =
+        (isPlainObject(baseRepo.ontology) && isPlainObject(baseRepo.ontology.terms)) ||
+        (isPlainObject(baseOnt.ontology) && isPlainObject(baseOnt.ontology.terms));
+    /** @type {Map<string, Set<string>>} */
+    const termNodeMap = new Map();
+    const recordTermMapping = (rawTerm, rawIds = []) => {
+        const ct = scrubSensitiveText(String(rawTerm ?? '').trim());
+        if (!ct || FORBIDDEN_OBJECT_KEYS.has(ct)) return;
+        termSet.add(ct);
+        let idSet = termNodeMap.get(ct);
+        if (!idSet) {
+            idSet = new Set();
+            termNodeMap.set(ct, idSet);
+        }
+        const list = Array.isArray(rawIds) ? rawIds : rawIds ? [rawIds] : [];
+        for (const entry of list) {
+            if (typeof entry !== 'string') continue;
+            const cid = scrubSensitiveText(entry.trim());
+            if (cid && !FORBIDDEN_OBJECT_KEYS.has(cid)) {
+                idSet.add(cid);
+            }
+        }
+    };
+    for (const t of autoFacet.terms) {
+        recordTermMapping(t);
+    }
     const conceptSet = new Set(autoFacet.knownConcepts);
     /** @type {Record<string, string>} */
     const mergedSynonyms = { ...autoFacet.synonyms };
@@ -1667,13 +1974,11 @@ export function mergeOntologyIntoRepoGraph(repoGraph, ontologyGraph, { namespace
         if (!isPlainObject(srcOnt)) continue;
         if (Array.isArray(srcOnt.terms)) {
             for (const t of srcOnt.terms) {
-                const ct = scrubSensitiveText(String(t ?? '').trim());
-                if (ct && !FORBIDDEN_OBJECT_KEYS.has(ct)) termSet.add(ct);
+                recordTermMapping(t);
             }
         } else if (isPlainObject(srcOnt.terms)) {
-            for (const k of Object.keys(srcOnt.terms)) {
-                const ck = scrubSensitiveText(k.trim());
-                if (ck && !FORBIDDEN_OBJECT_KEYS.has(ck)) termSet.add(ck);
+            for (const [k, v] of Object.entries(srcOnt.terms)) {
+                recordTermMapping(k, v);
             }
         }
         if (Array.isArray(srcOnt.knownConcepts)) {
@@ -1694,6 +1999,19 @@ export function mergeOntologyIntoRepoGraph(repoGraph, ontologyGraph, { namespace
         }
     }
 
+    /** @type {string[] | Record<string, string[]>} */
+    let mergedTermsOut;
+    if (hasMappedTerms) {
+        /** @type {Record<string, string[]>} */
+        const termsObj = Object.create(null);
+        for (const key of [...termSet].sort()) {
+            termsObj[key] = [...(termNodeMap.get(key) || [])].sort();
+        }
+        mergedTermsOut = termsObj;
+    } else {
+        mergedTermsOut = [...termSet].sort();
+    }
+
     const mergedGraph = /** @type {Record<string, any>} */ (
         scrubSensitiveStrings({
             workspaceName: mergedWorkspaceName,
@@ -1703,7 +2021,7 @@ export function mergeOntologyIntoRepoGraph(repoGraph, ontologyGraph, { namespace
             edges: mergedEdges,
             governsLinks,
             ontology: {
-                terms: [...termSet].sort(),
+                terms: mergedTermsOut,
                 knownConcepts: [...conceptSet].sort(),
                 synonyms: mergedSynonyms,
             },
@@ -1911,6 +2229,7 @@ export async function syncAndQueryBrickOntology({
     }
 
     const edges = Array.isArray(workingGraph.edges) ? workingGraph.edges : [];
+    const todayUtc = currentUtcDate();
     const activeBrickNodes = [];
     const retiredLineage = [];
 
@@ -1919,12 +2238,15 @@ export async function syncAndQueryBrickOntology({
         if (isOntologyNodeActiveAt(node, cleanAsOf, nodeById)) {
             activeBrickNodes.push(node);
         } else {
-            const isRetiredAtHorizon = cleanAsOf
-                ? Boolean(node.retiredAt && cleanAsOf >= node.retiredAt) ||
-                  (node.isCurrent === false &&
-                      !node.retiredAt &&
-                      (!node.validFrom || node.validFrom <= cleanAsOf))
-                : node.isCurrent === false || Boolean(node.retiredAt);
+            const horizon = cleanAsOf || todayUtc;
+            const isRetiredAtHorizon =
+                Boolean(node.retiredAt && horizon >= node.retiredAt) ||
+                (node.isCurrent === false &&
+                    !node.retiredAt &&
+                    (!node.validFrom || node.validFrom <= horizon)) ||
+                (node.isCurrent === false &&
+                    Boolean(node.retiredAt && node.retiredAt > todayUtc) &&
+                    horizon >= todayUtc);
             if (isRetiredAtHorizon) {
                 let directSupersededBy = node.supersededBy || null;
                 if (!directSupersededBy) {
@@ -1974,6 +2296,10 @@ export async function syncAndQueryBrickOntology({
     for (const edge of edges) {
         const prof = profileByBrickNodeId.get(edge.from);
         if (!prof) continue;
+        const targetNode = nodeById.get(edge.to);
+        if (targetNode && !isOntologyNodeActiveAt(targetNode, cleanAsOf, nodeById)) {
+            continue;
+        }
         if (edge.type === 'TARGETS_STACK') {
             const s = normalizeEntitySlug(edge.to, 'stack').toLowerCase();
             if (s && !prof.stacks.includes(s)) prof.stacks.push(s);
@@ -2308,13 +2634,16 @@ export async function syncAndQueryBrickOntology({
 
     /** @type {Map<string, { node: any, hop: number, governedByBrickIds: Set<string>, viaEdgeType: string }>} */
     const callerReachedMap = new Map();
+    /** @type {Map<string, Set<string>>} */
+    const seenGovBricksByNodeId = new Map();
     const astQueue = [];
 
     for (const [govNodeId, entry] of governedRepoMap.entries()) {
+        seenGovBricksByNodeId.set(govNodeId, new Set(entry.governedByBrickIds));
         astQueue.push({
             id: govNodeId,
             hop: 0,
-            governedByBrickIds: entry.governedByBrickIds,
+            governedByBrickIds: new Set(entry.governedByBrickIds),
         });
     }
 
@@ -2332,11 +2661,35 @@ export async function syncAndQueryBrickOntology({
             } else if (edge.to === curr.id && REVERSE_CALLER_EDGE_TYPES.has(edge.type)) {
                 nextRepoId = edge.from;
             }
-            if (!nextRepoId || governedRepoMap.has(nextRepoId)) continue;
+            if (!nextRepoId) continue;
 
             const candidate = nodeById.get(nextRepoId);
             if (!candidate || !isOntologyNodeActiveAt(candidate, cleanAsOf, nodeById)) continue;
             if (ONTOLOGY_NODE_KINDS.has(candidate.kind)) {
+                continue;
+            }
+
+            if (governedRepoMap.has(nextRepoId)) {
+                let seenBids = seenGovBricksByNodeId.get(nextRepoId);
+                if (!seenBids) {
+                    seenBids = new Set();
+                    seenGovBricksByNodeId.set(nextRepoId, seenBids);
+                }
+                const newlyAddedBids = new Set();
+                for (const bid of curr.governedByBrickIds) {
+                    if (!seenBids.has(bid)) {
+                        seenBids.add(bid);
+                        newlyAddedBids.add(bid);
+                    }
+                }
+                if (newlyAddedBids.size > 0) {
+                    recordImpactEdge(edge);
+                    astQueue.push({
+                        id: nextRepoId,
+                        hop: curr.hop + 1,
+                        governedByBrickIds: newlyAddedBids,
+                    });
+                }
                 continue;
             }
 
@@ -2354,14 +2707,28 @@ export async function syncAndQueryBrickOntology({
                 astQueue.push({
                     id: nextRepoId,
                     hop: nextHop,
-                    governedByBrickIds: govSet,
+                    governedByBrickIds: new Set(govSet),
                 });
             } else {
+                const newlyAddedBids = new Set();
                 for (const bid of curr.governedByBrickIds) {
-                    existing.governedByBrickIds.add(bid);
+                    if (!existing.governedByBrickIds.has(bid)) {
+                        existing.governedByBrickIds.add(bid);
+                        newlyAddedBids.add(bid);
+                    }
                 }
-                if (nextHop < existing.hop) {
+                const improvedHop = nextHop < existing.hop;
+                if (improvedHop) {
                     existing.hop = nextHop;
+                }
+                if (improvedHop || newlyAddedBids.size > 0) {
+                    astQueue.push({
+                        id: nextRepoId,
+                        hop: nextHop,
+                        governedByBrickIds: improvedHop
+                            ? new Set(existing.governedByBrickIds)
+                            : newlyAddedBids,
+                    });
                 }
             }
         }

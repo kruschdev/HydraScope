@@ -895,3 +895,129 @@ test('runtime applyWorkspaceDelta handles backslash paths, omitted arrays, and b
     assert.equal(ingestRes.ok, true);
     assert.deepEqual(runtime.getGraph().manualHtmlPaths, [viewer]);
 });
+
+test('R01 HTML surface regressions: 150k classes, payload collision, script scanner, continued expr, entities, HTML cmd, builder trace, multi-hop BFS, perf', (t) => {
+    // 1. 150,000 space-separated class tokens do not overflow the stack.
+    const bigClasses = Array.from({ length: 150000 }, (_, i) => `c${i}`).join(' ');
+    const bigParsed = parseExportedViewerHtml(`<div class="${bigClasses}"></div>`, 'out/big.html');
+    assert.equal(bigParsed.dom[0].names.length, 150000);
+
+    // 2. HTML entities decoded in static attributes.
+    const entParsed = parseExportedViewerHtml('<div id="a&amp;b" data-val="x&quot;y&#39;z&#x21;"></div>', 'out/ent.html');
+    assert.ok(entParsed.dom[0].names.includes('#a&b'));
+    assert.ok(entParsed.dom[0].names.includes('data-val=x"y\'z!'));
+
+    // 3. Inline script scanner handles nested templates and postfix ++/-- before /.
+    const tplParsed = parseExportedViewerHtml(
+        '<script>const s = `a ${`window.__FAKE__={"bad":1}`} b`; let n = 1; const r = n++ / 2; window.__REAL__ = {"ok":1};</script>',
+        'out/tpl.html'
+    );
+    assert.deepEqual(tplParsed.payloadSources.map((p) => p.container), ['__REAL__']);
+
+    // 4. Continued expressions rejected as standalone payload assignments.
+    assert.throws(
+        () => parseExportedViewerHtml('<script>window.__A__ = {"x":1} /* comment */.x;</script>', 'out/cont.html'),
+        /Invalid payload assignment/
+    );
+
+    // 5. Payload container and key identities do not collide (container 'a.b' vs container 'a' key 'b').
+    const fCol = workspace(t);
+    fCol.emit({
+        htmlPath: 'out/col.html',
+        kind: 'spatial-viewer',
+        body: '<div id="scene"></div>',
+        source: `
+            const p = JSON.parse(document.getElementById('a').textContent);
+            console.log(p.b);
+        `,
+        scripts: [
+            [' id="a" type="application/json"', '{"b":1}'],
+            [' id="a.b" type="application/json"', '{}'],
+        ],
+        payloadSources: [
+            { kind: 'json_script_id', container: 'a', keys: ['b'] },
+            { kind: 'json_script_id', container: 'a.b', keys: [] },
+        ],
+    });
+    const colGraph = fCol.compile();
+    const colVerify = verifyHtmlSurfaceParity(colGraph).data;
+    assert.equal(colVerify.unusedPayloadKeys.length, 0);
+    assert.ok(colGraph.nodes.filter((n) => n.id.startsWith('payload:out/col.html:a')).length >= 3);
+
+    // 6. Guarded JS send must not suppress independent HTML data-vcmd command.
+    const fCmd = workspace(t);
+    fCmd.emit({
+        htmlPath: 'out/target.html',
+        kind: 'spatial-viewer',
+        body: '<div id="scene"></div>',
+        source: 'window.addEventListener("message", e => { if (e.data.cmd === "noop") return; });',
+    });
+    fCmd.emit({
+        htmlPath: 'folio/sender.html',
+        kind: 'folio-editorial',
+        body: '<iframe id="v" src="../out/target.html"></iframe><button data-vcmd="missingCmd"></button>',
+        embeddedIframes: [{ iframeId: 'v', relSrc: '../out/target.html' }],
+        scripts: [['', 'function postToViewer(p){ const f=document.getElementById("v"); if(!f) return; f.contentWindow.postMessage(p,"*"); } postToViewer({cmd:"missingCmd"});']],
+    });
+    const cmdReport = verifyHtmlSurfaceParity(fCmd.compile()).data;
+    assert.ok(cmdReport.unmatchedPostMessages.some((m) => m.includes('missingCmd')));
+
+    // 7. Builder-only change and multi-hop reverse iframe/FEEDS_EXPORT BFS.
+    const syntheticGraph = {
+        nodes: [],
+        edges: [
+            { from: 'html:mid.html', to: 'html:outer.html', type: 'EMBEDS_IFRAME' },
+            { from: 'html:leaf.html', to: 'html:mid.html', type: 'EMBEDS_IFRAME' },
+            { from: 'file:src/build.ts', to: 'html:outer.html', type: 'FEEDS_EXPORT' },
+            { from: 'html:outer.html', to: 'html:copy.html', type: 'FEEDS_EXPORT' },
+        ],
+        surfaces: [{ htmlPath: 'leaf.html' }],
+        findings: Object.fromEntries([
+            'missingRequiredDom', 'missingPayloadKeys', 'brokenIframes', 'unmatchedPostMessages',
+            'unmatchedGlobals', 'driftFiles', 'missingOptionalDom', 'orphanHtmlControls',
+            'unmatchedCssSelectors', 'unusedPayloadKeys',
+        ].map((k) => [k, []])),
+    };
+    const traceRes = traceTsChangeToHtml(syntheticGraph, ['src/build.ts']);
+    assert.deepEqual(traceRes.data.affectedHtml, ['copy.html', 'leaf.html', 'mid.html', 'outer.html']);
+
+    // 8. BuilderFile edge emitted during compileHtmlSurfaceGraph.
+    const fB = workspace(t);
+    const mB = fB.spatial();
+    const gB = fB.compile();
+    assert.ok(gB.edges.some((e) => e.from === 'file:' + mB.builderFile && e.to === 'html:' + mB.htmlPath && e.type === 'FEEDS_EXPORT'));
+
+    // 9. Linear CSS selector extraction & 800x800 unmatched attribute selector matching.
+    const manyCss = '<style>' + Array.from({ length: 800 }, (_, i) => `[data-k*="miss${i}"]`).join(',') + '{color:red;}</style>' +
+        Array.from({ length: 800 }, (_, i) => `<div data-k="value-${i}-ok"></div>`).join('');
+    const tPerf = performance.now();
+    const fPerf = workspace(t);
+    fPerf.emit({ htmlPath: 'out/perf.html', kind: 'spatial-viewer', body: manyCss, source: 'export const ok = 1;' });
+    fPerf.compile();
+    assert.ok(performance.now() - tPerf < 1500, 'CSS + contract reconciliation should stay near-linear');
+});
+
+test('R02 html-surface-graph regressions: ASI token classification (++ vs !==) and uppercase hex entities (&#X26;)', () => {
+    // #17: Standalone ++/-- on newline passes ASI; !== / != on newline fails ASI.
+    const incParsed = parseExportedViewerHtml(
+        '<script>let counter = 0;\nwindow.__A__={"x":1}\n++counter;\nwindow.__B__={"y":2}\n--counter;</script>',
+        'out/inc.html'
+    );
+    assert.deepEqual(
+        incParsed.payloadSources.map((p) => p.container),
+        ['__A__', '__B__']
+    );
+
+    assert.throws(
+        () => parseExportedViewerHtml('<script>window.__A__={"x":1}\n!== null;</script>', 'out/neq.html'),
+        /Invalid payload assignment/
+    );
+    assert.throws(
+        () => parseExportedViewerHtml('<script>window.__A__={"x":1}\n!= null;</script>', 'out/ne.html'),
+        /Invalid payload assignment/
+    );
+
+    // #18: Uppercase hex entity &#X26; decodes to &.
+    const entParsed = parseExportedViewerHtml('<div id="a&#X26;b"></div>', 'out/ent.html');
+    assert.ok(entParsed.dom[0].names.includes('#a&b'));
+});

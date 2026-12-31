@@ -674,3 +674,72 @@ test('Carbon Python Delta7 regression: match/case attribute/subscript annotation
         { symbols: ['match'], imports: [], env: [] }
     );
 });
+
+test('R01 Python regressions: src-layout private tools isolation, Unicode identifiers, split namespace packages', async () => {
+    const { scanPython } = await import('../src/engines/python.js');
+    const deps = (g, id) => g.edges.filter((e) => e.type === 'IMPACTS' && e.to === id).map((e) => e.from).sort();
+
+    // 1. Unicode identifiers preserved without truncation.
+    const uni = scanPython('café = 1\nclass Café:\n    pass\nfrom pkg.café import über\n');
+    assert.deepEqual(uni.symbols, ['café', 'Café']);
+    assert.ok(uni.imports.some((imp) => imp.base.parts.join('.') === 'pkg.café' && imp.name === 'über'));
+
+    // 2. Private tools/ under a package with explicit src/ layout must NOT leak into unrelated services.
+    const leaked = compileArtifactsToGraph([
+        { id: 'pkg_init', path: 'packages/lib/src/lib/__init__.py', content: '' },
+        { id: 'pkg_tool', path: 'packages/lib/tools/__init__.py', content: 'SECRET = 1' },
+        { id: 'svc_main', path: 'services/app/main.py', content: 'import tools\nimport lib\n' },
+    ]);
+    assert.deepEqual(deps(leaked, 'svc_main'), ['pkg_init']);
+
+    // 3. Split PEP 420 namespace packages resolve unique submodules across roots while rejecting ambiguity.
+    const ns = compileArtifactsToGraph([
+        { id: 'ns_one', path: 'packages/a/ns/one.py', content: 'X = 1' },
+        { id: 'ns_two', path: 'packages/b/ns/two.py', content: 'Y = 2' },
+        { id: 'ns_dup_a', path: 'packages/a/ns/dup.py', content: 'A = 1' },
+        { id: 'ns_dup_b', path: 'packages/b/ns/dup.py', content: 'B = 2' },
+        { id: 'caller', path: 'services/app/main.py', content: 'import ns.one\nfrom ns import two\nfrom ns import dup\n' },
+    ]);
+    assert.deepEqual(deps(ns, 'caller'), ['ns_one', 'ns_two']);
+});
+
+test('R02 Python regressions: local regular package shadows shared fallback; split PEP 420 namespace from inside namespace root', () => {
+    const deps = (g, id) => g.edges.filter((e) => e.type === 'IMPACTS' && e.to === id).map((e) => e.from).sort();
+
+    // #15: Local regular package shadow/__init__.py must NOT fall back to shared packages/lib/src/shadow/nested.py.
+    const shadowed = compileArtifactsToGraph([
+        { id: 'local_shadow', path: 'services/app/shadow/__init__.py', content: '' },
+        { id: 'shared_nested', path: 'packages/lib/src/shadow/nested.py', content: 'V = 1' },
+        { id: 'app_main', path: 'services/app/main.py', content: 'import shadow.nested\n' },
+        { id: 'app_from', path: 'services/app/other.py', content: 'from shadow import nested\n' },
+    ]);
+    assert.deepEqual(deps(shadowed, 'app_main'), []);
+    assert.deepEqual(deps(shadowed, 'app_from'), ['local_shadow']);
+
+    // #16: Split PEP 420 namespace import from inside a namespace root resolves sibling namespace module.
+    const splitNs = compileArtifactsToGraph([
+        { id: 'ns_one', path: 'packages/a/src/ns/one.py', content: 'from ns import two\n' },
+        { id: 'ns_two', path: 'packages/b/src/ns/two.py', content: 'Y = 2\n' },
+    ]);
+    assert.deepEqual(deps(splitNs, 'ns_one'), ['ns_two']);
+});
+
+test('R03 Python regressions: dotted split-namespace PEP 420 imports and regular package shadowing', () => {
+    const deps = (g, id) => g.edges.filter((e) => e.type === 'IMPACTS' && e.to === id).map((e) => e.from).sort();
+
+    // #13: Dotted split-namespace imports must not treat terminal leaf module as a blocking regular package.
+    const dottedNs = compileArtifactsToGraph([
+        { id: 'ns_one', path: 'packages/a/src/ns/one.py', content: 'import ns.two\nfrom ns.two import X\nimport ns.sub.y\n' },
+        { id: 'ns_two', path: 'packages/b/src/ns/two.py', content: 'X = 2\n' },
+        { id: 'ns_sub_y', path: 'packages/c/src/ns/sub/y.py', content: 'Y = 3\n' },
+    ]);
+    assert.deepEqual(deps(dottedNs, 'ns_one'), ['ns_sub_y', 'ns_two']);
+
+    // Local regular package ns/__init__.py still shadows split-namespace fallback.
+    const shadowedDotted = compileArtifactsToGraph([
+        { id: 'local_ns', path: 'packages/a/src/ns/__init__.py', content: '' },
+        { id: 'local_one', path: 'packages/a/src/ns/one.py', content: 'import ns.two\nfrom ns.two import X\n' },
+        { id: 'remote_two', path: 'packages/b/src/ns/two.py', content: 'X = 2\n' },
+    ]);
+    assert.deepEqual(deps(shadowedDotted, 'local_one'), []);
+});

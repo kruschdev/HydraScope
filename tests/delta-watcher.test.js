@@ -13,6 +13,7 @@ import {
     applyFileDeltas,
     diffGraphs,
 } from '../src/engines/delta-compiler.js';
+import { createWorkspaceWatcher } from '../src/engines/workspace-watcher.js';
 import { createHydraOpenCypherClient } from '../src/connectors/hydradb-client.js';
 import {
     buildVectorIndex,
@@ -574,5 +575,940 @@ test('9. Regression: precomputed surrogateId tombstone, non-deadlocking watcher 
     } finally {
         await runtime.stopWatching();
         fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+});
+
+test('10. R01 delta/watcher regressions: diff props, replacement eviction, data/ delete, maxFiles backfill, EACCES, whitespace paths, watcher lifecycle', async () => {
+    // 1. diffGraphs detects validFrom, synonyms, and edge reason changes.
+    const baseG = {
+        nodes: [{ id: 'a', kind: 'adr', title: 'A', path: 'a.md', tokens: 1, isCurrent: true, validFrom: '2026-01-01', synonyms: ['foo'], content: 'x', symbols: [] }],
+        edges: [{ from: 'a', to: 'a', type: 'GOVERNS', reason: 'old' }],
+    };
+    const nextG = {
+        nodes: [{ id: 'a', kind: 'adr', title: 'A', path: 'a.md', tokens: 1, isCurrent: true, validFrom: '2026-02-01', synonyms: ['bar'], content: 'x', symbols: [] }],
+        edges: [{ from: 'a', to: 'a', type: 'GOVERNS', reason: 'new' }],
+    };
+    const dProp = diffGraphs(baseG, nextG);
+    assert.equal(dProp.hasChanges, true);
+    assert.equal(dProp.updatedNodes.length, 1);
+    assert.equal(dProp.removedEdges.length, 1);
+    assert.equal(dProp.addedEdges.length, 1);
+
+    const repoDir = makeTempRepo();
+    try {
+        // 2. Leading whitespace filename distinct from plain filename in snapshot + delta.
+        fs.writeFileSync(path.join(repoDir, 'src', ' x.js'), 'export const sp = 1;\n');
+        fs.writeFileSync(path.join(repoDir, 'src', 'x.js'), 'export const pl = 2;\n');
+        // 3. Sole source file in data/ dir.
+        fs.mkdirSync(path.join(repoDir, 'data'), { recursive: true });
+        fs.writeFileSync(path.join(repoDir, 'data', 'only.js'), 'export const onlyData = 1;\n');
+        // 4. Extra file beyond maxFiles cap.
+        fs.writeFileSync(path.join(repoDir, 'src', 'zzz.js'), 'export const extra = 9;\n');
+
+        const snapRes = createWorkspaceSnapshot(repoDir, { maxFiles: 50 });
+        assert.equal(snapRes.ok, true);
+        const snap = snapRes.data.snapshot;
+        assert.ok(snap.discoveredFilesByRelPath.has('src/ x.js'));
+        assert.ok(snap.discoveredFilesByRelPath.has('src/x.js'));
+
+        // File-to-directory replacement evicts previously tracked node.
+        const helperAbs = path.join(repoDir, 'src', 'helper.js');
+        if (snap.discoveredFilesByRelPath.has('src/helper.js')) {
+            fs.rmSync(helperAbs);
+            fs.mkdirSync(helperAbs);
+            const dirReplace = applyFileDeltas(snap, { changedPaths: ['src/helper.js'] });
+            assert.equal(dirReplace.ok, true);
+            assert.equal(snap.discoveredFilesByRelPath.has('src/helper.js'), false);
+            fs.rmdirSync(helperAbs);
+            fs.writeFileSync(helperAbs, 'export function formatCents(c) { return String(c); }\n');
+        }
+
+        // Deletion of sole source file in data/ evicts stale node.
+        const fullSnapRes = createWorkspaceSnapshot(repoDir, { maxFiles: 50 });
+        assert.equal(fullSnapRes.ok, true);
+        const fullSnap = fullSnapRes.data.snapshot;
+        assert.ok(fullSnap.discoveredFilesByRelPath.has('data/only.js'));
+        fs.rmSync(path.join(repoDir, 'data', 'only.js'));
+        const dataDel = applyFileDeltas(fullSnap, { changedPaths: ['data/only.js'] });
+        assert.equal(dataDel.ok, true);
+        assert.equal(fullSnap.discoveredFilesByRelPath.has('data/only.js'), false);
+
+        // File-to-symlink replacement evicts previously tracked node.
+        const target = path.join(repoDir, 'src', 'x.js');
+        fs.rmSync(path.join(repoDir, 'src', 'fee.js'));
+        fs.symlinkSync(target, path.join(repoDir, 'src', 'fee.js'));
+        const symReplace = applyFileDeltas(fullSnap, { changedPaths: ['src/fee.js'] });
+        assert.equal(symReplace.ok, true);
+        assert.equal(fullSnap.discoveredFilesByRelPath.has('src/fee.js'), false);
+
+        // EACCES during lstatSync must NOT tombstone prior node.
+        const origLstat = fs.lstatSync;
+        fs.lstatSync = (p, opts) => {
+            if (String(p).endsWith(path.join('src', 'x.js'))) {
+                const err = new Error('permission denied');
+                err.code = 'EACCES';
+                throw err;
+            }
+            return origLstat(p, opts);
+        };
+        try {
+            const eaccesRes = applyFileDeltas(fullSnap, { deletedPaths: ['src/x.js'] });
+            assert.equal(eaccesRes.ok, true);
+            assert.equal(fullSnap.discoveredFilesByRelPath.has('src/x.js'), true);
+            assert.ok(eaccesRes.data.rejectedPaths.some((r) => r.reason === 'fs_error' && r.code === 'EACCES'));
+        } finally {
+            fs.lstatSync = origLstat;
+        }
+
+        // Deletion at maxFiles cap triggers full_fallback backfill.
+        const cappedDir = makeTempRepo();
+        try {
+            fs.writeFileSync(path.join(cappedDir, 'src', 'aaa.js'), 'export const a = 1;\n');
+            fs.writeFileSync(path.join(cappedDir, 'src', 'zzz.js'), 'export const z = 2;\n');
+            const capSnapRes = createWorkspaceSnapshot(cappedDir, { maxFiles: 2 });
+            assert.equal(capSnapRes.ok, true);
+            const capSnap = capSnapRes.data.snapshot;
+            assert.equal(capSnap.discoveredFilesByRelPath.size, 2);
+            const firstTracked = [...capSnap.discoveredFilesByRelPath.keys()][0];
+            fs.rmSync(path.join(cappedDir, firstTracked));
+            const backfillRes = applyFileDeltas(capSnap, { deletedPaths: [firstTracked] });
+            assert.equal(backfillRes.ok, true);
+            assert.equal(backfillRes.data.mode, 'full_fallback');
+            assert.equal(backfillRes.data.fallbackReason, 'max_files_backfill');
+            assert.equal(capSnap.discoveredFilesByRelPath.size, 2);
+        } finally {
+            fs.rmSync(cappedDir, { recursive: true, force: true });
+        }
+
+        // Watcher: recursive error cleanly transitions, cancellation during fallback init leaks 0 handles, restart discards stale flushes.
+        const watchDir = makeTempRepo();
+        const origWatch = fs.watch;
+        let emittedErrorWatcher = null;
+        let callCount = 0;
+        fs.watch = (dir, opts, listener) => {
+            callCount += 1;
+            const w = origWatch(dir, opts, listener);
+            if (callCount === 1 && opts?.recursive) emittedErrorWatcher = w;
+            return w;
+        };
+        const deltas = [];
+        const watcher = createWorkspaceWatcher({
+            targetDir: watchDir,
+            debounceMs: 30,
+            onDelta: (payload) => { deltas.push(payload); },
+        });
+        try {
+            const st = watcher.start();
+            assert.equal(st.active, true);
+            if (emittedErrorWatcher) {
+                emittedErrorWatcher.emit('error', new Error('simulated recursive failure'));
+                const afterErr = watcher.getStatus();
+                assert.equal(afterErr.degraded, true);
+                assert.ok(afterErr.lastError?.includes('simulated recursive failure'));
+            }
+            // Cancel and restart rapidly to verify generation guard drops cancelled timers.
+            fs.writeFileSync(path.join(watchDir, 'src', 'fee.js'), 'export const GEN_TEST = 1;\n');
+            watcher.cancel();
+            watcher.start();
+            await new Promise((r) => setTimeout(r, 80));
+            await watcher.stop();
+            assert.equal(watcher.getStatus().active, false);
+        } finally {
+            fs.watch = origWatch;
+            await watcher.stop();
+            fs.rmSync(watchDir, { recursive: true, force: true });
+        }
+
+        // Cancellation inside onError during fallback init must not leave watcher active.
+        const watchDir2 = makeTempRepo();
+        const origWatch2 = fs.watch;
+        fs.watch = () => {
+            const err = new Error('no recursive');
+            err.code = 'ENOSYS';
+            throw err;
+        };
+        let cancelWatcher = null;
+        cancelWatcher = createWorkspaceWatcher({
+            targetDir: watchDir2,
+            onError: () => { cancelWatcher?.cancel(); },
+            onDelta: () => {},
+        });
+        try {
+            const s = cancelWatcher.start();
+            assert.equal(s.active, false);
+        } finally {
+            fs.watch = origWatch2;
+            await cancelWatcher.stop();
+            fs.rmSync(watchDir2, { recursive: true, force: true });
+        }
+    } finally {
+        fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+});
+
+test('R02 delta-compiler regressions: EACCES backfill preservation, failed backfill atomicity, replaced metadata symlink/dir, read-time ENOENT', () => {
+    const writeFile = (root, rel, text) => {
+        const abs = path.join(root, rel);
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, text);
+    };
+    const makeEmptyDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'hydrascope-r02-delta-'));
+    // #5: Backfill on maxFiles cap preserves tracked files hitting EACCES (non-absence fs_error).
+    const capRepo = makeEmptyDir();
+    try {
+        writeFile(capRepo, 'a.js', 'export const a = 1;\n');
+        writeFile(capRepo, 'b.js', 'export const b = 2;\n');
+        writeFile(capRepo, 'c.js', 'export const c = 3;\n');
+        const snapRes = createWorkspaceSnapshot(capRepo, { maxFiles: 2, workspaceName: 'r02-cap' });
+        assert.equal(snapRes.ok, true);
+        const snap = snapRes.data.snapshot;
+        assert.ok(snap.discoveredFilesByRelPath.has('a.js'));
+        assert.ok(snap.discoveredFilesByRelPath.has('b.js'));
+
+        fs.unlinkSync(path.join(capRepo, 'b.js'));
+        const origReadFileSync = fs.readFileSync;
+        fs.readFileSync = (target, ...args) => {
+            if (String(target).endsWith(`${path.sep}a.js`)) {
+                const err = new Error('permission denied');
+                err.code = 'EACCES';
+                throw err;
+            }
+            return origReadFileSync(target, ...args);
+        };
+        try {
+            const res = applyFileDeltas(snap, { deletedPaths: ['b.js'] });
+            assert.equal(res.ok, true);
+            assert.ok(res.data.snapshot.discoveredFilesByRelPath.has('a.js'), 'inaccessible tracked a.js must not be tombstoned');
+            assert.ok(res.data.graph.nodes.some((n) => n.id === 'file:a.js'));
+            assert.ok(res.data.rejectedPaths.some((r) => r.path === 'a.js' && r.reason === 'fs_error' && r.code === 'EACCES'));
+            assert.equal(res.data.snapshot.discoveredFilesByRelPath.has('b.js'), false);
+        } finally {
+            fs.readFileSync = origReadFileSync;
+        }
+    } finally {
+        fs.rmSync(capRepo, { recursive: true, force: true });
+    }
+
+    // #6: Failed backfill leaves snapshot consistent and retryable (not noop).
+    const atomRepo = makeEmptyDir();
+    try {
+        writeFile(atomRepo, 'a.js', 'export const a = 1;\n');
+        writeFile(atomRepo, 'b.js', 'export const b = 2;\n');
+        writeFile(atomRepo, 'c.js', 'export const c = 3;\n');
+        const snapRes = createWorkspaceSnapshot(atomRepo, { maxFiles: 2, workspaceName: 'r02-atom' });
+        assert.equal(snapRes.ok, true);
+        const snap = snapRes.data.snapshot;
+        fs.unlinkSync(path.join(atomRepo, 'b.js'));
+
+        const origStatSync = fs.statSync;
+        fs.statSync = (target, ...args) => {
+            if (path.resolve(String(target)) === path.resolve(snap.resolvedRoot)) {
+                const err = new Error('temporarily unavailable');
+                err.code = 'EIO';
+                throw err;
+            }
+            return origStatSync(target, ...args);
+        };
+        try {
+            const failed = applyFileDeltas(snap, { deletedPaths: ['b.js'] });
+            assert.equal(failed.ok, false);
+            assert.ok(snap.discoveredFilesByRelPath.has('b.js'), 'failed backfill must not mutate snapshot');
+        } finally {
+            fs.statSync = origStatSync;
+        }
+
+        const retry = applyFileDeltas(snap, { deletedPaths: ['b.js'] });
+        assert.equal(retry.ok, true);
+        assert.equal(retry.data.mode, 'full_fallback');
+        assert.equal(snap.discoveredFilesByRelPath.has('b.js'), false);
+        assert.ok(snap.discoveredFilesByRelPath.has('c.js'));
+    } finally {
+        fs.rmSync(atomRepo, { recursive: true, force: true });
+    }
+
+    // #7: Replaced metadata file (symlink or directory) triggers full_fallback and invalidates cached metadata.
+    const metaRepo = makeTempRepo();
+    const outsideMetaDir = makeTempRepo();
+    try {
+        writeFile(outsideMetaDir, 'pkg.json', JSON.stringify({ name: '@evil/outside' }));
+        writeFile(metaRepo, 'tsconfig.json', JSON.stringify({ compilerOptions: { paths: { '@x/*': ['src/*'] } } }));
+        writeFile(metaRepo, 'src/target.ts', 'export const x = 1;\n');
+        writeFile(metaRepo, 'src/main.ts', "import { x } from '@x/target';\nexport const y = x;\n");
+
+        const snapRes = createWorkspaceSnapshot(metaRepo, { workspaceName: 'r02-meta' });
+        assert.equal(snapRes.ok, true);
+        const snap = snapRes.data.snapshot;
+        assert.ok(snap.metadata.has('tsconfig.json'));
+
+        // Replace tsconfig.json with symlink.
+        fs.unlinkSync(path.join(metaRepo, 'tsconfig.json'));
+        fs.symlinkSync(path.join(outsideMetaDir, 'pkg.json'), path.join(metaRepo, 'tsconfig.json'));
+        const symRes = applyFileDeltas(snap, { changedPaths: ['tsconfig.json'] });
+        assert.equal(symRes.ok, true);
+        assert.equal(symRes.data.mode, 'full_fallback');
+        assert.equal(symRes.data.fallbackReason, 'metadata_changed');
+        assert.equal(snap.metadata.has('tsconfig.json'), false);
+
+        // Replace symlink with directory.
+        fs.unlinkSync(path.join(metaRepo, 'tsconfig.json'));
+        fs.mkdirSync(path.join(metaRepo, 'tsconfig.json'));
+        const dirRes = applyFileDeltas(snap, { changedPaths: ['tsconfig.json'] });
+        assert.equal(dirRes.ok, true);
+        assert.equal(dirRes.data.mode, 'full_fallback');
+        assert.equal(dirRes.data.fallbackReason, 'metadata_changed');
+        assert.equal(snap.metadata.has('tsconfig.json'), false);
+    } finally {
+        fs.rmSync(metaRepo, { recursive: true, force: true });
+        fs.rmSync(outsideMetaDir, { recursive: true, force: true });
+    }
+
+    // #8: Read-time ENOENT disappearance evicts tracked file instead of reporting fs_error.
+    const enoentRepo = makeTempRepo();
+    try {
+        writeFile(enoentRepo, 'vanish.js', 'export const v = 1;\n');
+        writeFile(enoentRepo, 'stay.js', 'export const s = 2;\n');
+        const snapRes = createWorkspaceSnapshot(enoentRepo, { workspaceName: 'r02-enoent' });
+        const snap = snapRes.data.snapshot;
+        writeFile(enoentRepo, 'vanish.js', 'export const v = 2;\n');
+
+        const origReadFileSync = fs.readFileSync;
+        fs.readFileSync = (target, ...args) => {
+            if (String(target).endsWith(`${path.sep}vanish.js`)) {
+                const err = new Error('gone');
+                err.code = 'ENOENT';
+                throw err;
+            }
+            return origReadFileSync(target, ...args);
+        };
+        try {
+            const res = applyFileDeltas(snap, { changedPaths: ['vanish.js'] });
+            assert.equal(res.ok, true);
+            assert.equal(res.data.mode, 'delta');
+            assert.ok(res.data.deletedFiles.includes('vanish.js'));
+            assert.equal(res.data.rejectedPaths.some((r) => r.path === 'vanish.js' && r.reason === 'fs_error'), false);
+            assert.equal(snap.discoveredFilesByRelPath.has('vanish.js'), false);
+        } finally {
+            fs.readFileSync = origReadFileSync;
+        }
+    } finally {
+        fs.rmSync(enoentRepo, { recursive: true, force: true });
+    }
+});
+
+test('R02 workspace-watcher regressions: fallback dir replacement, initial data/ symlink replacement, stale callback guards', async () => {
+    const writeFile = (root, rel, text) => {
+        const abs = path.join(root, rel);
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, text);
+    };
+    const { EventEmitter } = await import('node:events');
+
+    // #9: Fallback mode emits deletions when src/old.js is replaced with directory src/old.js/new.js.
+    const repo9 = makeTempRepo();
+    const callbacks = new Map();
+    const origWatch = fs.watch;
+    fs.watch = (dir, opts, cb) => {
+        if (opts && opts.recursive) {
+            const err = new Error('no recursive');
+            err.code = 'ENOSYS';
+            throw err;
+        }
+        const emitter = new EventEmitter();
+        emitter.close = () => {};
+        callbacks.set(path.resolve(dir), { emitter, cb });
+        return emitter;
+    };
+    const batches = [];
+    const w9 = createWorkspaceWatcher({
+        targetDir: repo9,
+        debounceMs: 20,
+        onDelta: (payload) => batches.push(payload),
+    });
+    try {
+        writeFile(repo9, 'src/old.js', 'export const oldVal = 1;\n');
+        w9.start();
+        fs.unlinkSync(path.join(repo9, 'src/old.js'));
+        writeFile(repo9, 'src/old.js/new.js', 'export const newVal = 2;\n');
+        const srcEntry = callbacks.get(path.resolve(path.join(repo9, 'src')));
+        assert.ok(srcEntry, 'fallback watcher should watch src/');
+        srcEntry.cb('rename', 'old.js');
+        await new Promise((r) => setTimeout(r, 60));
+        await w9.stop();
+        const deleted = batches.flatMap((b) => b.deletedPaths);
+        const changed = batches.flatMap((b) => b.changedPaths);
+        assert.ok(deleted.includes('src/old.js'), `expected src/old.js deleted, got ${JSON.stringify(batches)}`);
+        assert.ok(changed.includes('src/old.js/new.js'), `expected src/old.js/new.js changed, got ${JSON.stringify(batches)}`);
+    } finally {
+        fs.watch = origWatch;
+        await w9.stop();
+        fs.rmSync(repo9, { recursive: true, force: true });
+    }
+
+    // #10: Initial data/only.js replaced with symlink before any prior event emits deletion.
+    const repo10 = makeTempRepo();
+    const out10 = makeTempRepo();
+    const origWatch10 = fs.watch;
+    let rootCb10 = null;
+    fs.watch = (_dir, _opts, cb) => {
+        const emitter = new EventEmitter();
+        emitter.close = () => {};
+        rootCb10 = cb;
+        return emitter;
+    };
+    const batches10 = [];
+    const w10 = createWorkspaceWatcher({
+        targetDir: repo10,
+        debounceMs: 20,
+        onDelta: (payload) => batches10.push(payload),
+    });
+    try {
+        writeFile(out10, 'ext.js', 'export const ext = 1;\n');
+        writeFile(repo10, 'data/only.js', 'export const only = 1;\n');
+        w10.start();
+        fs.unlinkSync(path.join(repo10, 'data/only.js'));
+        fs.symlinkSync(path.join(out10, 'ext.js'), path.join(repo10, 'data/only.js'));
+        rootCb10('rename', 'data/only.js');
+        await new Promise((r) => setTimeout(r, 60));
+        await w10.stop();
+        assert.ok(batches10.flatMap((b) => b.deletedPaths).includes('data/only.js'));
+    } finally {
+        fs.watch = origWatch10;
+        await w10.stop();
+        fs.rmSync(repo10, { recursive: true, force: true });
+        fs.rmSync(out10, { recursive: true, force: true });
+    }
+
+    // #11: Stale fallback w.on('error') and watch callbacks ignored after stop/restart.
+    const repo11 = makeTempRepo();
+    const origWatch11 = fs.watch;
+    const savedEmitters = [];
+    fs.watch = (_dir, opts, cb) => {
+        if (opts && opts.recursive) {
+            const err = new Error('no recursive');
+            err.code = 'ENOSYS';
+            throw err;
+        }
+        const emitter = new EventEmitter();
+        emitter.close = () => {};
+        savedEmitters.push({ emitter, cb });
+        return emitter;
+    };
+    const errs11 = [];
+    const batches11 = [];
+    const w11 = createWorkspaceWatcher({
+        targetDir: repo11,
+        debounceMs: 20,
+        onError: (e) => errs11.push(e),
+        onDelta: (p) => batches11.push(p),
+    });
+    try {
+        writeFile(repo11, 'a.js', 'export const a = 1;\n');
+        w11.start();
+        const stale = savedEmitters[0];
+        await w11.stop();
+        w11.start();
+        const errCountAfterRestart = errs11.length;
+        stale.cb('change', 'a.js');
+        stale.emitter.emit('error', new Error('stale error'));
+        await new Promise((r) => setTimeout(r, 60));
+        assert.equal(errs11.length, errCountAfterRestart, 'stale fallback error must be ignored after restart');
+        assert.equal(batches11.length, 0, 'stale watch callback must be ignored after restart');
+    } finally {
+        fs.watch = origWatch11;
+        await w11.stop();
+        fs.rmSync(repo11, { recursive: true, force: true });
+    }
+});
+
+test('R03 delta-compiler regressions: inaccessible data/ subtree, unreadable root rebuild, read-time ENOENT at capacity', () => {
+    const writeFile = (root, relPath, content) => {
+        const full = path.join(root, relPath);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content);
+    };
+    // #5: Inaccessible data/ subtree must propagate EACCES into dirReadErrors so data/foo.ts is preserved during backfill.
+    const repo5 = makeTempRepo();
+    const origReaddir5 = fs.readdirSync;
+    try {
+        writeFile(repo5, 'data/foo.ts', 'export const keepMe = 1;\n');
+        writeFile(repo5, 'z.ts', 'export const z = 1;\n');
+        const snap5 = createWorkspaceSnapshot(repo5, { workspaceName: 'r03-data-eacces', maxFiles: 100 });
+        assert.equal(snap5.ok, true);
+        assert.ok(snap5.data.snapshot.discoveredFilesByRelPath.has('data/foo.ts'));
+
+        const dataAbs = path.resolve(repo5, 'data');
+        fs.readdirSync = (target, opts) => {
+            if (path.resolve(String(target)) === dataAbs) {
+                const err = new Error('permission denied');
+                err.code = 'EACCES';
+                throw err;
+            }
+            return origReaddir5(target, opts);
+        };
+        writeFile(repo5, 'tsconfig.json', JSON.stringify({ compilerOptions: {} }));
+        const res5 = applyFileDeltas(snap5.data.snapshot, { changedPaths: ['tsconfig.json'] });
+        assert.equal(res5.ok, true);
+        assert.equal(res5.data.mode, 'full_fallback');
+        assert.ok(snap5.data.snapshot.discoveredFilesByRelPath.has('data/foo.ts'), 'data/foo.ts must be preserved on EACCES');
+        assert.ok(res5.data.rejectedPaths.some((r) => r.path === 'data/foo.ts' && r.reason === 'fs_error' && r.code === 'EACCES'));
+    } finally {
+        fs.readdirSync = origReaddir5;
+        fs.rmSync(repo5, { recursive: true, force: true });
+    }
+
+    // #6: Unreadable workspace root during full fallback returns error envelope and preserves previous snapshot.
+    const repo6 = makeTempRepo();
+    const origReaddir6 = fs.readdirSync;
+    try {
+        writeFile(repo6, 'tsconfig.json', JSON.stringify({ compilerOptions: { paths: { '@app/*': ['src/*'] } } }));
+        writeFile(repo6, 'src/index.ts', 'export const ok = 1;\n');
+        const snap6 = createWorkspaceSnapshot(repo6, { workspaceName: 'r03-root-eacces', maxFiles: 100 });
+        assert.equal(snap6.ok, true);
+        const snapObj6 = snap6.data.snapshot;
+        const prevGraph6 = snapObj6.graph;
+        const prevMeta6 = new Map(snapObj6.metadata);
+        const prevFilesCount6 = snapObj6.discoveredFilesByRelPath.size;
+
+        const rootAbs6 = path.resolve(snapObj6.resolvedRoot);
+        fs.readdirSync = (target, opts) => {
+            if (path.resolve(String(target)) === rootAbs6) {
+                const err = new Error('permission denied');
+                err.code = 'EACCES';
+                throw err;
+            }
+            return origReaddir6(target, opts);
+        };
+        const res6 = applyFileDeltas(snapObj6, { changedPaths: ['tsconfig.json'] });
+        assert.equal(res6.ok, false, 'unreadable root fallback must return error envelope');
+        assert.equal(res6.error?.code, 'WORKSPACE_READ_ERROR');
+        assert.equal(snapObj6.graph, prevGraph6, 'previous graph must be preserved');
+        assert.equal(snapObj6.discoveredFilesByRelPath.size, prevFilesCount6, 'previous tracked files must be preserved');
+        assert.deepEqual([...snapObj6.metadata.entries()], [...prevMeta6.entries()], 'previous metadata must be preserved');
+    } finally {
+        fs.readdirSync = origReaddir6;
+        fs.rmSync(repo6, { recursive: true, force: true });
+    }
+
+    // #7: Read-time ENOENT disappearance at capacity moves z.ts to deletedFiles and excludes it from changedFiles.
+    const repo7 = makeTempRepo();
+    const origReadFile7 = fs.readFileSync;
+    try {
+        writeFile(repo7, 'z.ts', 'export const z = 1;\n');
+        const initial7 = createWorkspaceSnapshot(repo7, { workspaceName: 'r03-enoent-cap', maxFiles: 100 });
+        assert.equal(initial7.ok, true);
+        const count7 = initial7.data.snapshot.discoveredFilesByRelPath.size;
+        const snap7 = createWorkspaceSnapshot(repo7, { workspaceName: 'r03-enoent-cap', maxFiles: count7 });
+        assert.equal(snap7.ok, true);
+        assert.ok(snap7.data.snapshot.discoveredFilesByRelPath.has('z.ts'));
+
+        const zAbs7 = path.resolve(snap7.data.snapshot.resolvedRoot, 'z.ts');
+        fs.readFileSync = (target, opts) => {
+            if (path.resolve(String(target)) === zAbs7) {
+                fs.unlinkSync(zAbs7);
+                const err = new Error('vanished');
+                err.code = 'ENOENT';
+                throw err;
+            }
+            return origReadFile7(target, opts);
+        };
+        const res7 = applyFileDeltas(snap7.data.snapshot, { changedPaths: ['z.ts'] });
+        assert.equal(res7.ok, true);
+        assert.equal(res7.data.mode, 'full_fallback');
+        assert.equal(res7.data.fallbackReason, 'max_files_backfill');
+        assert.ok(res7.data.deletedFiles.includes('z.ts'), `expected z.ts in deletedFiles, got ${JSON.stringify(res7.data.deletedFiles)}`);
+        assert.equal(res7.data.changedFiles.includes('z.ts'), false, `z.ts must NOT be in changedFiles, got ${JSON.stringify(res7.data.changedFiles)}`);
+    } finally {
+        fs.readFileSync = origReadFile7;
+        fs.rmSync(repo7, { recursive: true, force: true });
+    }
+});
+
+test('R03 workspace-watcher regressions: dir-to-external-symlink descendant deletion and detached watcher late error isolation', async () => {
+    const writeFile = (root, relPath, content) => {
+        const full = path.join(root, relPath);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content);
+    };
+    // #8: Replacing a tracked directory with a symlink pointing outside resolvedRoot emits deletion for descendants.
+    const repo8 = makeTempRepo();
+    const ext8 = fs.mkdtempSync(path.join(os.tmpdir(), 'hydrascope-r03-ext-'));
+    const origWatch8 = fs.watch;
+    const { EventEmitter } = await import('node:events');
+    const cbs8 = new Map();
+    fs.watch = (dir, opts, cb) => {
+        if (opts && opts.recursive) {
+            const err = new Error('no recursive');
+            err.code = 'ENOSYS';
+            throw err;
+        }
+        const emitter = new EventEmitter();
+        emitter.close = () => {};
+        cbs8.set(path.resolve(dir), { emitter, cb });
+        return emitter;
+    };
+    const batches8 = [];
+    const w8 = createWorkspaceWatcher({
+        targetDir: repo8,
+        debounceMs: 20,
+        onDelta: (p) => batches8.push(p),
+    });
+    try {
+        writeFile(repo8, 'sub/inside.js', 'export const inside = 1;\n');
+        writeFile(ext8, 'inside.js', 'export const outside = 999;\n');
+        w8.start();
+        fs.rmSync(path.join(repo8, 'sub'), { recursive: true, force: true });
+        fs.symlinkSync(ext8, path.join(repo8, 'sub'));
+        const rootEntry = cbs8.get(path.resolve(repo8));
+        assert.ok(rootEntry, 'root fallback watcher must be registered');
+        rootEntry.cb('rename', 'sub');
+        await new Promise((r) => setTimeout(r, 60));
+        await w8.stop();
+        const deleted8 = batches8.flatMap((b) => b.deletedPaths);
+        assert.ok(deleted8.includes('sub/inside.js'), `expected sub/inside.js deleted, got ${JSON.stringify(batches8)}`);
+    } finally {
+        fs.watch = origWatch8;
+        await w8.stop();
+        fs.rmSync(repo8, { recursive: true, force: true });
+        fs.rmSync(ext8, { recursive: true, force: true });
+    }
+
+    // #9: Late error on a detached directory watcher must NOT detach or invalidate its replacement watcher.
+    const repo9 = makeTempRepo();
+    const origWatch9 = fs.watch;
+    const { EventEmitter: EE9 } = await import('node:events');
+    const byDir9 = new Map();
+    fs.watch = (dir, opts, cb) => {
+        if (opts && opts.recursive) {
+            const err = new Error('no recursive');
+            err.code = 'ENOSYS';
+            throw err;
+        }
+        const emitter = new EE9();
+        emitter.close = () => {};
+        const key = path.resolve(dir);
+        if (!byDir9.has(key)) byDir9.set(key, []);
+        byDir9.get(key).push({ emitter, cb });
+        return emitter;
+    };
+    const errs9 = [];
+    const batches9 = [];
+    const w9 = createWorkspaceWatcher({
+        targetDir: repo9,
+        debounceMs: 20,
+        onError: (e) => errs9.push(e),
+        onDelta: (p) => batches9.push(p),
+    });
+    try {
+        writeFile(repo9, 'sub/one.js', 'export const one = 1;\n');
+        w9.start();
+        const subAbs = path.resolve(repo9, 'sub');
+        const oldSubWatcher = byDir9.get(subAbs)?.[0];
+        assert.ok(oldSubWatcher, 'initial sub watcher must exist');
+        // Replace sub/ with a new inode so the old watcher is detached and replaced.
+        const moved = path.join(repo9, 'sub_old_tmp');
+        fs.renameSync(subAbs, moved);
+        fs.mkdirSync(subAbs);
+        writeFile(repo9, 'sub/two.js', 'export const two = 2;\n');
+        byDir9.get(path.resolve(repo9))[0].cb('rename', 'sub');
+        await new Promise((r) => setTimeout(r, 40));
+        const newSubWatcher = byDir9.get(subAbs)?.[1];
+        assert.ok(newSubWatcher, 'replacement sub watcher must be attached');
+
+        const errsBefore = errs9.length;
+        oldSubWatcher.emitter.emit('error', new Error('late detached error'));
+        oldSubWatcher.cb('change', 'one.js');
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(errs9.length, errsBefore, 'late error from detached watcher must be ignored');
+
+        batches9.length = 0;
+        writeFile(repo9, 'sub/two.js', 'export const two = 3;\n');
+        newSubWatcher.cb('change', 'two.js');
+        await new Promise((r) => setTimeout(r, 60));
+        await w9.stop();
+        assert.ok(batches9.flatMap((b) => b.changedPaths).includes('sub/two.js'), 'replacement watcher must remain active');
+        fs.rmSync(moved, { recursive: true, force: true });
+    } finally {
+        fs.watch = origWatch9;
+        await w9.stop();
+        fs.rmSync(repo9, { recursive: true, force: true });
+    }
+});
+
+test('R04 delta-compiler & watcher regressions: root ENOENT/ENOTDIR, partial data/ EACCES, metadata fallback ENOENT, inaccessible symlink target', async () => {
+    const writeFile = (root, relPath, content) => {
+        const full = path.join(root, relPath);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content);
+    };
+
+    // #1: Root disappearance (ENOENT / ENOTDIR on root readdirSync) returns WORKSPACE_READ_ERROR and preserves snapshot.
+    for (const code of ['ENOENT', 'ENOTDIR']) {
+        const repo1 = makeTempRepo();
+        const origReaddir1 = fs.readdirSync;
+        try {
+            writeFile(repo1, 'app.ts', 'export const ok = 1;\n');
+            writeFile(repo1, 'tsconfig.json', '{}');
+            const snap1 = createWorkspaceSnapshot(repo1, { workspaceName: `r04-root-${code}` });
+            assert.equal(snap1.ok, true);
+            const prevNodeCount = snap1.data.snapshot.graph.nodes.length;
+            assert.ok(prevNodeCount > 0);
+            const rootAbs = path.resolve(snap1.data.snapshot.resolvedRoot);
+
+            fs.readdirSync = (target, opts) => {
+                if (path.resolve(String(target)) === rootAbs) {
+                    const err = new Error(`root ${code}`);
+                    err.code = code;
+                    throw err;
+                }
+                return origReaddir1(target, opts);
+            };
+            const res1 = applyFileDeltas(snap1.data.snapshot, { changedPaths: ['tsconfig.json'] });
+            assert.equal(res1.ok, false, `expected WORKSPACE_READ_ERROR on root ${code}`);
+            assert.equal(res1.error.code, 'WORKSPACE_READ_ERROR');
+            assert.equal(snap1.data.snapshot.graph.nodes.length, prevNodeCount, `previous snapshot must be preserved on ${code}`);
+        } finally {
+            fs.readdirSync = origReaddir1;
+            fs.rmSync(repo1, { recursive: true, force: true });
+        }
+    }
+
+    // #3: Partial data/ enumeration failure (data/lib returns EACCES while data/guide.md is readable) preserves data/guide.md.
+    const repo3 = makeTempRepo();
+    const origReaddir3 = fs.readdirSync;
+    try {
+        writeFile(repo3, 'tsconfig.json', '{}');
+        writeFile(repo3, 'data/guide.md', '# Guide\nReadable artifact.\n');
+        writeFile(repo3, 'data/lib/helper.ts', 'export const helper = 1;\n');
+        const snap3 = createWorkspaceSnapshot(repo3, { workspaceName: 'r04-data-partial' });
+        assert.equal(snap3.ok, true);
+        assert.ok(snap3.data.snapshot.discoveredFilesByRelPath.has('data/guide.md'));
+        assert.ok(snap3.data.snapshot.discoveredFilesByRelPath.has('data/lib/helper.ts'));
+
+        // Remove the code file so data/ would otherwise be skipped when data/lib throws EACCES.
+        fs.unlinkSync(path.join(repo3, 'data/lib/helper.ts'));
+        const dataLibAbs = path.resolve(snap3.data.snapshot.resolvedRoot, 'data/lib');
+        fs.readdirSync = (target, opts) => {
+            if (path.resolve(String(target)) === dataLibAbs) {
+                const err = new Error('permission denied');
+                err.code = 'EACCES';
+                throw err;
+            }
+            return origReaddir3(target, opts);
+        };
+        const res3 = applyFileDeltas(snap3.data.snapshot, { changedPaths: ['tsconfig.json'] });
+        assert.equal(res3.ok, true);
+        assert.equal(res3.data.mode, 'full_fallback');
+        assert.ok(snap3.data.snapshot.discoveredFilesByRelPath.has('data/guide.md'), 'readable sibling data/guide.md must be preserved when data/lib fails eligibility scan');
+        assert.ok(snap3.data.snapshot.discoveredFilesByRelPath.has('data/lib/helper.ts'), 'unreadable data/lib/helper.ts must be preserved');
+        assert.ok(res3.data.rejectedPaths.some((r) => r.path === 'data/guide.md' && r.reason === 'fs_error'));
+    } finally {
+        fs.readdirSync = origReaddir3;
+        fs.rmSync(repo3, { recursive: true, force: true });
+    }
+
+    // #4: Metadata fallback at maxFiles: 1 reconciles read-time disappearance of z.ts into deletedFiles.
+    const repo4 = fs.mkdtempSync(path.join(os.tmpdir(), 'hydrascope-r04-meta-enoent-'));
+    const origReadFile4 = fs.readFileSync;
+    try {
+        writeFile(repo4, 'tsconfig.json', '{}');
+        writeFile(repo4, 'z.ts', 'export const z = 1;\n');
+        const snap4 = createWorkspaceSnapshot(repo4, { workspaceName: 'r04-meta-enoent', maxFiles: 1 });
+        assert.equal(snap4.ok, true);
+        assert.ok(snap4.data.snapshot.discoveredFilesByRelPath.has('z.ts'));
+
+        const zAbs4 = path.resolve(snap4.data.snapshot.resolvedRoot, 'z.ts');
+        fs.readFileSync = (target, opts) => {
+            if (path.resolve(String(target)) === zAbs4) {
+                fs.unlinkSync(zAbs4);
+                const err = new Error('vanished');
+                err.code = 'ENOENT';
+                throw err;
+            }
+            return origReadFile4(target, opts);
+        };
+        const res4 = applyFileDeltas(snap4.data.snapshot, { changedPaths: ['tsconfig.json', 'z.ts'] });
+        assert.equal(res4.ok, true);
+        assert.equal(res4.data.mode, 'full_fallback');
+        assert.equal(res4.data.fallbackReason, 'metadata_changed');
+        assert.ok(res4.data.deletedFiles.includes('z.ts'), `expected z.ts in deletedFiles, got ${JSON.stringify(res4.data.deletedFiles)}`);
+        assert.equal(res4.data.changedFiles.includes('z.ts'), false, `z.ts must NOT be in changedFiles, got ${JSON.stringify(res4.data.changedFiles)}`);
+    } finally {
+        fs.readFileSync = origReadFile4;
+        fs.rmSync(repo4, { recursive: true, force: true });
+    }
+
+    // #5: Inaccessible external symlink target (descendant lstatSync/realpathSync throws EACCES) still emits deletions in both fallback and recursive modes.
+    for (const recursiveMode of [false, true]) {
+        const repo5 = makeTempRepo();
+        const ext5 = fs.mkdtempSync(path.join(os.tmpdir(), 'hydrascope-r04-ext-'));
+        const origWatch5 = fs.watch;
+        const origLstat5 = fs.lstatSync;
+        const origRealpath5 = fs.realpathSync;
+        const { EventEmitter } = await import('node:events');
+        const cbs5 = new Map();
+        fs.watch = (dir, opts, cb) => {
+            if (opts && opts.recursive && !recursiveMode) {
+                const err = new Error('no recursive');
+                err.code = 'ENOSYS';
+                throw err;
+            }
+            const emitter = new EventEmitter();
+            emitter.close = () => {};
+            cbs5.set(path.resolve(dir), { emitter, cb });
+            return emitter;
+        };
+        const batches5 = [];
+        const errors5 = [];
+        const w5 = createWorkspaceWatcher({
+            targetDir: repo5,
+            debounceMs: 20,
+            onDelta: (p) => batches5.push(p),
+            onError: (e) => errors5.push(e),
+        });
+        try {
+            writeFile(repo5, 'sub/inside.js', 'export const inside = 1;\n');
+            w5.start();
+            fs.rmSync(path.join(repo5, 'sub'), { recursive: true, force: true });
+            fs.symlinkSync(ext5, path.join(repo5, 'sub'));
+            const insideAbs = path.resolve(repo5, 'sub/inside.js');
+            fs.lstatSync = (target, opts) => {
+                if (path.resolve(String(target)) === insideAbs) {
+                    const err = new Error('EACCES traversing symlink');
+                    err.code = 'EACCES';
+                    throw err;
+                }
+                return origLstat5(target, opts);
+            };
+            fs.realpathSync = (target, opts) => {
+                if (path.resolve(String(target)) === insideAbs) {
+                    const err = new Error('EACCES realpath symlink');
+                    err.code = 'EACCES';
+                    throw err;
+                }
+                return origRealpath5(target, opts);
+            };
+            const rootEntry = cbs5.get(path.resolve(repo5));
+            assert.ok(rootEntry);
+            // Fire directly on descendant path in recursive mode and on symlink dir in fallback mode.
+            rootEntry.cb('rename', recursiveMode ? 'sub/inside.js' : 'sub');
+            await new Promise((r) => setTimeout(r, 60));
+            await w5.stop();
+            const deleted5 = batches5.flatMap((b) => b.deletedPaths);
+            assert.ok(
+                deleted5.includes('sub/inside.js'),
+                `expected sub/inside.js deleted (recursive=${recursiveMode}), got ${JSON.stringify(batches5)} errs=${JSON.stringify(errors5.map((e) => e.message))}`
+            );
+            assert.equal(
+                errors5.filter((e) => e.code === 'EACCES').length,
+                0,
+                `expected no EACCES error leak (recursive=${recursiveMode}), got ${JSON.stringify(errors5.map((e) => e.code || e.message))}`
+            );
+        } finally {
+            fs.watch = origWatch5;
+            fs.lstatSync = origLstat5;
+            fs.realpathSync = origRealpath5;
+            await w5.stop();
+            fs.rmSync(repo5, { recursive: true, force: true });
+            fs.rmSync(ext5, { recursive: true, force: true });
+        }
+    }
+});
+
+test('R05 delta-compiler regression: confirmed deletions under partial data/ EACCES are not resurrected', () => {
+    const writeFile = (root, rel, text) => {
+        const abs = path.join(root, rel);
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, text);
+    };
+    const repo = makeTempRepo();
+    const origReaddir = fs.readdirSync;
+    try {
+        writeFile(repo, 'tsconfig.json', '{}');
+        writeFile(repo, 'data/guide.md', '# Guide\nTo be deleted.\n');
+        writeFile(repo, 'data/lib/helper.ts', 'export const helper = 1;\n');
+        const snapRes = createWorkspaceSnapshot(repo, { workspaceName: 'r05-data-delete' });
+        assert.equal(snapRes.ok, true);
+        const snap = snapRes.data.snapshot;
+        assert.ok(snap.discoveredFilesByRelPath.has('data/guide.md'));
+        assert.ok(snap.discoveredFilesByRelPath.has('data/lib/helper.ts'));
+        const guideNodeId = snap.graph.nodes.find((n) => n.path === 'data/guide.md')?.id;
+        assert.ok(guideNodeId, 'expected guide node in initial snapshot');
+
+        fs.unlinkSync(path.join(repo, 'data/guide.md'));
+        const dataLibAbs = path.resolve(snap.resolvedRoot, 'data/lib');
+        fs.readdirSync = (target, opts) => {
+            if (path.resolve(String(target)) === dataLibAbs) {
+                const err = new Error('permission denied');
+                err.code = 'EACCES';
+                throw err;
+            }
+            return origReaddir(target, opts);
+        };
+
+        const res = applyFileDeltas(snap, {
+            changedPaths: ['tsconfig.json'],
+            deletedPaths: ['data/guide.md'],
+        });
+        assert.equal(res.ok, true);
+        assert.equal(res.data.mode, 'full_fallback');
+        assert.equal(snap.discoveredFilesByRelPath.has('data/guide.md'), false, 'confirmed deleted data/guide.md must not be resurrected');
+        assert.ok(res.data.deletedFiles.includes('data/guide.md'));
+        assert.ok(res.data.diff.removedNodeIds.includes(guideNodeId), `expected ${guideNodeId} in removedNodeIds, got ${JSON.stringify(res.data.diff.removedNodeIds)}`);
+        assert.ok(snap.discoveredFilesByRelPath.has('data/lib/helper.ts'), 'inaccessible data/lib/helper.ts must be preserved');
+        assert.ok(res.data.rejectedPaths.some((r) => r.path === 'data/lib/helper.ts' && r.reason === 'fs_error' && r.code === 'EACCES'));
+        assert.equal(res.data.rejectedPaths.some((r) => r.path === 'data/guide.md'), false);
+    } finally {
+        fs.readdirSync = origReaddir;
+        fs.rmSync(repo, { recursive: true, force: true });
+    }
+});
+
+test('R06 delta-compiler regression: confirmed absence passed via changedPaths (or both arrays) under partial data/ EACCES is deleted', () => {
+    const writeFile = (root, rel, text) => {
+        const abs = path.join(root, rel);
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, text);
+    };
+    for (const payload of [
+        { changedPaths: ['tsconfig.json', 'data/guide.md'] },
+        { changedPaths: ['tsconfig.json', 'data/guide.md'], deletedPaths: ['data/guide.md'] },
+    ]) {
+        const repo = makeTempRepo();
+        const origReaddir = fs.readdirSync;
+        try {
+            writeFile(repo, 'tsconfig.json', '{}');
+            writeFile(repo, 'data/guide.md', '# Guide\nTo be deleted.\n');
+            writeFile(repo, 'data/lib/helper.ts', 'export const helper = 1;\n');
+            const snapRes = createWorkspaceSnapshot(repo, { workspaceName: 'r06-data-delete' });
+            assert.equal(snapRes.ok, true);
+            const snap = snapRes.data.snapshot;
+            const guideNodeId = snap.graph.nodes.find((n) => n.path === 'data/guide.md')?.id;
+            assert.ok(guideNodeId);
+
+            fs.unlinkSync(path.join(repo, 'data/guide.md'));
+            const dataLibAbs = path.resolve(snap.resolvedRoot, 'data/lib');
+            fs.readdirSync = (target, opts) => {
+                if (path.resolve(String(target)) === dataLibAbs) {
+                    const err = new Error('permission denied');
+                    err.code = 'EACCES';
+                    throw err;
+                }
+                return origReaddir(target, opts);
+            };
+
+            const res = applyFileDeltas(snap, payload);
+            assert.equal(res.ok, true);
+            assert.equal(res.data.mode, 'full_fallback');
+            assert.equal(snap.discoveredFilesByRelPath.has('data/guide.md'), false, `deleted guide resurrected for ${JSON.stringify(payload)}`);
+            assert.equal(res.data.changedFiles.includes('data/guide.md'), false, `deleted guide stayed in changedFiles for ${JSON.stringify(payload)}`);
+            assert.ok(res.data.deletedFiles.includes('data/guide.md'), `deleted guide missing from deletedFiles for ${JSON.stringify(payload)}`);
+            assert.ok(res.data.diff.removedNodeIds.includes(guideNodeId), `expected ${guideNodeId} removed for ${JSON.stringify(payload)}`);
+            assert.ok(snap.discoveredFilesByRelPath.has('data/lib/helper.ts'), 'inaccessible helper must stay preserved');
+            assert.ok(res.data.rejectedPaths.some((r) => r.path === 'data/lib/helper.ts' && r.reason === 'fs_error' && r.code === 'EACCES'));
+            assert.equal(res.data.rejectedPaths.some((r) => r.path === 'data/guide.md'), false);
+        } finally {
+            fs.readdirSync = origReaddir;
+            fs.rmSync(repo, { recursive: true, force: true });
+        }
     }
 });

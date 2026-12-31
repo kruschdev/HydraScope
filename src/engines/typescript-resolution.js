@@ -77,11 +77,59 @@ function matchMapping(table, name) {
     return best;
 }
 
-function* targets(value, depth = 0) {
+const IMPORT_CONDITIONS = new Set([
+    'bun', 'node', 'node-addons', 'import', 'module', 'browser', 'development', 'production', 'default'
+]);
+const REQUIRE_CONDITIONS = new Set([
+    'bun', 'node', 'node-addons', 'require', 'development', 'production', 'default'
+]);
+
+const NULL_IGNORED_CONDITIONS = new Set(['browser', 'development']);
+
+function* targets(value, depth = 0, mode = 'import') {
     if (typeof value === 'string') {
         yield value;
-    } else if (depth < MAX_HOPS && (Array.isArray(value) || record(value))) {
-        for (const item of Object.values(value)) yield* targets(item, depth + 1);
+    } else if (depth < MAX_HOPS && Array.isArray(value)) {
+        let sawNull = false;
+        for (const item of value) {
+            if (item === null) {
+                sawNull = true;
+                continue;
+            }
+            for (const t of targets(item, depth + 1, mode)) {
+                if (t === null) {
+                    sawNull = true;
+                    break;
+                }
+                yield t;
+            }
+        }
+        if (sawNull) {
+            yield null;
+        }
+    } else if (depth < MAX_HOPS && record(value)) {
+        const allowed = mode === 'require' ? REQUIRE_CONDITIONS : IMPORT_CONDITIONS;
+        let emitted = false;
+        for (const [cond, item] of Object.entries(value)) {
+            if (!allowed.has(cond)) continue;
+            if (item === null) {
+                if (NULL_IGNORED_CONDITIONS.has(cond)) continue;
+                yield null;
+                return;
+            }
+            for (const t of targets(item, depth + 1, mode)) {
+                if (t === null) {
+                    if (NULL_IGNORED_CONDITIONS.has(cond)) break;
+                    yield null;
+                    return;
+                }
+                emitted = true;
+                yield t;
+            }
+        }
+        if (!emitted && Object.hasOwn(value, 'types')) {
+            yield* targets(value.types, depth + 1, mode);
+        }
     }
 }
 
@@ -130,6 +178,7 @@ function readScopes(configs, start, namedPackages = new Map()) {
                     const match = map ? matchMapping(exports, subpath ? './' + subpath : '.') : (!subpath ? { value: exports, capture: '' } : null);
                     if (!match) return;
                     for (const pattern of targets(match.value)) {
+                        if (pattern === null) return;
                         if (!pattern.startsWith('./')) continue;
                         const target = pattern.replaceAll('*', () => match.capture);
                         if (!relative(target) || target.split('/').includes('..')) continue;
@@ -331,10 +380,18 @@ export function createTypeScriptResolver(codeByPath, metadata, workspacePrefix =
         return null;
     }
 
-    function packageTarget(pkg, value, capture = '', requireRelative = false) {
-        for (const pattern of targets(value)) {
-            if (requireRelative && !pattern.startsWith('./')) continue;
+    function packageTarget(pkg, value, capture = '', requireRelative = false, mode = 'import', allowBarePackage = false, depth = 0) {
+        if (depth >= MAX_HOPS || value === null) return null;
+        for (const pattern of targets(value, 0, mode)) {
+            if (pattern === null) return null;
             const target = pattern.replaceAll('*', () => capture);
+            if (requireRelative && !pattern.startsWith('./')) {
+                if (allowBarePackage && !pattern.startsWith('#') && !pattern.startsWith('/') && relative(target) && !target.split('/').includes('..')) {
+                    const bareHit = workspace(target, pkg, mode, depth + 1);
+                    if (bareHit) return bareHit;
+                }
+                continue;
+            }
             if (!relative(target) || target.split('/').includes('..')) continue;
             const rel = normalize(target);
             const hit = probe(join(pkg.dir, rel));
@@ -350,7 +407,8 @@ export function createTypeScriptResolver(codeByPath, metadata, workspacePrefix =
         return null;
     }
 
-    function workspace(name, local) {
+    function workspace(name, local, mode = 'import', depth = 0) {
+        if (depth >= MAX_HOPS) return null;
         const parts = name.split('/');
         const count = name.startsWith('@') ? 2 : 1;
         const packageName = parts.slice(0, count).join('/');
@@ -362,27 +420,30 @@ export function createTypeScriptResolver(codeByPath, metadata, workspacePrefix =
         const match = map ? matchMapping(exports, subpath ? './' + subpath : '.') : null;
         // An explicit exports map closes every entry it does not expose.
         if (exports !== undefined) {
-            if (map) return match ? packageTarget(pkg, match.value, match.capture, true) : null;
-            return subpath ? null : packageTarget(pkg, exports, '', true);
+            if (map) return match ? packageTarget(pkg, match.value, match.capture, true, mode, false, depth) : null;
+            return subpath ? null : packageTarget(pkg, exports, '', true, mode, false, depth);
         }
         return packageTarget(pkg, subpath
             ? ['src/' + subpath, subpath]
-            : [source, module, types, typings, main, 'src/index', 'index']);
+            : [source, module, types, typings, main, 'src/index', 'index'], '', false, mode, false, depth);
     }
 
-    return (importerPath, specifier) => {
+    return (importerPath, specifier, importKind = 'import') => {
+        const mode = importKind === 'require' ? 'require' : 'import';
         if (!relative(specifier) || !internal(normalize(importerPath))) return null;
         const raw = specifier.split('?', 1)[0];
         const name = raw.startsWith('#') ? raw : raw.split('#', 1)[0];
         const file = join(root, importerPath);
         if (name.startsWith('./') || name.startsWith('../') || name === '.' || name === '..') {
-            return probe(join(dirname(file), name));
+            const isDirOnly = name === '.' || name === '..' || name.endsWith('/') || name.endsWith('/.') || name.endsWith('/..');
+            const joined = join(dirname(file), name);
+            return probe(isDirOnly && joined !== '.' && !joined.endsWith('/') ? joined + '/' : joined);
         }
         if (!name || name.includes('//') || name.split('/').includes('..')) return null;
         const { pkg, scopes } = context(file);
         if (name.startsWith('#')) {
             const match = matchMapping(pkg?.manifest.imports, name);
-            return match ? packageTarget(pkg, match.value, match.capture, true) : null;
+            return match ? packageTarget(pkg, match.value, match.capture, true, mode, true, 0) : null;
         }
         for (const scope of scopes || []) {
             const match = matchMapping(scope.paths, name);
@@ -407,6 +468,6 @@ export function createTypeScriptResolver(codeByPath, metadata, workspacePrefix =
             candidates.delete(null);
             return candidates.size === 1 ? candidates.values().next().value : null;
         }
-        return workspace(name, pkg);
+        return workspace(name, pkg, mode, 0);
     };
 }

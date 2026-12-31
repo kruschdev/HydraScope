@@ -103,6 +103,14 @@ export const cli = defineCli({
             },
             async run({ positionals, values, io }) {
                 const targetDir = positionals[0] === 'reset' ? 'reset' : resolve(positionals[0] || '.');
+                if (values.watch && targetDir === 'reset') {
+                    return errorEnvelope(
+                        'INVALID_WATCH_TARGET',
+                        'Cannot use --watch with "reset". Specify a repository directory.',
+                        null,
+                        'hydrascope.ingest_dir'
+                    );
+                }
                 let maxFiles;
                 if (values['max-files'] !== undefined) {
                     const rawMax = String(values['max-files']).trim();
@@ -130,8 +138,10 @@ export const cli = defineCli({
                 if (!values.json && res.ok) {
                     io.stdout(res.summary);
                 }
-                if (res.ok && values.watch) {
-                    io.stdout(`Watching ${res.data?.watcher?.targetDirName || targetDir} (Ctrl+C to stop)...`);
+                if (res.ok && values.watch && res.data?.watcher?.active === true) {
+                    if (!values.json) {
+                        io.stdout(`Watching ${res.data?.watcher?.targetDirName || targetDir} (Ctrl+C to stop)...`);
+                    }
                     await new Promise((resolveDone) => {
                         let closing = false;
                         const shutdown = () => {

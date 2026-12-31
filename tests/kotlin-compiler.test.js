@@ -1325,3 +1325,355 @@ test('Carbon Integration Delta10 regressions: linear scrubber, top-level val sco
     ]);
     assert.deepEqual(meta.nodes, []);
 });
+
+test('R01 Lens 1 repo-compiler regressions: env/ADR collisions, whitespace paths, scrubber, data cache, Rust, Kotlin, Ruby', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hs-r01-rc-'));
+    try {
+        // 1. Env template ID collision: two services starting with PORT=80 must both remain and resolve ONE/TWO.
+        fs.mkdirSync(path.join(tmp, 'svc-a'), { recursive: true });
+        fs.mkdirSync(path.join(tmp, 'svc-b'), { recursive: true });
+        fs.writeFileSync(path.join(tmp, 'svc-a', '.env.example'), 'PORT=80\nONE=true\n');
+        fs.writeFileSync(path.join(tmp, 'svc-b', '.env.example'), 'PORT=80\nTWO=true\n');
+        fs.writeFileSync(path.join(tmp, 'svc-a', 'index.js'), 'export const a = process.env.ONE;\n');
+        fs.writeFileSync(path.join(tmp, 'svc-b', 'index.js'), 'export const b = process.env.TWO;\n');
+
+        // 2. Cross-project ADR collision & scoped retirement.
+        fs.mkdirSync(path.join(tmp, 'one'), { recursive: true });
+        fs.mkdirSync(path.join(tmp, 'two'), { recursive: true });
+        fs.writeFileSync(path.join(tmp, 'one', 'ADR-001.md'), '# ADR-001 One\nValid-From: 2026-01-01\n');
+        fs.writeFileSync(path.join(tmp, 'two', 'ADR-001.md'), '# ADR-001 Two\nValid-From: 2026-01-01\n');
+        fs.writeFileSync(path.join(tmp, 'two', 'ADR-002.md'), '# ADR-002 Two\nSupersedes: ADR-001\nValid-From: 2026-02-01\n');
+
+        // 3. Distinct leading/trailing whitespace filenames.
+        fs.writeFileSync(path.join(tmp, ' x.js'), 'export const spaced = 1;\n');
+        fs.writeFileSync(path.join(tmp, 'x.js'), 'export const plain = 2;\n');
+
+        // 4. Bearer/Basic straddling byte 512 must be redacted.
+        const pad = 'a'.repeat(506);
+        const secretBearer = 'superSecretToken123456';
+        const secretBasic = 'dXNlcjpwYXNzd29yZDEyMzQ=';
+        fs.writeFileSync(
+            path.join(tmp, 'auth.js'),
+            `// ${pad} Bearer ${secretBearer}\n// ${pad} Basic ${secretBasic}\nexport const authOk = true;\n`
+        );
+
+        // 5. Rust lifetimes vs char literals & nested module resolution.
+        fs.mkdirSync(path.join(tmp, 'rust', 'src', 'net'), { recursive: true });
+        fs.writeFileSync(
+            path.join(tmp, 'rust', 'src', 'lib.rs'),
+            "pub fn borrow<'a>(x: &'a str, c: char) -> &'a str { let _ = 'z'; let _ = '\\n'; x }\npub mod net;\n"
+        );
+        fs.writeFileSync(path.join(tmp, 'rust', 'src', 'net.rs'), 'pub mod io;\npub fn connect() {}\n');
+        fs.writeFileSync(path.join(tmp, 'rust', 'src', 'net', 'io.rs'), 'pub fn read() {}\n');
+        fs.writeFileSync(path.join(tmp, 'rust', 'src', 'io.rs'), 'pub fn wrong() {}\n');
+
+        // 6. Ruby string literal decoy must not emit require_relative edge.
+        fs.mkdirSync(path.join(tmp, 'ruby'), { recursive: true });
+        fs.writeFileSync(
+            path.join(tmp, 'ruby', 'app.rb'),
+            'puts "require_relative \'./ghost\'"\nrequire_relative "./real"\n'
+        );
+        fs.writeFileSync(path.join(tmp, 'ruby', 'ghost.rb'), 'class Ghost; end\n');
+        fs.writeFileSync(path.join(tmp, 'ruby', 'real.rb'), 'class Real; end\n');
+
+        const compiled = compileDirectoryToGraph(tmp, { maxFiles: 100 });
+        assert.equal(compiled.ok, true);
+        const g = compiled.data;
+
+        // Verify env templates both survive and connect.
+        const envNodes = g.nodes.filter((n) => n.kind === 'env');
+        assert.equal(envNodes.length, 2, 'Both env templates must survive collision');
+        const envA = envNodes.find((n) => n.path === 'svc-a/.env.example');
+        const envB = envNodes.find((n) => n.path === 'svc-b/.env.example');
+        assert.ok(envA && envB && envA.id !== envB.id);
+        assert.ok(g.edges.some((e) => e.from === 'file:svc-a/index.js' && e.to === envA.id && e.type === 'READS_ENV'));
+        assert.ok(g.edges.some((e) => e.from === 'file:svc-b/index.js' && e.to === envB.id && e.type === 'READS_ENV'));
+
+        // Verify cross-project ADR retirement hits only two/ADR-001.md.
+        const adrOne = g.nodes.find((n) => n.path === 'one/ADR-001.md');
+        const adrTwo = g.nodes.find((n) => n.path === 'two/ADR-001.md');
+        const adrTwoNew = g.nodes.find((n) => n.path === 'two/ADR-002.md');
+        assert.ok(adrOne && adrTwo && adrTwoNew);
+        assert.notEqual(adrOne.id, adrTwo.id);
+        assert.equal(adrOne.isCurrent, true, 'one/ADR-001.md must NOT be retired by two/ADR-002.md');
+        assert.equal(adrTwo.isCurrent, false, 'two/ADR-001.md MUST be retired by two/ADR-002.md');
+        assert.equal(adrTwo.supersededBy, adrTwoNew.id);
+
+        // Verify whitespace filenames remain distinct.
+        assert.ok(g.nodes.some((n) => n.path === ' x.js'));
+        assert.ok(g.nodes.some((n) => n.path === 'x.js'));
+
+        // Verify Bearer/Basic straddling byte 512 are scrubbed.
+        const authNode = g.nodes.find((n) => n.path === 'auth.js');
+        assert.ok(authNode);
+        assert.equal(authNode.content.includes(secretBearer), false);
+        assert.equal(authNode.content.includes(secretBasic), false);
+
+        // Verify Rust lifetime + nested mod io resolution.
+        const rsLib = g.nodes.find((n) => n.path === 'rust/src/lib.rs');
+        assert.ok(rsLib.symbols.includes('borrow'));
+        assert.ok(g.edges.some((e) => e.from === 'file:rust/src/net/io.rs' && e.to === 'file:rust/src/net.rs'));
+        assert.equal(g.edges.some((e) => e.from === 'file:rust/src/io.rs' && e.to === 'file:rust/src/net.rs'), false);
+
+        // Verify Ruby string decoy ignored while real require_relative resolves.
+        assert.ok(g.edges.some((e) => e.from === 'file:ruby/real.rb' && e.to === 'file:ruby/app.rb'));
+        assert.equal(g.edges.some((e) => e.from === 'file:ruby/ghost.rb' && e.to === 'file:ruby/app.rb'), false);
+
+        // 7. Kotlin same-package declarations shadow wildcard imports.
+        const kt = compileArtifactsToGraph([
+            { id: 'samePkg', path: 'src/foo/Target.kt', content: 'package foo\nclass Helper\n' },
+            { id: 'otherPkg', path: 'src/bar/Target.kt', content: 'package bar\nclass Helper\n' },
+            { id: 'caller', path: 'src/foo/Caller.kt', content: 'package foo\nimport bar.*\nval h = Helper()\n' },
+        ]);
+        assert.ok(kt.edges.some((e) => e.from === 'samePkg' && e.to === 'caller'));
+        assert.equal(kt.edges.some((e) => e.from === 'otherPkg' && e.to === 'caller'), false);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('R02 repo-compiler regressions: explicit path-qualified Supersedes, colliding env Governs/READS_ENV, doc: supersession, Rust bin/tests crate roots', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hydrascope-r02-repo-'));
+    try {
+        // #1: Explicit path-qualified Supersedes targets exact ADR ID (not nearest shorthand).
+        writeFile(tmp, 'packages/b/ADR-001.md', '# ADR-001 Package B\n\nLegacy B decision.');
+        writeFile(tmp, 'services/a/ADR-001.md', '# ADR-001 Service A\n\nActive A decision.');
+        writeFile(tmp, 'services/c/ADR-002.md', '# ADR-002 Service C\nSupersedes: adr:packages/b/ADR-001.md\n\nReplaces package B decision.');
+
+        // #2: Colliding .env templates resolve Governs: env:PORT and process.env.PORT to owning service.
+        writeFile(tmp, 'services/a/.env.example', 'PORT=3001\n');
+        writeFile(tmp, 'services/b/.env.example', 'PORT=3002\n');
+        writeFile(tmp, 'services/a/ADR-010.md', '# ADR-010 Port A\nGoverns: env:PORT\n\nService A port rule.');
+        writeFile(tmp, 'services/a/app.js', 'export const p = process.env.PORT;\n');
+        writeFile(tmp, 'services/b/app.js', 'export const p = process.env.PORT;\n');
+        writeFile(tmp, 'shared/util.js', 'export const p = process.env.PORT;\n');
+
+        // #3: Generic Supersedes: doc:<path> retires target doc and emits SUPERSEDES edge.
+        writeFile(tmp, 'a/old.md', '# Old Policy\n\nLegacy prose doc.');
+        writeFile(tmp, 'b/new.md', '# New Policy\nSupersedes: doc:a/old.md\n\nReplacement prose doc.');
+
+        // #4: Rust Cargo binary crate roots (src/bin/*.rs) and integration-test roots (tests/*.rs) act as dir roots.
+        writeFile(tmp, 'rust/src/bin/check.rs', 'mod arg;\nmod helper;\nfn main() {}\n');
+        writeFile(tmp, 'rust/src/bin/arg/mod.rs', 'pub fn parse() {}\n');
+        writeFile(tmp, 'rust/src/bin/helper.rs', 'pub fn help() {}\n');
+        writeFile(tmp, 'rust/tests/smoke.rs', 'mod common;\n#[test] fn ok() {}\n');
+        writeFile(tmp, 'rust/tests/common/mod.rs', 'pub fn setup() {}\n');
+        writeFile(tmp, 'rust/src/bin/check/arg/mod.rs', 'pub fn wrong() {}\n');
+        writeFile(tmp, 'rust/tests/smoke/common/mod.rs', 'pub fn wrong() {}\n');
+
+        const res = compileDirectoryToGraph(tmp, { workspaceName: 'r02-repo' });
+        assert.equal(res.ok, true);
+        const g = res.data;
+
+        // #1 assertions
+        const pkgBAdr = g.nodes.find((n) => n.path === 'packages/b/ADR-001.md');
+        const svcAAdr = g.nodes.find((n) => n.path === 'services/a/ADR-001.md');
+        const svcCAdr = g.nodes.find((n) => n.path === 'services/c/ADR-002.md');
+        assert.ok(pkgBAdr && svcAAdr && svcCAdr);
+        assert.equal(pkgBAdr.isCurrent, false, 'packages/b/ADR-001.md must be retired by explicit Supersedes');
+        assert.equal(pkgBAdr.supersededBy, svcCAdr.id);
+        assert.equal(svcAAdr.isCurrent, true, 'services/a/ADR-001.md must remain current');
+        assert.ok(g.edges.some((e) => e.from === svcCAdr.id && e.to === pkgBAdr.id && e.type === 'SUPERSEDES'));
+        assert.equal(g.edges.some((e) => e.from === svcCAdr.id && e.to === svcAAdr.id && e.type === 'SUPERSEDES'), false);
+
+        // #2 assertions
+        const envA = g.nodes.find((n) => n.kind === 'env' && n.path === 'services/a/.env.example');
+        const envB = g.nodes.find((n) => n.kind === 'env' && n.path === 'services/b/.env.example');
+        const govA = g.nodes.find((n) => n.path === 'services/a/ADR-010.md');
+        assert.ok(envA && envB && govA);
+        assert.ok(g.edges.some((e) => e.from === govA.id && e.to === envA.id && e.type === 'GOVERNS'));
+        assert.equal(g.edges.some((e) => e.from === govA.id && e.to === envB.id && e.type === 'GOVERNS'), false);
+        assert.ok(g.edges.some((e) => e.from === 'file:services/a/app.js' && e.to === envA.id && e.type === 'READS_ENV'));
+        assert.equal(g.edges.some((e) => e.from === 'file:services/a/app.js' && e.to === envB.id && e.type === 'READS_ENV'), false);
+        assert.ok(g.edges.some((e) => e.from === 'file:services/b/app.js' && e.to === envB.id && e.type === 'READS_ENV'));
+        assert.equal(g.edges.some((e) => e.from === 'file:services/b/app.js' && e.to === envA.id && e.type === 'READS_ENV'), false);
+        assert.equal(g.edges.some((e) => e.from === 'file:shared/util.js' && e.type === 'READS_ENV'), false);
+
+        // #3 assertions
+        const oldDoc = g.nodes.find((n) => n.path === 'a/old.md');
+        const newDoc = g.nodes.find((n) => n.path === 'b/new.md');
+        assert.ok(oldDoc && newDoc);
+        assert.equal(oldDoc.isCurrent, false, 'doc:a/old.md must be retired by Supersedes: doc:a/old.md');
+        assert.equal(oldDoc.supersededBy, newDoc.id);
+        assert.ok(g.edges.some((e) => e.from === newDoc.id && e.to === oldDoc.id && e.type === 'SUPERSEDES'));
+
+        // #4 assertions
+        assert.ok(g.edges.some((e) => e.from === 'file:rust/src/bin/arg/mod.rs' && e.to === 'file:rust/src/bin/check.rs' && e.type === 'IMPACTS'));
+        assert.ok(g.edges.some((e) => e.from === 'file:rust/src/bin/helper.rs' && e.to === 'file:rust/src/bin/check.rs' && e.type === 'IMPACTS'));
+        assert.equal(g.edges.some((e) => e.from === 'file:rust/src/bin/check/arg/mod.rs' && e.to === 'file:rust/src/bin/check.rs'), false);
+        assert.ok(g.edges.some((e) => e.from === 'file:rust/tests/common/mod.rs' && e.to === 'file:rust/tests/smoke.rs' && e.type === 'IMPACTS'));
+        assert.equal(g.edges.some((e) => e.from === 'file:rust/tests/smoke/common/mod.rs' && e.to === 'file:rust/tests/smoke.rs'), false);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('R03 repo-compiler regressions: colliding env Governs ambiguity, unique path-qualified ADR, spaced backtick Supersedes, nested src/tests/*.rs', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hydrascope-r03-repo-'));
+    try {
+        // #1: Colliding env key PORT where only one file got shorthand id `env:PORT`.
+        // Root doc `Governs: env:PORT` is ambiguous and must NOT silently pick services/a/.env.example.
+        // Path-qualified `Governs: env:services/a/.env.example` still resolves explicitly.
+        writeFile(tmp, 'services/a/.env.example', 'PORT=3001\nAPP_A=1\n');
+        writeFile(tmp, 'services/b/.env.example', 'OTHER=2\nPORT=3002\n');
+        writeFile(tmp, 'docs/ambiguous.md', '# Ambiguous Port Doc\nGoverns: env:PORT\n\nShould not pick arbitrarily.');
+        writeFile(tmp, 'docs/explicit.md', '# Explicit Port Doc\nGoverns: env:services/a/.env.example\n\nTargets A explicitly.');
+
+        // #2: Unique ADR keeps shorthand id `adr:ADR-001`, yet path-qualified `Supersedes: adr:pkg/ADR-001.md` resolves cleanly.
+        writeFile(tmp, 'pkg/ADR-001.md', '# ADR-001 Unique\n\nOld unique decision.');
+        writeFile(tmp, 'pkg/ADR-002.md', '# ADR-002 Replacement\nSupersedes: adr:pkg/ADR-001.md\n\nReplaces unique ADR via path.');
+
+        // #3: Backtick-quoted doc path with spaces in Supersedes must not truncate at whitespace.
+        writeFile(tmp, 'policies/old policy.md', '# Old Policy\n\nLegacy policy text.');
+        writeFile(tmp, 'policies/new policy.md', '# New Policy\nSupersedes: `doc:policies/old policy.md`\n\nUpdated policy text.');
+
+        // #4: Nested src/tests/*.rs is a normal submodule file, NOT a Cargo integration-test crate root.
+        writeFile(tmp, 'crate/src/tests/smoke.rs', 'mod helper;\n#[test] fn ok() {}\n');
+        writeFile(tmp, 'crate/src/tests/smoke/helper.rs', 'pub fn assist() {}\n');
+        writeFile(tmp, 'crate/src/tests/helper.rs', 'pub fn wrong() {}\n');
+        writeFile(tmp, 'crate/tests/smoke.rs', 'mod common;\n#[test] fn ok() {}\n');
+        writeFile(tmp, 'crate/tests/common/mod.rs', 'pub fn setup() {}\n');
+        writeFile(tmp, 'crate/tests/smoke/common/mod.rs', 'pub fn wrong() {}\n');
+
+        const res = compileDirectoryToGraph(tmp, { workspaceName: 'r03-repo' });
+        assert.equal(res.ok, true);
+        const g = res.data;
+
+        // #1 assertions
+        const envA = g.nodes.find((n) => n.kind === 'env' && n.path === 'services/a/.env.example');
+        const envB = g.nodes.find((n) => n.kind === 'env' && n.path === 'services/b/.env.example');
+        const ambDoc = g.nodes.find((n) => n.path === 'docs/ambiguous.md');
+        const expDoc = g.nodes.find((n) => n.path === 'docs/explicit.md');
+        assert.ok(envA && envB && ambDoc && expDoc);
+        assert.equal(envA.id, 'env:PORT', 'precondition: services/a/.env.example kept shorthand id env:PORT');
+        assert.equal(g.edges.some((e) => e.from === ambDoc.id && e.type === 'GOVERNS'), false, 'ambiguous root Governs: env:PORT must not emit a GOVERNS edge');
+        assert.ok(g.edges.some((e) => e.from === expDoc.id && e.to === envA.id && e.type === 'GOVERNS'), 'explicit path-qualified env: ref must resolve');
+
+        // #2 assertions
+        const uniqueAdr = g.nodes.find((n) => n.path === 'pkg/ADR-001.md');
+        const replAdr = g.nodes.find((n) => n.path === 'pkg/ADR-002.md');
+        assert.ok(uniqueAdr && replAdr);
+        assert.equal(uniqueAdr.id, 'adr:ADR-001', 'precondition: unique ADR kept shorthand id');
+        assert.equal(uniqueAdr.isCurrent, false, 'unique ADR must be retired by path-qualified Supersedes');
+        assert.equal(uniqueAdr.supersededBy, replAdr.id);
+        assert.ok(g.edges.some((e) => e.from === replAdr.id && e.to === uniqueAdr.id && e.type === 'SUPERSEDES'));
+
+        // #3 assertions
+        const oldPol = g.nodes.find((n) => n.path === 'policies/old policy.md');
+        const newPol = g.nodes.find((n) => n.path === 'policies/new policy.md');
+        assert.ok(oldPol && newPol);
+        assert.equal(oldPol.isCurrent, false, 'spaced backtick-quoted Supersedes doc must be retired');
+        assert.equal(oldPol.supersededBy, newPol.id);
+        assert.ok(g.edges.some((e) => e.from === newPol.id && e.to === oldPol.id && e.type === 'SUPERSEDES'));
+
+        // #4 assertions
+        assert.ok(g.edges.some((e) => e.from === 'file:crate/src/tests/smoke/helper.rs' && e.to === 'file:crate/src/tests/smoke.rs' && e.type === 'IMPACTS'));
+        assert.equal(g.edges.some((e) => e.from === 'file:crate/src/tests/helper.rs' && e.to === 'file:crate/src/tests/smoke.rs'), false);
+        assert.ok(g.edges.some((e) => e.from === 'file:crate/tests/common/mod.rs' && e.to === 'file:crate/tests/smoke.rs' && e.type === 'IMPACTS'));
+        assert.equal(g.edges.some((e) => e.from === 'file:crate/tests/smoke/common/mod.rs' && e.to === 'file:crate/tests/smoke.rs'), false);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('R04 repo-compiler regressions: Rust crates beneath an ancestor named src resolve integration-test deps', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hydrascope-r04-rust-'));
+    try {
+        // Case A: Crate under ancestor `src/` without Cargo.toml.
+        writeFile(tmp, 'src/rust/crate/tests/smoke.rs', 'mod common;\n#[test] fn ok() {}\n');
+        writeFile(tmp, 'src/rust/crate/tests/common/mod.rs', 'pub fn setup() {}\n');
+        writeFile(tmp, 'src/rust/crate/tests/smoke/common/mod.rs', 'pub fn wrong() {}\n');
+
+        // Case B: Crate at `src/foo/` WITH `src/foo/Cargo.toml` treats `tests/*.rs` as integration test root.
+        writeFile(tmp, 'src/foo/Cargo.toml', '[package]\nname = "foo"\nversion = "0.1.0"\n');
+        writeFile(tmp, 'src/foo/tests/smoke.rs', 'mod shared;\n#[test] fn ok() {}\n');
+        writeFile(tmp, 'src/foo/tests/shared/mod.rs', 'pub fn setup() {}\n');
+        writeFile(tmp, 'src/foo/tests/smoke/shared/mod.rs', 'pub fn wrong() {}\n');
+
+        // Case C: Crate at `app/` with `app/Cargo.toml` keeps `app/src/sub/tests/smoke.rs` as unit submodule.
+        writeFile(tmp, 'app/Cargo.toml', '[package]\nname = "app"\nversion = "0.1.0"\n');
+        writeFile(tmp, 'app/src/sub/tests/smoke.rs', 'mod helper;\n#[test] fn ok() {}\n');
+        writeFile(tmp, 'app/src/sub/tests/smoke/helper.rs', 'pub fn ok() {}\n');
+        writeFile(tmp, 'app/src/sub/tests/helper.rs', 'pub fn wrong() {}\n');
+
+        const res = compileDirectoryToGraph(tmp, { workspaceName: 'r04-rust' });
+        assert.equal(res.ok, true);
+        const g = res.data;
+
+        assert.ok(g.edges.some((e) => e.from === 'file:src/rust/crate/tests/common/mod.rs' && e.to === 'file:src/rust/crate/tests/smoke.rs' && e.type === 'IMPACTS'));
+        assert.equal(g.edges.some((e) => e.from === 'file:src/rust/crate/tests/smoke/common/mod.rs' && e.to === 'file:src/rust/crate/tests/smoke.rs'), false);
+
+        assert.ok(g.edges.some((e) => e.from === 'file:src/foo/tests/shared/mod.rs' && e.to === 'file:src/foo/tests/smoke.rs' && e.type === 'IMPACTS'));
+        assert.equal(g.edges.some((e) => e.from === 'file:src/foo/tests/smoke/shared/mod.rs' && e.to === 'file:src/foo/tests/smoke.rs'), false);
+
+        assert.ok(g.edges.some((e) => e.from === 'file:app/src/sub/tests/smoke/helper.rs' && e.to === 'file:app/src/sub/tests/smoke.rs' && e.type === 'IMPACTS'));
+        assert.equal(g.edges.some((e) => e.from === 'file:app/src/sub/tests/helper.rs' && e.to === 'file:app/src/sub/tests/smoke.rs'), false);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('R05 repo-compiler regressions: Rust nested unit modules without Cargo.toml disambiguate via ancestry', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hydrascope-r05-rust-'));
+    try {
+        // Nested unit module under `app/src/sub/tests/` with NO Cargo.toml and NO lib.rs.
+        writeFile(tmp, 'app/src/sub/tests/smoke.rs', 'mod helper;\n#[test] fn ok() {}\n');
+        writeFile(tmp, 'app/src/sub/tests/smoke/helper.rs', 'pub fn ok() {}\n');
+        writeFile(tmp, 'app/src/sub/tests/helper.rs', 'pub fn wrong() {}\n');
+
+        // Nested unit module under `crate/src/sub/tests/` with NO Cargo.toml.
+        writeFile(tmp, 'crate/src/sub/tests/smoke.rs', 'mod helper;\n#[test] fn ok() {}\n');
+        writeFile(tmp, 'crate/src/sub/tests/smoke/helper.rs', 'pub fn ok() {}\n');
+        writeFile(tmp, 'crate/src/sub/tests/helper.rs', 'pub fn wrong() {}\n');
+
+        // Multi-segment unit module under root `src/` WITH Rust module ancestry (`src/rust/lib.rs`) and NO Cargo.toml.
+        writeFile(tmp, 'src/rust/lib.rs', 'pub mod sub;\n');
+        writeFile(tmp, 'src/rust/sub/tests/smoke.rs', 'mod helper;\n#[test] fn ok() {}\n');
+        writeFile(tmp, 'src/rust/sub/tests/smoke/helper.rs', 'pub fn ok() {}\n');
+        writeFile(tmp, 'src/rust/sub/tests/helper.rs', 'pub fn wrong() {}\n');
+
+        const res = compileDirectoryToGraph(tmp, { workspaceName: 'r05-rust' });
+        assert.equal(res.ok, true);
+        const g = res.data;
+
+        assert.ok(g.edges.some((e) => e.from === 'file:app/src/sub/tests/smoke/helper.rs' && e.to === 'file:app/src/sub/tests/smoke.rs' && e.type === 'IMPACTS'));
+        assert.equal(g.edges.some((e) => e.from === 'file:app/src/sub/tests/helper.rs' && e.to === 'file:app/src/sub/tests/smoke.rs'), false);
+
+        assert.ok(g.edges.some((e) => e.from === 'file:crate/src/sub/tests/smoke/helper.rs' && e.to === 'file:crate/src/sub/tests/smoke.rs' && e.type === 'IMPACTS'));
+        assert.equal(g.edges.some((e) => e.from === 'file:crate/src/sub/tests/helper.rs' && e.to === 'file:crate/src/sub/tests/smoke.rs'), false);
+
+        assert.ok(g.edges.some((e) => e.from === 'file:src/rust/sub/tests/smoke/helper.rs' && e.to === 'file:src/rust/sub/tests/smoke.rs' && e.type === 'IMPACTS'));
+        assert.equal(g.edges.some((e) => e.from === 'file:src/rust/sub/tests/helper.rs' && e.to === 'file:src/rust/sub/tests/smoke.rs'), false);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('R06 repo-compiler regression: immediate tests/mod.rs and tests.rs ancestry resolves unit submodules without Cargo.toml', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hydrascope-r06-rust-'));
+    try {
+        // Immediate `tests/mod.rs` ancestry under root `src/` without Cargo.toml.
+        writeFile(tmp, 'src/rust/sub/tests/mod.rs', 'mod smoke;\nmod helper;\n');
+        writeFile(tmp, 'src/rust/sub/tests/smoke.rs', 'mod helper;\n#[test] fn ok() {}\n');
+        writeFile(tmp, 'src/rust/sub/tests/helper.rs', 'pub fn wrong() {}\n');
+        writeFile(tmp, 'src/rust/sub/tests/smoke/helper.rs', 'pub fn ok() {}\n');
+
+        // Immediate sibling `tests.rs` ancestry under root `src/` without Cargo.toml.
+        writeFile(tmp, 'src/other/pkg/tests.rs', 'mod smoke;\nmod helper;\n');
+        writeFile(tmp, 'src/other/pkg/tests/smoke.rs', 'mod helper;\n#[test] fn ok() {}\n');
+        writeFile(tmp, 'src/other/pkg/tests/helper.rs', 'pub fn wrong() {}\n');
+        writeFile(tmp, 'src/other/pkg/tests/smoke/helper.rs', 'pub fn ok() {}\n');
+
+        const res = compileDirectoryToGraph(tmp, { workspaceName: 'r06-rust' });
+        assert.equal(res.ok, true);
+        const g = res.data;
+
+        assert.ok(g.edges.some((e) => e.from === 'file:src/rust/sub/tests/smoke/helper.rs' && e.to === 'file:src/rust/sub/tests/smoke.rs' && e.type === 'IMPACTS'));
+        assert.equal(g.edges.some((e) => e.from === 'file:src/rust/sub/tests/helper.rs' && e.to === 'file:src/rust/sub/tests/smoke.rs'), false);
+
+        assert.ok(g.edges.some((e) => e.from === 'file:src/other/pkg/tests/smoke/helper.rs' && e.to === 'file:src/other/pkg/tests/smoke.rs' && e.type === 'IMPACTS'));
+        assert.equal(g.edges.some((e) => e.from === 'file:src/other/pkg/tests/helper.rs' && e.to === 'file:src/other/pkg/tests/smoke.rs'), false);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});

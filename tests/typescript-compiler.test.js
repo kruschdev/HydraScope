@@ -1049,3 +1049,266 @@ test('Carbon TS Delta10 regressions: closed-frame DoS, template regex, class gen
         { symbols: ['UserService', 'PlainService'], imports: [], env: [] }
     );
 });
+
+test('R01 TS regressions: conditional exports, dot-dir ., #imports bare pkg, > regex, static template imports, env writes, nested JSX linear', () => {
+    // 1. Conditional package exports honor require() vs import.
+    const cond = compile({
+        'packages/lib/package.json': JSON.stringify({
+            name: '@acme/lib',
+            exports: { '.': { import: './src/esm.ts', require: './src/cjs.ts' } },
+        }),
+        'packages/lib/src/esm.ts': 'export const esm = 1;',
+        'packages/lib/src/cjs.ts': 'export const cjs = 1;',
+        'app/a.ts': "import '@acme/lib';",
+        'app/b.cjs': "require('@acme/lib');",
+    });
+    assert.deepEqual(dependencies(cond, 'app/a.ts'), ['packages/lib/src/esm.ts']);
+    assert.deepEqual(dependencies(cond, 'app/b.cjs'), ['packages/lib/src/cjs.ts']);
+
+    // 2. Dot-directory import '.' resolves to src/index.ts, not sibling src.ts.
+    const dotDir = compile({
+        'src.ts': 'export const wrong = true;',
+        'src/index.ts': 'export const right = true;',
+        'src/app.ts': "import '.';",
+    });
+    assert.deepEqual(dependencies(dotDir, 'src/app.ts'), ['src/index.ts']);
+
+    // 3. Package #imports targets another indexed workspace package.
+    const hashPkg = compile({
+        'packages/log/package.json': JSON.stringify({ name: '@acme/log', exports: { '.': './src/index.ts' } }),
+        'packages/log/src/index.ts': 'export const log = () => {};',
+        'packages/app/package.json': JSON.stringify({ name: '@acme/app', imports: { '#log': '@acme/log' } }),
+        'packages/app/src/main.ts': "import '#log';",
+    });
+    assert.deepEqual(dependencies(hashPkg, 'packages/app/src/main.ts'), ['packages/log/src/index.ts']);
+
+    // 4. Relational '>' before regex literal must not start a comment or desync.
+    assert.deepEqual(
+        scanTypeScript("const i = limit > /[/*]/.exec(s).index; import './real.js'; export const READY=true;"),
+        { symbols: ['READY'], imports: ['./real.js'], env: [] }
+    );
+
+    // 5. Static interpolation-free template literals in import()/require() recorded; interpolated rejected.
+    assert.deepEqual(
+        scanTypeScript("import(`./lazy.js`); require(`./util`); import(`./dyn-${x}.js`);"),
+        { symbols: [], imports: ['./lazy.js', './util'], env: [] }
+    );
+
+    // 6. Direct env writes and delete targets excluded; compound ops and reads kept.
+    assert.deepEqual(
+        scanTypeScript(
+            "process.env.MODE = 'live'; process.env['BRACKET_W'] = 'x'; delete process.env.TEST; delete process.env['DEL_B']; " +
+            "process.env.COMP += 'y'; process.env.COAL ??= 'z'; const eq = process.env.EQ === '1'; const r = process.env.READ;"
+        ).env,
+        ['COMP', 'COAL', 'EQ', 'READ']
+    );
+
+    // 7. Deeply nested JSX stays linear at depth 1000/2000/4000.
+    for (const depth of [1000, 2000, 4000]) {
+        const src = '<X a={'.repeat(depth) + '1' + '}/>'.repeat(depth);
+        const t0 = performance.now();
+        scanTypeScript(src, null, { jsxEnabled: true });
+        assert.ok(performance.now() - t0 < 1000, `Nested JSX depth ${depth} too slow`);
+    }
+});
+
+test('R02 TypeScript regressions: explicit null export condition, relational < then > before regex, parenthesized env writes', () => {
+    // #12: Explicit null condition blocks fallthrough to default.
+    const nullCond = compile({
+        'packages/lib/package.json': JSON.stringify({
+            name: 'lib',
+            exports: { '.': { require: null, default: './esm.js' } },
+        }),
+        'packages/lib/esm.js': 'export const ok = 1;',
+        'packages/app/cjs.cjs': "const lib = require('lib');",
+        'packages/app/esm.mjs': "import 'lib';",
+    });
+    assert.deepEqual(dependencies(nullCond, 'packages/app/cjs.cjs'), []);
+    assert.deepEqual(dependencies(nullCond, 'packages/app/esm.mjs'), ['packages/lib/esm.js']);
+
+    // #13: Relational '<' followed by '>' before regex literal must allow regex start.
+    assert.deepEqual(
+        scanTypeScript("const ok = a < b && limit > /[/*]/.exec(s).index; import './real'; export const READY=true;"),
+        { symbols: ['READY'], imports: ['./real'], env: [] }
+    );
+    assert.deepEqual(
+        scanTypeScript("const ok = a <= b && limit >= /[/*]/.exec(s).index; import './real2'; export const OK2=true;"),
+        { symbols: ['OK2'], imports: ['./real2'], env: [] }
+    );
+
+    // #14: Parenthesized env delete/write targets emit zero READS_ENV; reads remain.
+    assert.deepEqual(
+        scanTypeScript(
+            "delete (process.env.KEY); (process.env.WRITE) = 'x'; " +
+            "delete ((process.env['KEY2'])); ((process.env['WRITE2'])) = 'y'; " +
+            "const r = (process.env.READ || 'fallback');"
+        ).env,
+        ['READ']
+    );
+});
+
+test('R03 TypeScript regressions: conditional export nulls, >= angle pop, ternary relational <, optional-chain delete & TS assertion env targets', () => {
+    // #10: Mutually exclusive browser/development nulls do NOT abort node/production/default;
+    // arrays exhausting with only null / { node: null } DO abort default; [null, './cjs.js'] resolves.
+    const expRes = compile({
+        'packages/a/package.json': JSON.stringify({
+            name: 'pkg-a',
+            exports: { '.': { browser: null, node: './node.js', default: './def.js' } },
+        }),
+        'packages/a/node.js': 'export const a = 1;',
+        'packages/a/def.js': 'export const d = 1;',
+        'packages/b/package.json': JSON.stringify({
+            name: 'pkg-b',
+            exports: { '.': { development: null, production: './prod.js', default: './def.js' } },
+        }),
+        'packages/b/prod.js': 'export const b = 1;',
+        'packages/b/def.js': 'export const d = 1;',
+        'packages/c/package.json': JSON.stringify({
+            name: 'pkg-c',
+            exports: { '.': { require: [null], default: './esm.js' } },
+        }),
+        'packages/c/esm.js': 'export const c = 1;',
+        'packages/d/package.json': JSON.stringify({
+            name: 'pkg-d',
+            exports: { '.': { require: [{ node: null }], default: './esm.js' } },
+        }),
+        'packages/d/esm.js': 'export const d = 1;',
+        'packages/e/package.json': JSON.stringify({
+            name: 'pkg-e',
+            exports: { '.': { require: [null, './cjs.js'], default: './esm.js' } },
+        }),
+        'packages/e/cjs.js': 'export const e = 1;',
+        'packages/e/esm.js': 'export const esm = 1;',
+        'app/a.mjs': "import 'pkg-a';",
+        'app/b.mjs': "import 'pkg-b';",
+        'app/c.cjs': "require('pkg-c');",
+        'app/c.mjs': "import 'pkg-c';",
+        'app/d.cjs': "require('pkg-d');",
+        'app/e.cjs': "require('pkg-e');",
+    });
+    assert.deepEqual(dependencies(expRes, 'app/a.mjs'), ['packages/a/node.js']);
+    assert.deepEqual(dependencies(expRes, 'app/b.mjs'), ['packages/b/prod.js']);
+    assert.deepEqual(dependencies(expRes, 'app/c.cjs'), []);
+    assert.deepEqual(dependencies(expRes, 'app/c.mjs'), ['packages/c/esm.js']);
+    assert.deepEqual(dependencies(expRes, 'app/d.cjs'), []);
+    assert.deepEqual(dependencies(expRes, 'app/e.cjs'), ['packages/e/cjs.js']);
+
+    // #11: >= fast path pops generic angle; ternary relational < pops cleanly before regex literals.
+    assert.deepEqual(
+        scanTypeScript("const xs: Array<number>=n > /[/*]/.exec(s).index ? [] : [0]; import './g1'; export const G1=1;"),
+        { symbols: ['G1'], imports: ['./g1'], env: [] }
+    );
+    assert.deepEqual(
+        scanTypeScript("const m: Map<string, number>=new Map(); const ok = n > /[/*]/.exec(s).index; import './g2'; export const G2=1;"),
+        { symbols: ['G2'], imports: ['./g2'], env: [] }
+    );
+    assert.deepEqual(
+        scanTypeScript("const v = a < b ? x : y > /[/*]/.exec(s).index; import './t1'; export const T1=1;"),
+        { symbols: ['T1'], imports: ['./t1'], env: [] }
+    );
+    assert.deepEqual(
+        scanTypeScript("const v = cond ? a < b : c > /[/*]/.exec(s).index; import './t2'; export const T2=1;"),
+        { symbols: ['T2'], imports: ['./t2'], env: [] }
+    );
+
+    // #12: Optional-chain delete emits READS_ENV; parenthesized TS assertion/non-null writes emit zero reads.
+    assert.deepEqual(
+        scanTypeScript(
+            "delete (process.env.DEL_OPT)?.extra; " +
+            "delete (process.env['DEL_OPT_BRACKET'])?.extra; " +
+            "(process.env.AS_STR as string) = '3000'; " +
+            "(process.env.AS_ANY as any) = '3000'; " +
+            "(process.env.NON_NULL!) = '3000'; " +
+            "(process.env.SAT satisfies string) = '3000'; " +
+            "(process.env['BRACKET_AS'] as string) = '3000';"
+        ).env,
+        ['DEL_OPT', 'DEL_OPT_BRACKET']
+    );
+});
+
+test('R04 typescript & resolution regressions: fallback array null barrier, member obj.extends, ASI env postfix', () => {
+    // #6: `['./missing.js', null]` blocks fallthrough to `default`; `[null, './cjs.js']` still resolves `./cjs.js`.
+    const expRes = compile({
+        'packages/f/package.json': JSON.stringify({
+            name: 'pkg-f',
+            exports: { '.': { require: ['./missing.js', null], default: './esm.js' } },
+        }),
+        'packages/f/esm.js': 'export const f = 1;',
+        'packages/g/package.json': JSON.stringify({
+            name: 'pkg-g',
+            exports: { '.': { require: [null, './cjs.js'], default: './esm.js' } },
+        }),
+        'packages/g/cjs.js': 'export const g = 1;',
+        'packages/g/esm.js': 'export const gesm = 1;',
+        'app/f.cjs': "require('pkg-f');",
+        'app/g.cjs': "require('pkg-g');",
+    });
+    assert.deepEqual(dependencies(expRes, 'app/f.cjs'), []);
+    assert.deepEqual(dependencies(expRes, 'app/g.cjs'), ['packages/g/cjs.js']);
+
+    // #7: Member access `obj.extends` / `obj?.extends` must not set angleHasExtends.
+    assert.deepEqual(
+        scanTypeScript("const v = a < obj.extends ? x : y > /[/*]/.exec(s).index; import './e1'; export const E1 = 1;"),
+        { symbols: ['E1'], imports: ['./e1'], env: [] }
+    );
+    assert.deepEqual(
+        scanTypeScript("const v = a < obj?.extends ? x : y > /[/*]/.exec(s).index; import './e2'; export const E2 = 1;"),
+        { symbols: ['E2'], imports: ['./e2'], env: [] }
+    );
+    assert.deepEqual(
+        scanTypeScript("const n = a < config.extends.length ? 1 : 2 > /[/*]/.exec(s).index; import './e3'; export const E3 = 1;"),
+        { symbols: ['E3'], imports: ['./e3'], env: [] }
+    );
+
+    // #8: `advanceEnvPostfix` must not cross ASI newline statement boundaries to hit the next statement's `=`.
+    assert.deepEqual(
+        scanTypeScript("const port = process.env.PORT as string\nconst other = 1;\nprocess.env.HOST satisfies string\nconst next = 2;").env,
+        ['PORT', 'HOST']
+    );
+    assert.deepEqual(
+        scanTypeScript("const token = process.env['API_TOKEN'] as string\nconst flag = true;").env,
+        ['API_TOKEN']
+    );
+});
+
+test('R05 typescript regressions: ASI after keyword-named type members and >= after as/satisfies', () => {
+    // #3: Keyword-shaped property names after `.` / `?.` are member names, not newline continuations.
+    assert.deepEqual(
+        scanTypeScript("const config = { extends: 'base' };\nconst base = process.env.CONFIG_BASE as typeof config.extends\nconst next = 1;").env,
+        ['CONFIG_BASE']
+    );
+    assert.deepEqual(
+        scanTypeScript("const config = { extends: 'base' };\nconst base = process.env.CONFIG_OPT as typeof config?.extends\nconst next = 1;").env,
+        ['CONFIG_OPT']
+    );
+    assert.deepEqual(
+        scanTypeScript("const base = process.env.CONFIG_SAT satisfies typeof config.extends\nconst next = 1;").env,
+        ['CONFIG_SAT']
+    );
+
+    // #4: `>=` after `as`/`satisfies` must stop at `>` at angleDepth === 0 instead of consuming `>` and hitting `=`.
+    for (const [src, expected] of [
+        ['const ok = process.env.PORT as string >= "1";', ['PORT']],
+        ['const ok = (process.env.PORT as unknown) as number >= 3000;', ['PORT']],
+        ['const ok = process.env.HOST satisfies string >= "a";', ['HOST']],
+        ['const ok = process.env.PORT as Foo<Bar> >= 1;', ['PORT']],
+        ['const ok = process.env.PORT as Foo<Bar<Baz>> >= 1;', ['PORT']],
+        ['const ok = process.env.PORT as string\n>= "1";', ['PORT']],
+        ['process.env.PORT as string = "1";', []],
+    ]) {
+        assert.deepEqual(scanTypeScript(src).env, expected, `unexpected env reads for: ${src}`);
+    }
+});
+
+test('R06 typescript regressions: dot-preceded .as and .satisfies members preserve ASI in advanceEnvPostfix', () => {
+    for (const [src, expected] of [
+        ["const config = { as: 'base' };\nconst value = process.env.MODE as typeof config.as\nconst next = 1;", ['MODE']],
+        ["const config = { satisfies: 'base' };\nconst value = process.env.MODE_SAT as typeof config.satisfies\nconst next = 1;", ['MODE_SAT']],
+        ["const config = { as: 'base' };\nconst value = process.env.MODE_OPT as typeof config?.as\nconst next = 1;", ['MODE_OPT']],
+        ["const config = { satisfies: 'base' };\nconst value = process.env.MODE_OPT_SAT satisfies typeof config?.satisfies\nconst next = 1;", ['MODE_OPT_SAT']],
+        ["const config = { as: 'base' };\nconst ok = process.env.MODE_CMP as typeof config.as >= 'a';", ['MODE_CMP']],
+        ["const config = { as: 'base' };\nprocess.env.MODE_ASSIGN as typeof config.as as string = 'a';", []],
+    ]) {
+        assert.deepEqual(scanTypeScript(src).env, expected, `unexpected env reads for: ${src}`);
+    }
+});

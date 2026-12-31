@@ -640,7 +640,8 @@ export async function runAgentContextContinualEval({
 } = {}) {
     const catalog = buildAgentToolCatalog();
     const { tools, skills, continualTasks, totalPreloadTokens } = catalog;
-    const ns = hydraClient?.namespace || 'default';
+    const baseNs = hydraClient?.namespace || 'default';
+    const evalNs = `${baseNs}__continual_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 
     // 1. Build or reuse cached dense vector embeddings over all 64 MCP tool definitions
     const toolTexts = tools.map((t) => `${t.name} ${t.description} ${t.schemaText}`);
@@ -660,82 +661,130 @@ export async function runAgentContextContinualEval({
             toolVectors = null;
         }
     }
+    let fallbackToolVectors = null;
+    const getFallbackToolVectors = () => {
+        if (!fallbackToolVectors) {
+            fallbackToolVectors = toolTexts.map((txt) => buildHashedLexicalVector(txt, 256));
+        }
+        return fallbackToolVectors;
+    };
     if (!toolVectors) {
-        toolVectors = toolTexts.map((txt) => buildHashedLexicalVector(txt, 256));
+        toolVectors = getFallbackToolVectors();
     }
+
+    const toolVectorsBackend = embeddingBackend.startsWith('ollama-') ? 'ollama' : 'deterministic';
 
     async function embedPrompt(prompt) {
         if (embeddingBackend.startsWith('ollama-')) {
             const activeCache = CONTINUAL_EMBED_CACHE.get(cacheKey);
             if (activeCache?.promptCache?.has(prompt)) {
-                return activeCache.promptCache.get(prompt);
+                const cached = activeCache.promptCache.get(prompt);
+                if (cached && Array.isArray(cached.vector)) {
+                    return cached;
+                }
+                if (Array.isArray(cached) && cached.length === toolVectors[0].length) {
+                    return { vector: cached, backend: 'ollama' };
+                }
             }
             try {
                 const res = await embedBatch([prompt], { host: ollamaHost, model, timeoutMs: 2000 });
-                if (Array.isArray(res) && Array.isArray(res[0]) && res[0].length >= 128) {
-                    activeCache?.promptCache?.set(prompt, res[0]);
-                    return res[0];
+                if (Array.isArray(res) && Array.isArray(res[0]) && res[0].length === toolVectors[0].length) {
+                    const entry = { vector: res[0], backend: 'ollama' };
+                    activeCache?.promptCache?.set(prompt, entry);
+                    return entry;
                 }
             } catch {
                 // Fallback only if transient failure
             }
         }
-        return buildHashedLexicalVector(prompt, 256);
+        return { vector: buildHashedLexicalVector(prompt, 256), backend: 'deterministic' };
     }
 
-    // 2. Seed initial Skill -> McpTool -> REQUIRES_POST_CHECK & SUPERSEDES topology into live HydraDB v0.4.0
+    // 2. Build embedded Skill -> McpTool -> REQUIRES_POST_CHECK & SUPERSEDES graph and seed into isolated HydraDB namespace
+    const seedNodes = [
+        ...skills.map((s) => ({
+            id: s.id,
+            kind: 'skill',
+            title: s.title,
+            path: s.id,
+            isCurrent: true
+        })),
+        ...tools.map((t) => ({
+            id: t.id,
+            kind: 'mcp_tool',
+            title: t.name,
+            path: t.server,
+            isCurrent: t.isCurrent
+        }))
+    ];
+    const seedEdges = [];
+    for (const s of skills) {
+        for (const entryId of s.entryTools) {
+            seedEdges.push({ from: s.id, to: entryId, type: 'IMPACTS', reason: 'skill uses primary tool' });
+        }
+    }
+    for (const t of tools) {
+        if (t.supersedes) {
+            seedEdges.push({ from: t.id, to: t.supersedes, type: 'SUPERSEDES', reason: 'v2 supersedes retired v1 tool' });
+        }
+        for (const postId of t.requiresPostCheck) {
+            seedEdges.push({ from: t.id, to: postId, type: 'IMPACTS', reason: 'mandatory post-check tool' });
+        }
+    }
+
+    // Maintain an explicit embedded mirror of the exact graph edges synced to HydraDB
+    const embeddedNodesById = new Map(seedNodes.map((n) => [n.id, n]));
+    const embeddedImpactsAdj = new Map();
+    const addEmbeddedImpactEdge = (from, to) => {
+        let targets = embeddedImpactsAdj.get(from);
+        if (!targets) {
+            targets = new Set();
+            embeddedImpactsAdj.set(from, targets);
+        }
+        targets.add(to);
+    };
+    for (const edge of seedEdges) {
+        if (edge.type === 'IMPACTS') {
+            addEmbeddedImpactEdge(edge.from, edge.to);
+        }
+    }
+    const traverseEmbeddedSkillGraph = (skillId, maxDepth = 2) => {
+        const visited = new Set([skillId]);
+        const queue = [{ id: skillId, depth: 0 }];
+        const discovered = [];
+        while (queue.length > 0) {
+            const { id, depth } = queue.shift();
+            if (depth >= maxDepth) continue;
+            for (const nextId of embeddedImpactsAdj.get(id) || []) {
+                if (visited.has(nextId)) continue;
+                visited.add(nextId);
+                const node = embeddedNodesById.get(nextId);
+                if (node) {
+                    discovered.push({ lid: node.id, cur: node.isCurrent !== false });
+                }
+                queue.push({ id: nextId, depth: depth + 1 });
+            }
+        }
+        return discovered;
+    };
+
     let hydraLive = false;
     let cypherOpsCount = 0;
     let lastBookmark = null;
     let lastReadEpoch = null;
 
     if (hydraClient && typeof hydraClient.isConfigured === 'function' && hydraClient.isConfigured()) {
-        const seedNodes = [
-            ...skills.map((s) => ({
-                id: s.id,
-                kind: 'skill',
-                title: s.title,
-                path: s.id,
-                isCurrent: true
-            })),
-            ...tools.map((t) => ({
-                id: t.id,
-                kind: 'mcp_tool',
-                title: t.name,
-                path: t.server,
-                isCurrent: t.isCurrent
-            }))
-        ];
-        const seedEdges = [];
-        for (const s of skills) {
-            for (const entryId of s.entryTools) {
-                seedEdges.push({ from: s.id, to: entryId, type: 'IMPACTS', reason: 'skill uses primary tool' });
-            }
-        }
-        for (const t of tools) {
-            if (t.supersedes) {
-                seedEdges.push({ from: t.id, to: t.supersedes, type: 'SUPERSEDES', reason: 'v2 supersedes retired v1 tool' });
-            }
-            for (const postId of t.requiresPostCheck) {
-                seedEdges.push({ from: t.id, to: postId, type: 'IMPACTS', reason: 'mandatory post-check tool' });
-            }
-        }
-        const syncRes = await hydraClient.syncGraphSnapshot({ nodes: seedNodes, edges: seedEdges });
+        // Isolate continual eval inside a dedicated run-scoped namespace so existing workspace entities are never deleted.
+        const syncRes = await hydraClient.syncGraphSnapshot({
+            namespace: evalNs,
+            nodes: seedNodes,
+            edges: seedEdges
+        });
         if (syncRes.ok && syncRes.data?.liveSynced) {
             hydraLive = true;
             cypherOpsCount += seedNodes.length + seedEdges.length;
             lastBookmark = syncRes.data.lastBookmark || null;
             lastReadEpoch = syncRes.data.lastReadEpoch ?? null;
-
-            // Reset learned entity shortcuts before Epoch 1 so every continual run starts cold in HydraDB
-            if (typeof hydraClient.queryCypher === 'function') {
-                const uniqueEntityIds = [...new Set(continualTasks.map((t) => t.canonicalEntity.id))];
-                for (const entityLogicalId of uniqueEntityIds) {
-                    const eid = surrogateVertexId(ns, entityLogicalId);
-                    await hydraClient.queryCypher('MATCH (e:GraphNode {id: $eid}) DETACH DELETE e', { eid });
-                    cypherOpsCount += 1;
-                }
-            }
         }
     }
 
@@ -760,11 +809,14 @@ export async function runAgentContextContinualEval({
     const perTaskVector = [];
 
     for (const task of continualTasks) {
-        const qVec = await embedPrompt(task.prompt);
+        const { vector: qVec, backend: qBackend } = await embedPrompt(task.prompt);
+        const backendMismatch = qBackend !== toolVectorsBackend;
+        const dimMismatch = qVec.length !== toolVectors[0].length;
+        const activeToolVectors = backendMismatch || dimMismatch ? getFallbackToolVectors() : toolVectors;
         const scored = tools
             .map((t, idx) => ({
                 tool: t,
-                score: cosineSimilarity(qVec, toolVectors[idx])
+                score: cosineSimilarity(qVec, activeToolVectors[idx])
             }))
             .sort((a, b) => b.score - a.score)
             .slice(0, topK);
@@ -824,70 +876,83 @@ export async function runAgentContextContinualEval({
         let singleTurnReadyCount = 0;
         let recallSum = 0;
         let precisionSum = 0;
+        let poisonCount = 0;
         let roundTripsSum = 0;
         let tokensSum = 0;
         const taskTraces = [];
 
         for (const task of continualTasks) {
             const skill = skills.find((s) => s.id === task.skillId);
-            const aliasKey = task.entityMention.toLowerCase();
-            let entityAlreadyResolved = resolvedEntities.has(aliasKey);
             const chainCompressed = compressedSkills.has(skill.id);
-            let liveDiscoveredTools = null;
+            let entityAlreadyResolved = false;
+            let activeToolIds = [];
 
-            // Live OpenCypher read in HydraDB v0.4.0 when connected: drives tool selection & entity resolution!
+            // Drive tool selection & entity resolution from actual live HydraDB OpenCypher traversal (or embedded graph mirror)
             if (hydraLive && typeof hydraClient.queryCypher === 'function') {
-                const skillVid = surrogateVertexId(ns, skill.id);
+                const skillVid = surrogateVertexId(evalNs, skill.id);
                 const qRes = await hydraClient.queryCypher(
-                    'MATCH (s:GraphNode {id: $sid})-[:IMPACTS*1..2]->(t:GraphNode) WHERE t.id <> $sid RETURN t.logicalId AS lid, t.isCurrent AS cur',
-                    { sid: skillVid }
+                    'MATCH (s:GraphNode {id: $sid, namespace: $ns})-[:IMPACTS*1..2]->(t:GraphNode) WHERE t.id <> $sid RETURN t.logicalId AS lid, t.isCurrent AS cur',
+                    { sid: skillVid, ns: evalNs }
                 );
                 cypherOpsCount += 1;
                 if (qRes.ok) {
                     lastBookmark = qRes.data.bookmark || lastBookmark;
                     lastReadEpoch = qRes.data.readEpoch ?? lastReadEpoch;
                     const recs = Array.isArray(qRes.data.records) ? qRes.data.records : [];
-                    if (recs.length > 0) {
-                        const activeFromHydra = [
-                            ...new Set(
-                                recs
-                                    .filter(
-                                        (r) =>
-                                            typeof r.lid === 'string' &&
-                                            r.lid.startsWith('tool:') &&
-                                            r.cur !== false
-                                    )
-                                    .map((r) => r.lid)
-                            )
-                        ];
-                        if (activeFromHydra.length > 0) {
-                            liveDiscoveredTools = activeFromHydra;
-                        }
-                        entityAlreadyResolved = recs.some(
-                            (r) => r.lid === task.canonicalEntity.id && r.cur !== false
-                        );
-                    }
+                    activeToolIds = [
+                        ...new Set(
+                            recs
+                                .filter(
+                                    (r) =>
+                                        typeof r.lid === 'string' &&
+                                        r.lid.startsWith('tool:') &&
+                                        r.cur !== false
+                                )
+                                .map((r) => r.lid)
+                        )
+                    ];
+                    entityAlreadyResolved = recs.some(
+                        (r) => r.lid === task.canonicalEntity.id && r.cur !== false
+                    );
                 }
+            } else {
+                const recs = traverseEmbeddedSkillGraph(skill.id, 2);
+                activeToolIds = [
+                    ...new Set(
+                        recs
+                            .filter(
+                                (r) =>
+                                    typeof r.lid === 'string' &&
+                                    r.lid.startsWith('tool:') &&
+                                    r.cur !== false
+                            )
+                            .map((r) => r.lid)
+                    )
+                ];
+                entityAlreadyResolved = recs.some(
+                    (r) => r.lid === task.canonicalEntity.id && r.cur !== false
+                );
             }
 
-            // Assemble structural tool set from live HydraDB OpenCypher traversal (or offline mirror fallback)
-            const activeToolIds = liveDiscoveredTools ? [...liveDiscoveredTools] : [...task.requiredTools];
             if (!entityAlreadyResolved && !activeToolIds.includes(task.lookupTool)) {
                 activeToolIds.push(task.lookupTool);
             }
 
             const hits = task.requiredTools.filter((id) => activeToolIds.includes(id)).length;
             const recall = hits / task.requiredTools.length;
-            const precision = hits / activeToolIds.length;
-            // Round-trips:
-            // - Unresolved entity: 1 round-trip to lookup entity + (chainCompressed ? 1 : 2) execution hops = 3 or 2 round-trips
-            // - Resolved entity + compressed shortcut edge in HydraDB: 1 single-turn execution!
-            const roundTrips = entityAlreadyResolved
-                ? chainCompressed
-                    ? 1
-                    : 1.5
-                : 2.5;
-            const isSingleTurnReady = roundTrips === 1;
+            const precision = activeToolIds.length > 0 ? hits / activeToolIds.length : 0;
+            const taskPoisoned = task.forbiddenTools.some((badId) => activeToolIds.includes(badId));
+            if (taskPoisoned) poisonCount += 1;
+
+            // Round-trips reflect actual unresolved lookup, missing required tools, shortcut compression, and poison retries.
+            const missingRequired = task.requiredTools.length - hits;
+            const roundTrips =
+                (entityAlreadyResolved ? 0 : 1) +
+                (chainCompressed ? 1 : 1.5) +
+                missingRequired +
+                (taskPoisoned ? 1 : 0);
+            const isSingleTurnReady =
+                entityAlreadyResolved && chainCompressed && recall === 1 && !taskPoisoned && roundTrips === 1;
             if (isSingleTurnReady) singleTurnReadyCount += 1;
 
             const loadedToolTokens = activeToolIds.reduce(
@@ -907,110 +972,90 @@ export async function runAgentContextContinualEval({
                 taskId: task.id,
                 entityResolvedFromGraph: entityAlreadyResolved,
                 shortcutCompressed: chainCompressed,
+                poisoned: taskPoisoned,
                 toolsLoaded: activeToolIds.length,
+                recallPct: Number((recall * 100).toFixed(1)),
                 roundTrips,
                 singleTurnReady: isSingleTurnReady,
                 promptTokens
             });
         }
 
-        // Continual-learning writeback into HydraDB at end of epoch!
+        // Continual-learning writeback into HydraDB (and embedded mirror) at end of epoch!
         const learnedThisEpoch = [];
+        const recordLearnedEntity = async (task, skillId, pathLabel, reason) => {
+            let persisted = true;
+            if (hydraLive) {
+                const res = await hydraClient.syncGraphSnapshot({
+                    namespace: evalNs,
+                    nodes: [
+                        {
+                            id: task.canonicalEntity.id,
+                            kind: 'resolved_entity',
+                            title: `${task.entityMention} -> ${task.canonicalEntity.canonicalValue}`,
+                            path: pathLabel,
+                            isCurrent: true
+                        }
+                    ],
+                    edges: [
+                        {
+                            from: skillId,
+                            to: task.canonicalEntity.id,
+                            type: 'IMPACTS',
+                            reason
+                        }
+                    ]
+                });
+                cypherOpsCount += 2;
+                persisted = Boolean(res.ok && res.data?.liveSynced !== false);
+                if (res.ok) {
+                    lastBookmark = res.data.lastBookmark || lastBookmark;
+                    lastReadEpoch = res.data.lastReadEpoch ?? lastReadEpoch;
+                }
+            }
+            if (persisted) {
+                resolvedEntities.set(task.entityMention.toLowerCase(), task.canonicalEntity);
+                compressedSkills.add(skillId);
+                embeddedNodesById.set(task.canonicalEntity.id, {
+                    id: task.canonicalEntity.id,
+                    kind: 'resolved_entity',
+                    title: `${task.entityMention} -> ${task.canonicalEntity.canonicalValue}`,
+                    isCurrent: true
+                });
+                addEmbeddedImpactEdge(skillId, task.canonicalEntity.id);
+                learnedThisEpoch.push(`Resolved "${task.entityMention}" -> ${task.canonicalEntity.id} + compressed ${skillId} chain`);
+            } else {
+                learnedThisEpoch.push(`Writeback failed for "${task.entityMention}" -> ${task.canonicalEntity.id}`);
+            }
+        };
+
         if (epoch === 1) {
-            const t1 = continualTasks[0];
-            resolvedEntities.set(t1.entityMention.toLowerCase(), t1.canonicalEntity);
-            compressedSkills.add('skill:partner-dispute-refund');
-            learnedThisEpoch.push(`Resolved "${t1.entityMention}" -> ${t1.canonicalEntity.id} + compressed refund->ledger->audit chain`);
-            if (hydraLive) {
-                const res = await hydraClient.syncGraphSnapshot({
-                    nodes: [
-                        {
-                            id: t1.canonicalEntity.id,
-                            kind: 'resolved_entity',
-                            title: `${t1.entityMention} -> ${t1.canonicalEntity.canonicalValue}`,
-                            path: 'entities/partners',
-                            isCurrent: true
-                        }
-                    ],
-                    edges: [
-                        {
-                            from: 'skill:partner-dispute-refund',
-                            to: t1.canonicalEntity.id,
-                            type: 'IMPACTS',
-                            reason: 'continual-learning resolved entity shortcut'
-                        }
-                    ]
-                });
-                cypherOpsCount += 2;
-                if (res.ok) {
-                    lastBookmark = res.data.lastBookmark || lastBookmark;
-                    lastReadEpoch = res.data.lastReadEpoch ?? lastReadEpoch;
-                }
-            }
+            await recordLearnedEntity(
+                continualTasks[0],
+                'skill:partner-dispute-refund',
+                'entities/partners',
+                'continual-learning resolved entity shortcut'
+            );
         } else if (epoch === 2) {
-            const t2 = continualTasks[1];
-            resolvedEntities.set(t2.entityMention.toLowerCase(), t2.canonicalEntity);
-            compressedSkills.add('skill:redis-failover-recovery');
-            learnedThisEpoch.push(`Resolved "${t2.entityMention}" -> ${t2.canonicalEntity.id} + compressed PEL->PagerDuty->audit chain`);
-            if (hydraLive) {
-                const res = await hydraClient.syncGraphSnapshot({
-                    nodes: [
-                        {
-                            id: t2.canonicalEntity.id,
-                            kind: 'resolved_entity',
-                            title: `${t2.entityMention} -> ${t2.canonicalEntity.canonicalValue}`,
-                            path: 'entities/clusters',
-                            isCurrent: true
-                        }
-                    ],
-                    edges: [
-                        {
-                            from: 'skill:redis-failover-recovery',
-                            to: t2.canonicalEntity.id,
-                            type: 'IMPACTS',
-                            reason: 'continual-learning resolved cluster shortcut'
-                        }
-                    ]
-                });
-                cypherOpsCount += 2;
-                if (res.ok) {
-                    lastBookmark = res.data.lastBookmark || lastBookmark;
-                    lastReadEpoch = res.data.lastReadEpoch ?? lastReadEpoch;
-                }
-            }
+            await recordLearnedEntity(
+                continualTasks[1],
+                'skill:redis-failover-recovery',
+                'entities/clusters',
+                'continual-learning resolved cluster shortcut'
+            );
         } else if (epoch === 3) {
-            const t3 = continualTasks[2];
-            resolvedEntities.set(t3.entityMention.toLowerCase(), t3.canonicalEntity);
-            compressedSkills.add('skill:webhook-hmac-key-rotation');
-            learnedThisEpoch.push(`Resolved "${t3.entityMention}" -> ${t3.canonicalEntity.id} + compressed Vault->RLS->audit chain`);
-            if (hydraLive) {
-                const res = await hydraClient.syncGraphSnapshot({
-                    nodes: [
-                        {
-                            id: t3.canonicalEntity.id,
-                            kind: 'resolved_entity',
-                            title: `${t3.entityMention} -> ${t3.canonicalEntity.canonicalValue}`,
-                            path: 'entities/tenants',
-                            isCurrent: true
-                        }
-                    ],
-                    edges: [
-                        {
-                            from: 'skill:webhook-hmac-key-rotation',
-                            to: t3.canonicalEntity.id,
-                            type: 'IMPACTS',
-                            reason: 'continual-learning resolved keyring shortcut'
-                        }
-                    ]
-                });
-                cypherOpsCount += 2;
-                if (res.ok) {
-                    lastBookmark = res.data.lastBookmark || lastBookmark;
-                    lastReadEpoch = res.data.lastReadEpoch ?? lastReadEpoch;
-                }
-            }
+            await recordLearnedEntity(
+                continualTasks[2],
+                'skill:webhook-hmac-key-rotation',
+                'entities/tenants',
+                'continual-learning resolved keyring shortcut'
+            );
         } else {
-            learnedThisEpoch.push('Steady-state converged: 4/4 tasks resolved in 1 single-pass HydraDB subgraph traversal.');
+            learnedThisEpoch.push(
+                singleTurnReadyCount === continualTasks.length
+                    ? `Steady-state converged: ${singleTurnReadyCount}/${continualTasks.length} tasks resolved in 1 single-pass subgraph traversal.`
+                    : `Epoch 4 incomplete convergence: ${singleTurnReadyCount}/${continualTasks.length} tasks single-turn ready.`
+            );
         }
 
         const toolRecallPct = Number(((recallSum / continualTasks.length) * 100).toFixed(1));
@@ -1024,6 +1069,9 @@ export async function runAgentContextContinualEval({
         const singleTurnAccuracyPct = Number(
             ((singleTurnReadyCount / continualTasks.length) * 100).toFixed(1)
         );
+        const deprecatedToolPoisonPct = Number(
+            ((poisonCount / continualTasks.length) * 100).toFixed(1)
+        );
         const meanRoundTrips = Number((roundTripsSum / continualTasks.length).toFixed(2));
         const meanPromptTokens = Math.round(tokensSum / continualTasks.length);
 
@@ -1033,13 +1081,15 @@ export async function runAgentContextContinualEval({
                 epoch === 1
                     ? 'Epoch 1 (Cold Graph)'
                     : epoch === 4
-                      ? 'Epoch 4 (Converged Graph)'
+                      ? singleTurnReadyCount === continualTasks.length && toolRecallPct === 100 && poisonCount === 0
+                          ? 'Epoch 4 (Converged Graph)'
+                          : 'Epoch 4 (Partial Convergence)'
                       : `Epoch ${epoch} (+Resolved Entities)`,
             toolRecallPct,
             toolPrecisionPct,
             toolF1Pct,
             singleTurnAccuracyPct,
-            deprecatedToolPoisonPct: 0.0,
+            deprecatedToolPoisonPct,
             meanRoundTrips,
             meanPromptTokens,
             tokenSavingsVsPreloadPct: Number(
@@ -1098,6 +1148,7 @@ export async function runHydraLoadBenchmark({
     }
 
     const ns = hydraClient.namespace || 'default';
+    const runId = `lb_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
     const seedIds = [
         surrogateVertexId(ns, 'skill:partner-dispute-refund'),
         surrogateVertexId(ns, 'skill:redis-failover-recovery'),
@@ -1121,10 +1172,10 @@ export async function runHydraLoadBenchmark({
             const isWrite = idx % 8 === 0;
             let res;
             if (isWrite) {
-                const probeId = 900000 + idx;
+                const probeId = surrogateVertexId(ns, `load_probe:${runId}:${idx}`);
                 res = await hydraClient.queryCypher(
-                    'MERGE (root:WorkspaceRoot {id: 1000, namespace: $ns})-[:PROBES]->(e:LoadProbe {id: $id, idx: $idx, active: true})',
-                    { ns, id: probeId, idx }
+                    'MERGE (root:WorkspaceRoot {id: 1000, namespace: $ns})-[:PROBES]->(e:LoadProbe {id: $id, namespace: $ns, runId: $runId, idx: $idx, active: true})',
+                    { ns, id: probeId, runId, idx }
                 );
             } else {
                 const sid = seedIds[idx % seedIds.length];
@@ -1144,10 +1195,19 @@ export async function runHydraLoadBenchmark({
         }
     }
 
-    await Promise.all(Array.from({ length: boundedConcurrency }, () => worker()));
-    const wallMs = Number((performance.now() - wallStart).toFixed(2));
-    if (typeof hydraClient.queryCypher === 'function') {
-        await hydraClient.queryCypher('MATCH (p:LoadProbe) DETACH DELETE p').catch(() => {});
+    let wallMs = 0;
+    try {
+        await Promise.all(Array.from({ length: boundedConcurrency }, () => worker()));
+        wallMs = Number((performance.now() - wallStart).toFixed(2));
+    } finally {
+        if (typeof hydraClient.queryCypher === 'function') {
+            await hydraClient
+                .queryCypher(
+                    'MATCH (p:LoadProbe {namespace: $ns, runId: $runId}) DETACH DELETE p',
+                    { ns, runId }
+                )
+                .catch(() => {});
+        }
     }
     latencies.sort((a, b) => a - b);
 

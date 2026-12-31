@@ -71,6 +71,10 @@ export const HYDRASCOPE_MCP_TOOLS = Object.freeze([
                     type: 'string',
                     description: 'Optional ISO date (YYYY-MM-DD) for point-in-time historical graph replay.'
                 },
+                knownAt: {
+                    type: 'string',
+                    description: 'Optional ISO date or timestamp for bi-temporal SelfGraph belief replay.'
+                },
                 tokenBudget: {
                     type: 'integer',
                     default: 900,
@@ -285,20 +289,80 @@ export function createHydraScopeMcp({ runtime, connect = false } = {}) {
                     const query = String(args.query || '').trim();
                     if (!query) return errorMcpResult(name, 'INVALID_ARGUMENTS', 'query is required.');
                     const asOf = args.asOf ? String(args.asOf).trim() : null;
-                    const maxHops = Number(args.maxHops) || 3;
-                    const useSelfGraph = String(args.engine || '').trim().toLowerCase() === 'selfgraph';
+                    const knownAt = args.knownAt ? String(args.knownAt).trim() : null;
+                    const rawMaxHops = Number(args.maxHops);
+                    const maxHops = Number.isFinite(rawMaxHops)
+                        ? Math.min(4, Math.max(1, Math.trunc(rawMaxHops)))
+                        : 3;
+                    const rawBudget = Number(args.tokenBudget);
+                    const tokenBudget = Number.isFinite(rawBudget)
+                        ? Math.min(16000, Math.max(120, Math.trunc(rawBudget)))
+                        : 900;
+                    const engine = String(args.engine || '').trim().toLowerCase() === 'selfgraph' ? 'selfgraph' : 'hydradb';
+                    const useSelfGraph = engine === 'selfgraph';
+                    const wantsOntology =
+                        Boolean(args.includeBrickOntology) ||
+                        Boolean(args.targetStack) ||
+                        Boolean(args.targetChannel) ||
+                        (Array.isArray(args.requiredPorts) && args.requiredPorts.length > 0);
+                    const targetStack = args.targetStack ? String(args.targetStack).trim() : null;
+                    const targetChannel = args.targetChannel ? String(args.targetChannel).trim() : null;
+                    const requiredPorts = Array.isArray(args.requiredPorts) ? args.requiredPorts : [];
+
+                    if (wantsOntology && typeof runtime.traverseWithOntology === 'function') {
+                        const combined = await runtime.traverseWithOntology({
+                            query,
+                            asOf,
+                            knownAt,
+                            tokenBudget,
+                            maxHops,
+                            engine,
+                            targetStack,
+                            targetChannel,
+                            requiredPorts
+                        });
+                        const res = combined?.traversal;
+                        if (!res?.ok) {
+                            return errorMcpResult(
+                                name,
+                                res?.error?.code || 'TRAVERSE_FAILED',
+                                res?.error?.message || 'Traversal failed'
+                            );
+                        }
+                        const ontRes = combined?.ontology;
+                        if (ontRes?.ok) {
+                            return okMcpResult(name, `${res.summary} | ${ontRes.summary}`, {
+                                ...res.data,
+                                brickOntology: ontRes.data
+                            });
+                        }
+                        const ontErr = ontRes?.error || {
+                            code: 'ONTOLOGY_QUERY_FAILED',
+                            message: 'Brick ontology query failed.'
+                        };
+                        return okMcpResult(
+                            name,
+                            `${res.summary} | Warning: brick ontology query failed (${ontErr.code}: ${ontErr.message})`,
+                            {
+                                ...res.data,
+                                brickOntologyError: ontErr
+                            }
+                        );
+                    }
+
                     const res =
                         useSelfGraph && typeof runtime.selfGraphRetrieve === 'function'
                             ? await runtime.selfGraphRetrieve({
                                   query,
                                   asOf,
-                                  budgetTokens: Number(args.tokenBudget) || 900,
+                                  knownAt,
+                                  budgetTokens: tokenBudget,
                                   depth: maxHops
                               })
                             : await runtime.traverse({
                                   query,
                                   asOf,
-                                  tokenBudget: Number(args.tokenBudget) || 900,
+                                  tokenBudget,
                                   maxHops
                               });
                     if (!res.ok) {
@@ -309,17 +373,12 @@ export function createHydraScopeMcp({ runtime, connect = false } = {}) {
                         );
                     }
 
-                    const wantsOntology =
-                        Boolean(args.includeBrickOntology) ||
-                        Boolean(args.targetStack) ||
-                        Boolean(args.targetChannel) ||
-                        (Array.isArray(args.requiredPorts) && args.requiredPorts.length > 0);
                     if (wantsOntology && typeof runtime.queryBrickOntology === 'function') {
                         const ontRes = await runtime.queryBrickOntology({
                             query,
-                            targetStack: args.targetStack ? String(args.targetStack).trim() : null,
-                            targetChannel: args.targetChannel ? String(args.targetChannel).trim() : null,
-                            requiredPorts: Array.isArray(args.requiredPorts) ? args.requiredPorts : [],
+                            targetStack,
+                            targetChannel,
+                            requiredPorts,
                             asOf,
                             maxHops: Math.min(2, maxHops)
                         });
@@ -329,6 +388,18 @@ export function createHydraScopeMcp({ runtime, connect = false } = {}) {
                                 brickOntology: ontRes.data
                             });
                         }
+                        const ontErr = ontRes.error || {
+                            code: 'ONTOLOGY_QUERY_FAILED',
+                            message: 'Brick ontology query failed.'
+                        };
+                        return okMcpResult(
+                            name,
+                            `${res.summary} | Warning: brick ontology query failed (${ontErr.code}: ${ontErr.message})`,
+                            {
+                                ...res.data,
+                                brickOntologyError: ontErr
+                            }
+                        );
                     }
 
                     return okMcpResult(name, res.summary, res.data);

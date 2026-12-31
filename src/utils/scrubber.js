@@ -21,14 +21,18 @@ const INTERNAL_HOST_PORT_RE = new RegExp(
     'gi'
 );
 const IPV6_ULA_BARE_RE =
-    /(?<![A-Za-z0-9])(?:f[cd][0-9a-f]{2}|fe80):(?:[0-9a-f]{0,4}:){2,6}[0-9a-f]{1,4}(?![A-Za-z0-9])/gi;
+    /(?<![A-Za-z0-9:])(?:::1|(?:f[cd][0-9a-f]{2}|fe80):(?:(?:[0-9a-f]{1,4}:){1,5}:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,4}|(?:[0-9a-f]{1,4}:){1,6}:|:(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,5})?|(?:[0-9a-f]{1,4}:){1,6}[0-9a-f]{1,4}))(?![A-Za-z0-9]|:[0-9a-fA-F:])/gi;
 
-const BEARER_OR_BASIC_SECRET_RE = /(?<![A-Za-z0-9])(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+const BEARER_OR_BASIC_SECRET_RE = /(?<![A-Za-z0-9])(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}/gi;
 const PREFIXED_TOKEN_RE =
     /(?<![A-Za-z0-9])(?:hdb_[A-Za-z0-9_-]{4,}|sk_[A-Za-z0-9_-]{4,}|sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{12,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[A-Za-z0-9-]{8,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})(?![A-Za-z0-9])/g;
-const URL_CREDENTIALS_RE = /(?<![A-Za-z0-9])(https?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi;
-const LOCAL_USER_PATH_RE =
-    /(?<![A-Za-z0-9_.:/-])\/(?:(?:home|Users)\/[A-Za-z0-9._-]+|root(?=\/|[\s"'<>:;,)\]]|$))(?:\/[^\s"'<>:;,)\]]*)?/g;
+const URL_CREDENTIALS_RE = /(?<![A-Za-z0-9])([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]*):([^/\s@]+)@/gi;
+const LOCAL_USER_PATH_BODY =
+    '(?:(?:home|Users)\\/[A-Za-z0-9._-]+|root(?=\\/|[\\s"\'<>:;,\\)\\]]|$))(?:\\/[^\\s"\'<>:;,\\)\\]]*)?';
+const LOCAL_USER_PATH_RE = new RegExp(
+    `(?:file:\\/\\/(?=\\/${LOCAL_USER_PATH_BODY})|(?<![A-Za-z0-9_.:/-]))\\/${LOCAL_USER_PATH_BODY}`,
+    'g'
+);
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 
 /**
@@ -40,7 +44,7 @@ const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
  */
 export function scrubSensitiveText(raw) {
     const text = String(raw ?? '');
-    if (text.length < 5) return text;
+    if (text.length < 3) return text;
     return text
         .replace(BEARER_OR_BASIC_SECRET_RE, '$1 [REDACTED_TOKEN]')
         .replace(PREFIXED_TOKEN_RE, '[REDACTED_SECRET]')
@@ -60,12 +64,12 @@ export function scrubSensitiveText(raw) {
  * @returns {unknown}
  */
 export function scrubSensitiveStrings(value) {
-    const seen = new WeakSet();
+    const ancestors = new WeakSet();
     /** @type {Map<string, string>} */
     const stringMemo = new Map();
 
     const scrubMemoized = (str) => {
-        if (str.length < 5) return str;
+        if (str.length < 3) return str;
         if (str.length <= 512) {
             const cached = stringMemo.get(str);
             if (cached !== undefined) return cached;
@@ -85,32 +89,44 @@ export function scrubSensitiveStrings(value) {
         if (current === null || current === undefined || typeof current !== 'object') {
             return current;
         }
-        if (seen.has(current)) {
+        if (ancestors.has(current)) {
             return '[Circular]';
         }
-        seen.add(current);
-
-        if (Array.isArray(current)) {
-            return current.map((item) => visit(item));
-        }
-        if (current instanceof Error) {
-            return {
-                name: scrubMemoized(String(current.name || 'Error')),
-                message: scrubMemoized(String(current.message || ''))
-            };
-        }
-
-        const out = {};
-        for (const [key, val] of Object.entries(current)) {
-            if (FORBIDDEN_OBJECT_KEYS.has(key)) continue;
-            const safeKey = scrubMemoized(key);
-            if (SENSITIVE_FIELD_NAME_RE.test(key) && typeof val === 'string' && val.trim().length > 0) {
-                out[safeKey] = '[REDACTED_SECRET]';
-            } else {
-                out[safeKey] = visit(val);
+        ancestors.add(current);
+        try {
+            if (Array.isArray(current)) {
+                return current.map((item) => visit(item));
             }
+            if (current instanceof Error) {
+                return {
+                    name: scrubMemoized(String(current.name || 'Error')),
+                    message: scrubMemoized(String(current.message || ''))
+                };
+            }
+
+            const out = {};
+            for (const [key, val] of Object.entries(current)) {
+                if (FORBIDDEN_OBJECT_KEYS.has(key)) continue;
+                const safeKey = scrubMemoized(key);
+                const isSensitiveKey = SENSITIVE_FIELD_NAME_RE.test(key);
+                const hasSensitiveString =
+                    isSensitiveKey && typeof val === 'string' && val.trim().length > 0;
+                const hasSensitiveContainer =
+                    isSensitiveKey &&
+                    val !== null &&
+                    typeof val === 'object' &&
+                    !(val instanceof Error) &&
+                    (Array.isArray(val) ? val.length > 0 : Object.keys(val).length > 0);
+                if (hasSensitiveString || hasSensitiveContainer) {
+                    out[safeKey] = '[REDACTED_SECRET]';
+                } else {
+                    out[safeKey] = visit(val);
+                }
+            }
+            return out;
+        } finally {
+            ancestors.delete(current);
         }
-        return out;
     };
 
     return visit(value);

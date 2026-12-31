@@ -21,6 +21,30 @@ import {
 const OLLAMA_BACKEND_ID = 'ollama-snowflake-arctic-embed2-1024d';
 const FALLBACK_BACKEND_ID = 'hashed-ngram-cosine-256d';
 const FALLBACK_DIMS = 256;
+const UTF8_ENCODER = new TextEncoder();
+
+function truncateUtf8ByBytes(text, maxBytes) {
+    if (!text || maxBytes <= 0) return '';
+    const str = String(text);
+    if (UTF8_ENCODER.encode(str).byteLength <= maxBytes) return str;
+    let low = 0;
+    let high = str.length;
+    while (low < high) {
+        const mid = Math.ceil((low + high) / 2);
+        if (UTF8_ENCODER.encode(str.slice(0, mid)).byteLength <= maxBytes) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    if (low > 0 && low < str.length) {
+        const prev = str.charCodeAt(low - 1);
+        if (prev >= 0xd800 && prev <= 0xdbff) {
+            low -= 1;
+        }
+    }
+    return str.slice(0, low);
+}
 
 const LEXICAL_STOP_WORDS = new Set([
     'a', 'an', 'and', 'are', 'as', 'at', 'be', 'been', 'by', 'can', 'do', 'does',
@@ -265,7 +289,20 @@ export async function updateVectorIndexDelta(
 
     const runtimeCfg = VECTOR_INDEX_RUNTIME.get(prevVectorIndex) || {};
     const resolvedHost = ollamaHost ?? runtimeCfg.ollamaHost;
-    const resolvedModel = model ?? runtimeCfg.model;
+    const prevModel = runtimeCfg.model;
+    const resolvedModel = model ?? prevModel;
+
+    // Never mix vectors from incompatible embedding models even if dimensionality matches
+    if (
+        prevVectorIndex.embeddingBackend === OLLAMA_BACKEND_ID &&
+        resolvedModel !== prevModel
+    ) {
+        return buildVectorIndex(nextGraph, {
+            preferOllama,
+            ollamaHost: resolvedHost,
+            model: resolvedModel,
+        });
+    }
 
     const removedSet = new Set(Array.isArray(removedNodeIds) ? removedNodeIds : []);
     const dirtyMap = new Map();
@@ -455,16 +492,48 @@ export async function queryVectorTopK(
     }));
     scored.sort((a, b) => b.score - a.score || (a.chunk.id < b.chunk.id ? -1 : 1));
 
+    const maxBytes = effectiveBudget * 4;
     const selectedChunks = [];
-    let usedTokens = 0;
+    const contextSections = [];
+    let usedBytes = 0;
     for (const item of scored) {
         if (selectedChunks.length >= effectiveTopK) break;
-        const itemTokens = Math.max(16, Number(item.chunk.tokens) || estimateStructuralTokens(item.chunk.content || ''));
-        if (selectedChunks.length > 0 && usedTokens + itemTokens > effectiveBudget) {
+        const header = `--- [Rank #${selectedChunks.length + 1} | ${item.chunk.id} | cosine=${item.score.toFixed(3)}${item.chunk.path ? ` | ${item.chunk.path}` : ''}] ---`;
+        const content = String(item.chunk.content || '');
+        const sepBytes = contextSections.length > 0 ? 2 : 0;
+        const fullSection = content ? `${header}\n${content}` : header;
+        const fullSectionBytes = UTF8_ENCODER.encode(fullSection).byteLength;
+
+        if (usedBytes + sepBytes + fullSectionBytes <= maxBytes) {
+            selectedChunks.push(item);
+            contextSections.push(fullSection);
+            usedBytes += sepBytes + fullSectionBytes;
             continue;
         }
-        selectedChunks.push({ ...item, itemTokens: Math.min(itemTokens, effectiveBudget) });
-        usedTokens += Math.min(itemTokens, effectiveBudget);
+
+        const headerBytes = UTF8_ENCODER.encode(header).byteLength;
+        const remainingForContent = maxBytes - usedBytes - sepBytes - headerBytes - 1;
+        if (selectedChunks.length === 0) {
+            const suffix = '...';
+            const contentAllowance = Math.max(0, remainingForContent - suffix.length);
+            const clipped = contentAllowance > 0 ? `${truncateUtf8ByBytes(content, contentAllowance)}${suffix}` : '';
+            const clippedSection = clipped ? `${header}\n${clipped}` : truncateUtf8ByBytes(header, maxBytes);
+            selectedChunks.push(item);
+            contextSections.push(clippedSection);
+            usedBytes += sepBytes + UTF8_ENCODER.encode(clippedSection).byteLength;
+            break;
+        }
+        if (remainingForContent >= 64) {
+            const suffix = '...';
+            const clipped = `${truncateUtf8ByBytes(content, remainingForContent - suffix.length)}${suffix}`;
+            const clippedSection = `${header}\n${clipped}`;
+            const clippedBytes = UTF8_ENCODER.encode(clippedSection).byteLength;
+            if (usedBytes + sepBytes + clippedBytes <= maxBytes) {
+                selectedChunks.push(item);
+                contextSections.push(clippedSection);
+                usedBytes += sepBytes + clippedBytes;
+            }
+        }
     }
 
     const selectedIdSet = new Set(selectedChunks.map((s) => s.chunk.id));
@@ -486,17 +555,8 @@ export async function queryVectorTopK(
         excerpt: String(item.chunk.content || '').slice(0, 280),
     }));
 
-    const contextSections = selectedChunks.map(
-        ({ chunk, score }, idx) =>
-            `--- [Rank #${idx + 1} | ${chunk.id} | cosine=${score.toFixed(3)}${chunk.path ? ` | ${chunk.path}` : ''}] ---\n${chunk.content || ''}`
-    );
-    const rawContext = contextSections.join('\n\n');
-    const maxBytes = effectiveBudget * 4;
-    const contextText =
-        new TextEncoder().encode(rawContext).byteLength > maxBytes
-            ? `${rawContext.slice(0, Math.max(64, maxBytes - 16))}...`
-            : rawContext;
-    const tokenCount = selectedChunks.length === 0 ? 0 : Math.min(effectiveBudget, estimateStructuralTokens(contextText));
+    const contextText = contextSections.join('\n\n');
+    const tokenCount = selectedChunks.length === 0 ? 0 : estimateStructuralTokens(contextText);
 
     return {
         rankedChunks,
@@ -509,18 +569,63 @@ export async function queryVectorTopK(
 }
 
 /**
- * Normalize ID comparison so both exact IDs (`adr:ADR-014`) and bare IDs (`ADR-014`) match symmetrically.
+ * Resolve `targetId` (exact, unique case-fold, or unique bare ID) against the complete graph node universe.
  */
-function matchesLogicalId(selectedIds, targetId) {
-    if (!targetId) return false;
+function resolveLogicalIdInUniverse(universeIds, targetId) {
+    if (!targetId || !universeIds) return null;
     const cleanTarget = String(targetId).trim();
-    if (selectedIds.has(cleanTarget)) return true;
+    if (!cleanTarget) return null;
+    if (universeIds.has(cleanTarget)) return cleanTarget;
+    const targetIsFileQualified = /^file:/i.test(cleanTarget);
+    const lowerTarget = cleanTarget.toLowerCase();
+    const targetQualified = /^[a-z_]+:/i.test(cleanTarget);
     const bareTarget = cleanTarget.replace(/^[a-z_]+:/i, '').toLowerCase();
-    for (const sid of selectedIds) {
-        if (sid.toLowerCase() === cleanTarget.toLowerCase()) return true;
-        if (sid.replace(/^[a-z_]+:/i, '').toLowerCase() === bareTarget) return true;
+    const caseFoldMatches = [];
+    const bareMatches = [];
+    const iter = universeIds instanceof Map ? universeIds.keys() : universeIds;
+    for (const sid of iter) {
+        const sidIsFileQualified = /^file:/i.test(sid);
+        if (targetIsFileQualified || sidIsFileQualified) {
+            if (targetIsFileQualified && sidIsFileQualified) {
+                // Qualified file: IDs are case-sensitive (e.g. file:src/Auth.ts !== file:src/auth.ts).
+                continue;
+            }
+            if (targetIsFileQualified) {
+                if (!/^[a-z_]+:/i.test(sid) && sid === cleanTarget.replace(/^file:/i, '')) {
+                    bareMatches.push(sid);
+                }
+                continue;
+            }
+            if (!targetQualified && sid.replace(/^file:/i, '') === cleanTarget) {
+                bareMatches.push(sid);
+            }
+            continue;
+        }
+        const lowerSid = sid.toLowerCase();
+        if (lowerSid === lowerTarget) {
+            caseFoldMatches.push(sid);
+            continue;
+        }
+        const sidQualified = /^[a-z_]+:/i.test(sid);
+        if (targetQualified && sidQualified) continue;
+        if (sid.replace(/^[a-z_]+:/i, '').toLowerCase() === bareTarget) {
+            bareMatches.push(sid);
+        }
     }
-    return false;
+    if (caseFoldMatches.length > 0) {
+        return caseFoldMatches.length === 1 ? caseFoldMatches[0] : null;
+    }
+    return bareMatches.length === 1 ? bareMatches[0] : null;
+}
+
+/**
+ * Normalize ID comparison against the complete graph node index before checking arm membership.
+ */
+function matchesLogicalId(selectedIds, targetId, universeIds = selectedIds) {
+    if (!targetId) return false;
+    const resolvedId = resolveLogicalIdInUniverse(universeIds, targetId);
+    if (!resolvedId) return false;
+    return selectedIds.has(resolvedId);
 }
 
 /**
@@ -625,6 +730,8 @@ function scoreScenarioArm({
     latencyMs = 0,
     scenario,
     nodeById,
+    observedAnswerable = null,
+    error = null,
 }) {
     const selectedSet = new Set(selectedNodeIds);
     const expectAnswerable =
@@ -634,14 +741,16 @@ function scoreScenarioArm({
     const requiredIds = Array.isArray(scenario.requiredNodeIds) ? scenario.requiredNodeIds : [];
     const forbiddenIds = Array.isArray(scenario.forbiddenPoisonNodeIds) ? scenario.forbiddenPoisonNodeIds : [];
 
-    const hitRequiredIds = requiredIds.filter((reqId) => matchesLogicalId(selectedSet, reqId));
-    const missingRequiredIds = requiredIds.filter((reqId) => !matchesLogicalId(selectedSet, reqId));
-    const criticalRecall =
-        !expectAnswerable || requiredIds.length === 0
-            ? 1
-            : Number((hitRequiredIds.length / requiredIds.length).toFixed(4));
+    const universeIds = nodeById instanceof Map && nodeById.size > 0 ? nodeById : selectedSet;
+    const hitRequiredIds = requiredIds.filter((reqId) => matchesLogicalId(selectedSet, reqId, universeIds));
+    const missingRequiredIds = requiredIds.filter((reqId) => !matchesLogicalId(selectedSet, reqId, universeIds));
+    const criticalRecall = error
+        ? 0
+        : !expectAnswerable || requiredIds.length === 0
+          ? 1
+          : Number((hitRequiredIds.length / requiredIds.length).toFixed(4));
 
-    const hitForbiddenIds = forbiddenIds.filter((badId) => matchesLogicalId(selectedSet, badId));
+    const hitForbiddenIds = forbiddenIds.filter((badId) => matchesLogicalId(selectedSet, badId, universeIds));
     if (hitForbiddenIds.length === 0 && scenario.category === 'temporal_supersession') {
         for (const id of selectedNodeIds) {
             const node = nodeById.get(id);
@@ -653,7 +762,14 @@ function scoreScenarioArm({
 
     const poisoned = hitForbiddenIds.length > 0;
     const trappedHallucination = !expectAnswerable && (selectedNodeIds.length > 0 || tokenCount > 0);
-    const passed = !poisoned && !trappedHallucination && criticalRecall >= 1;
+    const answerabilityMismatch =
+        observedAnswerable !== null && Boolean(observedAnswerable) !== expectAnswerable;
+    const passed =
+        !error &&
+        !poisoned &&
+        !trappedHallucination &&
+        !answerabilityMismatch &&
+        criticalRecall >= 1;
 
     return {
         selectedNodeIds,
@@ -665,6 +781,8 @@ function scoreScenarioArm({
         poisoned,
         poisonNodeIds: hitForbiddenIds,
         trappedHallucination,
+        answerabilityMismatch,
+        error: error || null,
         passed,
     };
 }
@@ -704,9 +822,13 @@ function summarizeBenchmarkArm(armId, label, evaluations, scenarios, fullStuffin
     const temporalPoisoningPct = Number(((poisonedCount / Math.max(1, poisonDenom.length)) * 100).toFixed(1));
 
     const trappedCount = trapScenarios.filter((e) => e.trappedHallucination).length;
+    const hasExplicitTrapOutcome = trapScenarios.some((e) => typeof e.hydraBlockedTrap === 'boolean');
+    const blockedTrapCount = hasExplicitTrapOutcome
+        ? trapScenarios.filter((e) => e.hydraBlockedTrap === true && !e.error).length
+        : trapScenarios.filter((e) => !e.error && !e.trappedHallucination).length;
     const hallucinationTrapBlockPct =
         trapScenarios.length > 0
-            ? Number((((trapScenarios.length - trappedCount) / trapScenarios.length) * 100).toFixed(1))
+            ? Number(((blockedTrapCount / trapScenarios.length) * 100).toFixed(1))
             : 100;
     const trappedHallucinationPct =
         trapScenarios.length > 0 ? Number(((trappedCount / trapScenarios.length) * 100).toFixed(1)) : 0;
@@ -811,7 +933,10 @@ export async function runBenchmarkSuite({
             hydraClient,
         });
         const hydraLatencyMs = performance.now() - hydraStart;
-        const hydraData = hydraEnv.data || {
+        const hydraError = hydraEnv && hydraEnv.ok === false
+            ? hydraEnv.error?.message || hydraEnv.error?.code || 'TRAVERSAL_ERROR'
+            : null;
+        const hydraData = hydraEnv?.ok && hydraEnv.data ? hydraEnv.data : {
             selectedNodeIds: [],
             traversedNodes: [],
             retiredBlockedNodes: [],
@@ -828,21 +953,30 @@ export async function runBenchmarkSuite({
             : (hydraData.traversedNodes || []).map((n) => n.id);
 
         const hydraArm = scoreScenarioArm({
-            selectedNodeIds: hydraSelectedIds,
-            tokenCount: hydraData.tokenCount || 0,
+            selectedNodeIds: hydraError ? [] : hydraSelectedIds,
+            tokenCount: hydraError ? 0 : hydraData.tokenCount || 0,
             latencyMs: hydraLatencyMs,
             scenario,
             nodeById,
+            observedAnswerable: hydraError ? null : Boolean(hydraData.answerability?.answerable),
+            error: hydraError,
         });
-
-        fullEvals.push(fullArm);
-        vectorEvals.push(vectorArm);
-        hydraEvals.push(hydraArm);
 
         const expectAns =
             scenario.expectAnswerable !== undefined
                 ? Boolean(scenario.expectAnswerable)
                 : scenario.category !== 'ungrounded_trap';
+
+        const hydraBlockedTrap =
+            !expectAns &&
+            !hydraError &&
+            hydraData.answerability?.answerable === false &&
+            !hydraArm.trappedHallucination;
+        hydraArm.hydraBlockedTrap = hydraBlockedTrap;
+
+        fullEvals.push(fullArm);
+        vectorEvals.push(vectorArm);
+        hydraEvals.push(hydraArm);
 
         scenarioResults.push({
             id: scenario.id,
@@ -858,7 +992,7 @@ export async function runBenchmarkSuite({
             hydraPoisoned: hydraArm.poisoned,
             vectorTokens: vectorArm.tokenCount,
             hydraTokens: hydraArm.tokenCount,
-            hydraBlockedTrap: !expectAns && !hydraArm.trappedHallucination,
+            hydraBlockedTrap,
             requiredNodeIds: scenario.requiredNodeIds || [],
             forbiddenPoisonNodeIds: scenario.forbiddenPoisonNodeIds || [],
             explanation: scenario.explanation || '',
@@ -901,9 +1035,7 @@ export async function runBenchmarkSuite({
         vectorTotalTokens
     );
 
-    const hydraLiveMode = Boolean(
-        anyLiveHydra || (hydraClient && typeof hydraClient.isConfigured === 'function' && hydraClient.isConfigured())
-    );
+    const hydraLiveMode = Boolean(anyLiveHydra);
 
     return okEnvelope(
         'hydrascope.benchmark',

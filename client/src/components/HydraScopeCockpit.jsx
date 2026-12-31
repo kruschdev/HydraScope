@@ -47,10 +47,10 @@ function formatPct(value, digits = 1) {
   const num = Number(value);
   return Number.isFinite(num) ? `${num.toFixed(digits)}%` : '0%';
 }
-
 export function HydraScopeCockpit() {
   const [activeTab, setActiveTab] = useState('compare');
   const [workspaceState, setWorkspaceState] = useState(null);
+  const [workspaceStateStale, setWorkspaceStateStale] = useState(false);
   const [globalError, setGlobalError] = useState('');
 
   // Compare tab state
@@ -88,13 +88,39 @@ export function HydraScopeCockpit() {
   const [ingestLoading, setIngestLoading] = useState(false);
 
   const arenaAbortRef = useRef(null);
+  const arenaReqIdRef = useRef(0);
+  const latestCompareParamsRef = useRef({
+    query: '',
+    asOf: '',
+    budget: 900,
+    k: 5,
+    scenarioId: ''
+  });
   const benchAbortRef = useRef(null);
+  const benchReqIdRef = useRef(0);
   const continualAbortRef = useRef(null);
+  const continualReqIdRef = useRef(0);
   const loadTestAbortRef = useRef(null);
-  const studioAbortRef = useRef(null);
+  const supersedeAbortRef = useRef(null);
+  const supersedeReqIdRef = useRef(0);
+  const ingestAbortRef = useRef(null);
+  const ingestReqIdRef = useRef(0);
+  const ingestInFlightRef = useRef(false);
+  const workspaceGenRef = useRef(0);
+  const hasWorkspaceStateRef = useRef(false);
+  const workspaceStateStaleRef = useRef(false);
+  const draftRevRef = useRef(0);
+  const asOfDraftRevRef = useRef(0);
+  const asOfInputRef = useRef('');
+  const latestDraftRef = useRef({ query: '', asOf: '' });
   const userEditedQueryRef = useRef(false);
   const tabButtonRefs = useRef({});
   const initializedRef = useRef(false);
+
+  useEffect(() => {
+    latestDraftRef.current = { query: queryInput, asOf: asOfInput };
+    asOfInputRef.current = asOfInput;
+  }, [queryInput, asOfInput]);
 
   const nodeLookup = useMemo(() => {
     const map = new Map();
@@ -108,16 +134,26 @@ export function HydraScopeCockpit() {
   }, [workspaceState]);
 
   const activeDecisions = useMemo(
-    () => (workspaceState?.decisions || []).filter((d) => d.isCurrent !== false),
-    [workspaceState]
+    () =>
+      workspaceStateStale
+        ? []
+        : (workspaceState?.decisions || []).filter((d) => d.isCurrent !== false),
+    [workspaceState, workspaceStateStale]
   );
 
-  const syncDefaultSupersedeTarget = useCallback((stateData) => {
+  const syncDefaultSupersedeTarget = useCallback((stateData, { resetDraft = false } = {}) => {
     const decisions = Array.isArray(stateData?.decisions) ? stateData.decisions : [];
     const edges = Array.isArray(stateData?.edges) ? stateData.edges : [];
     const currentOnly = decisions.filter((d) => d.isCurrent !== false);
     if (currentOnly.length === 0) {
-      setSupersedeForm((prev) => ({ ...prev, oldId: '' }));
+      setSupersedeForm({
+        oldId: '',
+        newId: '',
+        title: '',
+        governsInput: '',
+        effectiveAt: '2026-11-15',
+        content: ''
+      });
       return;
     }
 
@@ -130,38 +166,62 @@ export function HydraScopeCockpit() {
       .map((e) => e.to);
     const prefix = preferred.id.includes(':') ? preferred.id.split(':')[0] : 'adr';
     const nextAdrId = computeNextAdrId(stateData?.nodes || decisions, prefix);
+    const nextBareCode = nextAdrId.replace(/^[a-z_]+:/i, '');
+    const isFintechDefault = String(preferred.id).includes('ADR-014');
 
     setSupersedeForm((prev) => ({
       ...prev,
       oldId: preferred.id,
       newId: nextAdrId,
-      governsInput: governed.length > 0 ? governed.join(', ') : prev.governsInput
+      governsInput: governed.join(', '),
+      ...(resetDraft
+        ? isFintechDefault
+          ? {
+              title: `${nextBareCode}: Dual Ed25519 + HMAC Webhook Verification`,
+              content:
+                'All inbound Stripe webhooks must verify both constant-time HMAC-SHA256 and detached Ed25519 signature headers within a 180-second replay window. Single-primitive HMAC-only verification in ADR-014 is retired.'
+            }
+          : {
+              title: `${nextBareCode}: Update ${preferred.title || preferred.id}`,
+              content: ''
+            }
+        : {})
     }));
   }, []);
 
   const runArenaComparison = useCallback(
-    async ({ query, asOf, budget, k, scenarioId, externalSignal }) => {
+    async ({ query, asOf, budget, k, scenarioId, externalSignal, preserveError = false }) => {
+      if (externalSignal?.aborted) return;
       const trimmed = String(query || '').trim();
       if (!trimmed) return;
 
       const cleanAsOf = asOf && String(asOf).trim() ? String(asOf).trim() : null;
       if (cleanAsOf && !isValidIsoDate(cleanAsOf)) {
-        setGlobalError(`Invalid date "${cleanAsOf}". Use YYYY-MM-DD format.`);
+        if (!preserveError) {
+          setGlobalError(`Invalid date "${cleanAsOf}". Use YYYY-MM-DD format.`);
+        }
         return;
       }
 
       arenaAbortRef.current?.abort();
+      const reqId = ++arenaReqIdRef.current;
       const controller = new AbortController();
       arenaAbortRef.current = controller;
+      latestCompareParamsRef.current = {
+        query: trimmed,
+        asOf: cleanAsOf || '',
+        budget: Number(budget) || 900,
+        k: Number(k) || 5,
+        scenarioId: scenarioId !== undefined ? scenarioId : latestCompareParamsRef.current.scenarioId
+      };
 
       const onExternalAbort = () => controller.abort();
       if (externalSignal) {
-        if (externalSignal.aborted) return;
         externalSignal.addEventListener('abort', onExternalAbort, { once: true });
       }
 
       setArenaLoading(true);
-      setGlobalError('');
+      if (!preserveError) setGlobalError('');
       if (scenarioId !== undefined) setSelectedScenarioId(scenarioId);
 
       try {
@@ -176,34 +236,38 @@ export function HydraScopeCockpit() {
           signal: controller.signal,
           timeoutMs: 25000
         });
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && reqId === arenaReqIdRef.current) {
           setArenaResult(unwrapPayload(raw));
-          setArenaLoading(false);
         }
       } catch (err) {
         if (controller.signal.aborted || err?.name === 'AbortError') return;
-        setGlobalError(err?.message || 'Comparison request failed.');
-        setArenaLoading(false);
+        if (!preserveError && reqId === arenaReqIdRef.current) {
+          setGlobalError(err?.message || 'Comparison request failed.');
+        }
       } finally {
         if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+        if (reqId === arenaReqIdRef.current) {
+          setArenaLoading(false);
+        }
       }
     },
     []
   );
 
-  const runLiveBenchmark = useCallback(async (externalSignal) => {
+  const runLiveBenchmark = useCallback(async (externalSignal, { preserveError = false } = {}) => {
+    if (externalSignal?.aborted) return;
     benchAbortRef.current?.abort();
+    const reqId = ++benchReqIdRef.current;
     const controller = new AbortController();
     benchAbortRef.current = controller;
 
     const onExternalAbort = () => controller.abort();
     if (externalSignal) {
-      if (externalSignal.aborted) return;
       externalSignal.addEventListener('abort', onExternalAbort, { once: true });
     }
 
     setBenchLoading(true);
-    setGlobalError('');
+    if (!preserveError) setGlobalError('');
     try {
       const raw = await fetchApiJson('/api/benchmark/run', {
         method: 'POST',
@@ -211,32 +275,36 @@ export function HydraScopeCockpit() {
         signal: controller.signal,
         timeoutMs: 30000
       });
-      if (!controller.signal.aborted) {
+      if (!controller.signal.aborted && reqId === benchReqIdRef.current) {
         setBenchResult(unwrapPayload(raw));
-        setBenchLoading(false);
       }
     } catch (err) {
       if (controller.signal.aborted || err?.name === 'AbortError') return;
-      setGlobalError(err?.message || 'Benchmark run failed.');
-      setBenchLoading(false);
+      if (!preserveError && reqId === benchReqIdRef.current) {
+        setGlobalError(err?.message || 'Benchmark run failed.');
+      }
     } finally {
       if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+      if (reqId === benchReqIdRef.current) {
+        setBenchLoading(false);
+      }
     }
   }, []);
 
-  const runContinualLoop = useCallback(async (externalSignal) => {
+  const runContinualLoop = useCallback(async (externalSignal, { preserveError = false } = {}) => {
+    if (externalSignal?.aborted) return null;
     continualAbortRef.current?.abort();
+    const reqId = ++continualReqIdRef.current;
     const controller = new AbortController();
     continualAbortRef.current = controller;
 
     const onExternalAbort = () => controller.abort();
     if (externalSignal) {
-      if (externalSignal.aborted) return null;
       externalSignal.addEventListener('abort', onExternalAbort, { once: true });
     }
 
     setContinualLoading(true);
-    setGlobalError('');
+    if (!preserveError) setGlobalError('');
     try {
       const raw = await fetchApiJson('/api/continual/run', {
         method: 'POST',
@@ -244,20 +312,23 @@ export function HydraScopeCockpit() {
         signal: controller.signal,
         timeoutMs: 30000
       });
-      if (!controller.signal.aborted) {
+      if (!controller.signal.aborted && reqId === continualReqIdRef.current) {
         const parsed = unwrapPayload(raw);
         setContinualResult(parsed);
-        setContinualLoading(false);
         return parsed;
       }
       return null;
     } catch (err) {
       if (controller.signal.aborted || err?.name === 'AbortError') return null;
-      setGlobalError(err?.message || 'Continual evaluation failed.');
-      setContinualLoading(false);
+      if (!preserveError && reqId === continualReqIdRef.current) {
+        setGlobalError(err?.message || 'Continual evaluation failed.');
+      }
       return null;
     } finally {
       if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+      if (reqId === continualReqIdRef.current) {
+        setContinualLoading(false);
+      }
     }
   }, []);
 
@@ -296,57 +367,124 @@ export function HydraScopeCockpit() {
     []
   );
 
-  const reloadWorkspaceState = useCallback(async (signal) => {
+  const reloadWorkspaceState = useCallback(async (signal, expectedWorkspaceGen) => {
     const raw = await fetchApiJson('/api/state', { signal, timeoutMs: 20000 });
     const data = unwrapPayload(raw);
-    if (!signal?.aborted) {
+    if (
+      !signal?.aborted &&
+      (expectedWorkspaceGen === undefined || expectedWorkspaceGen === workspaceGenRef.current)
+    ) {
+      hasWorkspaceStateRef.current = Boolean(data);
+      workspaceStateStaleRef.current = false;
+      setWorkspaceStateStale(false);
       setWorkspaceState(data);
     }
     return data;
   }, []);
 
+  const hydrateInitialWorkspace = useCallback(
+    (data, signal, { preserveError = false } = {}) => {
+      syncDefaultSupersedeTarget(data);
+      if (initializedRef.current) return [];
+      initializedRef.current = true;
+      const firstScenario =
+        Array.isArray(data.scenarios) && data.scenarios.length > 0 ? data.scenarios[0] : null;
+      const initQuery =
+        firstScenario?.query ||
+        'Update per-item partner fee rounding in calculatePartnerFee without breaking downstream accounting';
+      const initAsOf = firstScenario?.asOf || '';
+      const initBudget = firstScenario?.tokenBudget || 900;
+
+      const bootstrapTasks = [
+        runContinualLoop(signal, { preserveError }),
+        runLiveBenchmark(signal, { preserveError })
+      ];
+
+      if (!userEditedQueryRef.current) {
+        setSelectedScenarioId(firstScenario?.id || '');
+        setQueryInput(initQuery);
+        setAsOfInput(initAsOf);
+        setTokenBudget(initBudget);
+        bootstrapTasks.unshift(
+          runArenaComparison({
+            query: initQuery,
+            asOf: initAsOf,
+            budget: initBudget,
+            k: 5,
+            scenarioId: firstScenario?.id || '',
+            externalSignal: signal,
+            preserveError
+          })
+        );
+      }
+
+      return bootstrapTasks;
+    },
+    [runArenaComparison, runContinualLoop, runLiveBenchmark, syncDefaultSupersedeTarget]
+  );
+
+  const applyPostIngestWorkspaceState = useCallback(
+    (refreshed, { externalSignal, preserveError = false, k = topK, preRecoveryAsOfRev } = {}) => {
+      initializedRef.current = true;
+
+      syncDefaultSupersedeTarget(refreshed, { resetDraft: true });
+      setArenaResult(null);
+      setBenchResult(null);
+
+      const nextFirstScenario =
+        Array.isArray(refreshed?.scenarios) && refreshed.scenarios.length > 0
+          ? refreshed.scenarios[0]
+          : null;
+      const fallbackNode = refreshed?.nodes?.[0];
+      const nextQuery =
+        nextFirstScenario?.query ||
+        (fallbackNode
+          ? `What downstream modules and callers are impacted if I modify ${fallbackNode.title || fallbackNode.id}?`
+          : '');
+      const preserveEditedAsOf =
+        preRecoveryAsOfRev !== undefined && asOfDraftRevRef.current !== preRecoveryAsOfRev;
+      const nextAsOf = preserveEditedAsOf
+        ? asOfInputRef.current
+        : (nextFirstScenario?.asOf || '');
+      const nextBudget = nextFirstScenario?.tokenBudget || 900;
+
+      setSelectedScenarioId(nextFirstScenario?.id || '');
+      setQueryInput(nextQuery);
+      asOfInputRef.current = nextAsOf;
+      setAsOfInput(nextAsOf);
+      setTokenBudget(nextBudget);
+
+      if (nextQuery) {
+        runArenaComparison({
+          query: nextQuery,
+          asOf: nextAsOf,
+          budget: nextBudget,
+          k,
+          scenarioId: nextFirstScenario?.id || '',
+          externalSignal,
+          preserveError
+        });
+      }
+      runLiveBenchmark(externalSignal, { preserveError });
+    },
+    [runArenaComparison, runLiveBenchmark, syncDefaultSupersedeTarget, topK]
+  );
+
   useEffect(() => {
     const controller = new AbortController();
+    const bootWorkspaceGen = workspaceGenRef.current;
 
     async function bootstrap() {
       try {
-        const data = await reloadWorkspaceState(controller.signal);
-        if (controller.signal.aborted || !data) return;
+        const data = await reloadWorkspaceState(controller.signal, bootWorkspaceGen);
+        if (controller.signal.aborted || !data || bootWorkspaceGen !== workspaceGenRef.current) return;
 
-        syncDefaultSupersedeTarget(data);
-
-        if (!initializedRef.current) {
-          initializedRef.current = true;
-          const firstScenario =
-            Array.isArray(data.scenarios) && data.scenarios.length > 0 ? data.scenarios[0] : null;
-          const initQuery =
-            firstScenario?.query ||
-            'Update per-item partner fee rounding in calculatePartnerFee without breaking downstream accounting';
-          const initAsOf = firstScenario?.asOf || '';
-          const initBudget = firstScenario?.tokenBudget || 900;
-
-          if (!userEditedQueryRef.current) {
-            setSelectedScenarioId(firstScenario?.id || '');
-            setQueryInput(initQuery);
-            setAsOfInput(initAsOf);
-            setTokenBudget(initBudget);
-          }
-
-          await Promise.all([
-            runArenaComparison({
-              query: initQuery,
-              asOf: initAsOf,
-              budget: initBudget,
-              k: 5,
-              scenarioId: firstScenario?.id || '',
-              externalSignal: controller.signal
-            }),
-            runContinualLoop(controller.signal),
-            runLiveBenchmark(controller.signal)
-          ]);
+        const bootstrapTasks = hydrateInitialWorkspace(data, controller.signal);
+        if (bootstrapTasks.length > 0) {
+          await Promise.all(bootstrapTasks);
         }
       } catch (err) {
-        if (controller.signal.aborted || err?.name === 'AbortError') return;
+        if (controller.signal.aborted || err?.name === 'AbortError' || bootWorkspaceGen !== workspaceGenRef.current) return;
         setGlobalError(err?.message || 'Unable to load HydraScope workspace.');
       }
     }
@@ -359,9 +497,10 @@ export function HydraScopeCockpit() {
       benchAbortRef.current?.abort();
       continualAbortRef.current?.abort();
       loadTestAbortRef.current?.abort();
-      studioAbortRef.current?.abort();
+      supersedeAbortRef.current?.abort();
+      ingestAbortRef.current?.abort();
     };
-  }, [reloadWorkspaceState, runArenaComparison, runContinualLoop, runLiveBenchmark, syncDefaultSupersedeTarget]);
+  }, [hydrateInitialWorkspace, reloadWorkspaceState]);
 
   const handleTabKeyDown = (event, currentKey) => {
     const idx = TAB_ORDER.indexOf(currentKey);
@@ -381,6 +520,7 @@ export function HydraScopeCockpit() {
 
   const handleSelectScenario = (scenario) => {
     if (!scenario) return;
+    userEditedQueryRef.current = true;
     const nextQuery = scenario.query || '';
     const nextAsOf = scenario.asOf || '';
     const nextBudget = scenario.tokenBudget || tokenBudget || 900;
@@ -439,6 +579,7 @@ export function HydraScopeCockpit() {
 
   const handleSubmitQuery = (event) => {
     event.preventDefault();
+    userEditedQueryRef.current = true;
     runArenaComparison({
       query: queryInput,
       asOf: asOfInput,
@@ -457,21 +598,26 @@ export function HydraScopeCockpit() {
     setSupersedeForm((prev) => ({
       ...prev,
       oldId: nextOldId,
-      governsInput: governed.length > 0 ? governed.join(', ') : prev.governsInput
+      governsInput: governed.join(', ')
     }));
   };
 
   const handleSupersedeSubmit = async (event) => {
     event.preventDefault();
+    if (ingestLoading || ingestInFlightRef.current || workspaceStateStaleRef.current) return;
     const cleanEff = supersedeForm.effectiveAt.trim() || '2026-11-15';
     if (!isValidIsoDate(cleanEff)) {
       setGlobalError(`Invalid date "${cleanEff}". Use YYYY-MM-DD format.`);
       return;
     }
 
-    studioAbortRef.current?.abort();
+    supersedeAbortRef.current?.abort();
+    const reqId = ++supersedeReqIdRef.current;
+    const myWorkspaceGen = workspaceGenRef.current;
+    const compareRevBefore = arenaReqIdRef.current;
+    const draftRevBefore = draftRevRef.current;
     const controller = new AbortController();
-    studioAbortRef.current = controller;
+    supersedeAbortRef.current = controller;
 
     setSupersedeLoading(true);
     setSupersedeStatus(null);
@@ -501,8 +647,21 @@ export function HydraScopeCockpit() {
         timeoutMs: 25000
       });
       const resultData = unwrapPayload(raw);
-      const refreshedState = await reloadWorkspaceState(controller.signal);
-      if (controller.signal.aborted) return;
+      if (
+        controller.signal.aborted ||
+        reqId !== supersedeReqIdRef.current ||
+        myWorkspaceGen !== workspaceGenRef.current
+      ) {
+        return;
+      }
+      const refreshedState = await reloadWorkspaceState(controller.signal, myWorkspaceGen);
+      if (
+        controller.signal.aborted ||
+        reqId !== supersedeReqIdRef.current ||
+        myWorkspaceGen !== workspaceGenRef.current
+      ) {
+        return;
+      }
 
       const createdId = resultData?.newNode?.id || submittedNewId;
       const prefix = createdId.includes(':') ? createdId.split(':')[0] : 'adr';
@@ -524,27 +683,47 @@ export function HydraScopeCockpit() {
       });
 
       runLiveBenchmark();
-      if (queryInput.trim()) {
+      const latestParams = latestCompareParamsRef.current;
+      const currentDraftQuery = String(latestDraftRef.current.query || '').trim();
+      const currentDraftAsOf = String(latestDraftRef.current.asOf || '').trim();
+      const draftMatchesLatestCompare =
+        currentDraftQuery === latestParams.query &&
+        currentDraftAsOf === latestParams.asOf;
+      if (
+        arenaReqIdRef.current === compareRevBefore &&
+        draftRevRef.current === draftRevBefore &&
+        draftMatchesLatestCompare &&
+        latestParams.query.trim()
+      ) {
         runArenaComparison({
-          query: queryInput,
-          asOf: asOfInput,
-          budget: tokenBudget,
-          k: topK,
-          scenarioId: selectedScenarioId
+          query: latestParams.query,
+          asOf: latestParams.asOf,
+          budget: latestParams.budget,
+          k: latestParams.k,
+          scenarioId: latestParams.scenarioId
         });
       }
     } catch (err) {
       if (controller.signal.aborted || err?.name === 'AbortError') return;
-      setGlobalError(err?.message || 'Failed to publish rule update.');
+      if (reqId === supersedeReqIdRef.current && myWorkspaceGen === workspaceGenRef.current) {
+        setGlobalError(err?.message || 'Failed to publish rule update.');
+      }
     } finally {
-      if (!controller.signal.aborted) setSupersedeLoading(false);
+      if (reqId === supersedeReqIdRef.current) setSupersedeLoading(false);
     }
   };
 
   const handleTestSupersededInCompare = () => {
-    const targetGov = supersedeStatus?.governsIds?.[0] || 'stripe-handler';
-    const cleanTarget = targetGov.replace(/^(file:|symbol:)/, '');
-    const testQuery = `What active security ADR governs webhook signature verification in ${cleanTarget}?`;
+    userEditedQueryRef.current = true;
+    const cleanNewId = String(supersedeStatus?.newId || '').replace(/^[a-z_]+:/i, '').trim();
+    const cleanTitle = String(supersedeStatus?.title || cleanNewId || 'the updated rule').trim();
+    const governedList = Array.isArray(supersedeStatus?.governsIds) ? supersedeStatus.governsIds : [];
+    const cleanTargets = governedList
+      .map((g) => String(g || '').replace(/^(file:|symbol:)/, '').trim())
+      .filter(Boolean);
+    const idClause = cleanNewId && !cleanTitle.includes(cleanNewId) ? ` (${cleanNewId})` : '';
+    const targetClause = cleanTargets.length > 0 ? ` governing ${cleanTargets.join(', ')}` : '';
+    const testQuery = `What active architecture rule applies: ${cleanTitle}${idClause}${targetClause}?`;
     setQueryInput(testQuery);
     setAsOfInput('');
     setSelectedScenarioId('');
@@ -559,6 +738,7 @@ export function HydraScopeCockpit() {
   };
 
   const handleReplayRetiredDecision = (dec) => {
+    userEditedQueryRef.current = true;
     const replayDate = dec.validFrom || '2026-03-01';
     const q = `What architectural decision governs ${dec.title || dec.id}?`;
     setQueryInput(q);
@@ -575,14 +755,19 @@ export function HydraScopeCockpit() {
   };
 
   const handleIngestDirectory = async (dirPath) => {
-    studioAbortRef.current?.abort();
+    supersedeAbortRef.current?.abort();
+    ingestAbortRef.current?.abort();
+    const reqId = ++ingestReqIdRef.current;
+    const myWorkspaceGen = ++workspaceGenRef.current;
+    ingestInFlightRef.current = true;
     const controller = new AbortController();
-    studioAbortRef.current = controller;
+    ingestAbortRef.current = controller;
 
     setIngestLoading(true);
     setIngestStatus(null);
     setSupersedeStatus(null);
     setGlobalError('');
+    let ingestCommitted = false;
     try {
       const normalizedDir = dirPath === '' ? 'reset' : dirPath;
       const raw = await fetchApiJson('/api/workspace/ingest-dir', {
@@ -592,52 +777,90 @@ export function HydraScopeCockpit() {
         timeoutMs: 30000
       });
       const ingestData = unwrapPayload(raw);
-      const refreshed = await reloadWorkspaceState(controller.signal);
-      if (controller.signal.aborted) return;
-
-      syncDefaultSupersedeTarget(refreshed);
+      if (
+        controller.signal.aborted ||
+        reqId !== ingestReqIdRef.current ||
+        myWorkspaceGen !== workspaceGenRef.current
+      ) {
+        return;
+      }
+      ingestCommitted = true;
+      arenaAbortRef.current?.abort();
+      arenaReqIdRef.current += 1;
+      benchAbortRef.current?.abort();
+      benchReqIdRef.current += 1;
+      continualAbortRef.current?.abort();
+      continualReqIdRef.current += 1;
+      setArenaLoading(false);
+      setBenchLoading(false);
+      setContinualLoading(false);
+      workspaceStateStaleRef.current = true;
+      setWorkspaceStateStale(true);
+      hasWorkspaceStateRef.current = false;
+      setWorkspaceState(null);
       setArenaResult(null);
       setBenchResult(null);
 
-      const nextFirstScenario =
-        Array.isArray(refreshed?.scenarios) && refreshed.scenarios.length > 0
-          ? refreshed.scenarios[0]
-          : null;
-      const fallbackNode = refreshed?.nodes?.[0];
-      const nextQuery =
-        nextFirstScenario?.query ||
-        (fallbackNode
-          ? `What downstream modules and callers are impacted if I modify ${fallbackNode.title || fallbackNode.id}?`
-          : '');
-      const nextAsOf = nextFirstScenario?.asOf || '';
-      const nextBudget = nextFirstScenario?.tokenBudget || 900;
-
-      setSelectedScenarioId(nextFirstScenario?.id || '');
-      setQueryInput(nextQuery);
-      setAsOfInput(nextAsOf);
-      setTokenBudget(nextBudget);
+      const refreshed = await reloadWorkspaceState(controller.signal, myWorkspaceGen);
+      if (
+        controller.signal.aborted ||
+        reqId !== ingestReqIdRef.current ||
+        myWorkspaceGen !== workspaceGenRef.current
+      ) {
+        return;
+      }
+      applyPostIngestWorkspaceState(refreshed, { preserveError: false, k: topK });
 
       setIngestStatus({
         workspaceName: refreshed?.workspaceName || ingestData?.workspaceName || normalizedDir || 'workspace',
         nodeCount: refreshed?.nodeCount ?? ingestData?.nodeCount ?? 0,
         edgeCount: refreshed?.edgeCount ?? ingestData?.edgeCount ?? 0
       });
-
-      if (nextQuery) {
-        runArenaComparison({
-          query: nextQuery,
-          asOf: nextAsOf,
-          budget: nextBudget,
-          k: topK,
-          scenarioId: nextFirstScenario?.id || ''
-        });
-      }
-      runLiveBenchmark();
     } catch (err) {
       if (controller.signal.aborted || err?.name === 'AbortError') return;
-      setGlobalError(err?.message || 'Directory compilation failed.');
+      if (reqId === ingestReqIdRef.current && myWorkspaceGen === workspaceGenRef.current) {
+        if (ingestCommitted) {
+          workspaceStateStaleRef.current = true;
+          setWorkspaceStateStale(true);
+          hasWorkspaceStateRef.current = false;
+          setWorkspaceState(null);
+          setGlobalError(
+            err?.message || 'Workspace changed, but refreshing server state failed. Retry loading to resume publishing.'
+          );
+        } else {
+          setGlobalError(err?.message || 'Directory compilation failed.');
+          if (!initializedRef.current || !hasWorkspaceStateRef.current || workspaceStateStaleRef.current) {
+            const wasStale = workspaceStateStaleRef.current;
+            const preRecoveryAsOfRev = asOfDraftRevRef.current;
+            try {
+              const recovered = await reloadWorkspaceState(controller.signal, myWorkspaceGen);
+              if (
+                !controller.signal.aborted &&
+                recovered &&
+                reqId === ingestReqIdRef.current &&
+                myWorkspaceGen === workspaceGenRef.current
+              ) {
+                if (wasStale) {
+                  applyPostIngestWorkspaceState(recovered, {
+                    preserveError: true,
+                    k: topK,
+                    preRecoveryAsOfRev
+                  });
+                } else {
+                  hydrateInitialWorkspace(recovered, undefined, { preserveError: true });
+                }
+              }
+            } catch {
+              // Preserve original ingestion error while remaining unhydrated/stale.
+            }
+          }
+        }
+      }
     } finally {
-      if (!controller.signal.aborted) setIngestLoading(false);
+      if (reqId === ingestReqIdRef.current) {
+        ingestInFlightRef.current = false;
+        setIngestLoading(false);
+      }
     }
   };
 
@@ -724,9 +947,17 @@ export function HydraScopeCockpit() {
             setQueryInput={setQueryInput}
             onUserEditQuery={() => {
               userEditedQueryRef.current = true;
+              draftRevRef.current += 1;
+              setSelectedScenarioId('');
             }}
             asOfInput={asOfInput}
-            setAsOfInput={setAsOfInput}
+            setAsOfInput={(nextAsOf) => {
+              userEditedQueryRef.current = true;
+              draftRevRef.current += 1;
+              asOfDraftRevRef.current += 1;
+              asOfInputRef.current = nextAsOf;
+              setAsOfInput(nextAsOf);
+            }}
             tokenBudget={tokenBudget}
             topK={topK}
             arenaResult={arenaResult}
