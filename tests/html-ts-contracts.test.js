@@ -398,3 +398,75 @@ test('R03 html-ts-contracts regressions: ternary arrow colon, generic fn object 
     assert.ok(!keys16.includes('__TEST_DATA__.total'));
     assert.ok(!keys16.includes('__TEST_DATA__.load'));
 });
+
+test('R04 html-ts-contracts regressions: return-type brace boundary, ternary paren branch, export default typed arrow', () => {
+    // #9: Standalone `[...]` or `{...}` after a typed function body must NOT cause the body `{` to be skipped.
+    const cAfterArr = scan(`
+        const data = window.__TEST_DATA__;
+        function f(data: any): string {
+            return data.local;
+        }
+        [1, 2].forEach(() => console.log(data.afterArray));
+    `);
+    const keysArr = cAfterArr.reads.map((r) => `${r.container}.${r.key}`);
+    assert.ok(keysArr.includes('__TEST_DATA__.afterArray'));
+    assert.ok(!keysArr.includes('__TEST_DATA__.local'));
+
+    const cAfterBlock = scan(`
+        const data = window.__TEST_DATA__;
+        function f(data: any): string {
+            return data.local;
+        }
+        {
+            console.log(data.afterBlock);
+        }
+    `);
+    const keysBlock = cAfterBlock.reads.map((r) => `${r.container}.${r.key}`);
+    assert.ok(keysBlock.includes('__TEST_DATA__.afterBlock'));
+    assert.ok(!keysBlock.includes('__TEST_DATA__.local'));
+
+    // #10: Ternary parenthesized branches must not misbind as arrow params; unambiguous typed arrow in true branch still binds.
+    for (const expr of [
+        'enabled ? (a) : data => data.local',
+        'enabled ? (a + b) : data => data.local',
+        'enabled ? (x => x.id) : data => data.local',
+    ]) {
+        const c = scan(`
+            const data = window.__TEST_DATA__;
+            const f = ${expr};
+            console.log(data.outer);
+        `);
+        const keys = c.reads.map((r) => `${r.container}.${r.key}`);
+        assert.ok(keys.includes('__TEST_DATA__.outer'), `outer read missing for: ${expr}`);
+        assert.ok(!keys.includes('__TEST_DATA__.local'), `data.local leaked for: ${expr}`);
+        assert.ok(!keys.includes('__TEST_DATA__.id'), `x.id leaked for: ${expr}`);
+    }
+
+    const cTypedTrueBranch = scan(`
+        const data = window.__TEST_DATA__;
+        const f = enabled ? (data: Payload): string => data.typedLocal : fallback;
+        console.log(data.outerAfterTernary);
+    `);
+    const keysTrue = cTypedTrueBranch.reads.map((r) => `${r.container}.${r.key}`);
+    assert.ok(keysTrue.includes('__TEST_DATA__.outerAfterTernary'));
+    assert.ok(!keysTrue.includes('__TEST_DATA__.typedLocal'));
+
+    // #11: Default-exported typed arrows keep parameter shadowing.
+    const cExportDefault = scan(`
+        const data = window.__TEST_DATA__;
+        export default (data: Payload): string => data.local;
+        console.log(data.outer);
+    `);
+    const keysDefault = cExportDefault.reads.map((r) => `${r.container}.${r.key}`);
+    assert.ok(keysDefault.includes('__TEST_DATA__.outer'));
+    assert.ok(!keysDefault.includes('__TEST_DATA__.local'));
+
+    const cExportDefaultObj = scan(`
+        const data = window.__TEST_DATA__;
+        export default (data: Payload): { id: string } => data.localObj;
+        console.log(data.outerObj);
+    `);
+    const keysDefaultObj = cExportDefaultObj.reads.map((r) => `${r.container}.${r.key}`);
+    assert.ok(keysDefaultObj.includes('__TEST_DATA__.outerObj'));
+    assert.ok(!keysDefaultObj.includes('__TEST_DATA__.localObj'));
+});

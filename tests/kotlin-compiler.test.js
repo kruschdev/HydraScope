@@ -1575,3 +1575,40 @@ test('R03 repo-compiler regressions: colliding env Governs ambiguity, unique pat
         fs.rmSync(tmp, { recursive: true, force: true });
     }
 });
+
+test('R04 repo-compiler regressions: Rust crates beneath an ancestor named src resolve integration-test deps', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hydrascope-r04-rust-'));
+    try {
+        // Case A: Crate under ancestor `src/` without Cargo.toml.
+        writeFile(tmp, 'src/rust/crate/tests/smoke.rs', 'mod common;\n#[test] fn ok() {}\n');
+        writeFile(tmp, 'src/rust/crate/tests/common/mod.rs', 'pub fn setup() {}\n');
+        writeFile(tmp, 'src/rust/crate/tests/smoke/common/mod.rs', 'pub fn wrong() {}\n');
+
+        // Case B: Crate at `src/foo/` WITH `src/foo/Cargo.toml` treats `tests/*.rs` as integration test root.
+        writeFile(tmp, 'src/foo/Cargo.toml', '[package]\nname = "foo"\nversion = "0.1.0"\n');
+        writeFile(tmp, 'src/foo/tests/smoke.rs', 'mod shared;\n#[test] fn ok() {}\n');
+        writeFile(tmp, 'src/foo/tests/shared/mod.rs', 'pub fn setup() {}\n');
+        writeFile(tmp, 'src/foo/tests/smoke/shared/mod.rs', 'pub fn wrong() {}\n');
+
+        // Case C: Crate at `app/` with `app/Cargo.toml` keeps `app/src/sub/tests/smoke.rs` as unit submodule.
+        writeFile(tmp, 'app/Cargo.toml', '[package]\nname = "app"\nversion = "0.1.0"\n');
+        writeFile(tmp, 'app/src/sub/tests/smoke.rs', 'mod helper;\n#[test] fn ok() {}\n');
+        writeFile(tmp, 'app/src/sub/tests/smoke/helper.rs', 'pub fn ok() {}\n');
+        writeFile(tmp, 'app/src/sub/tests/helper.rs', 'pub fn wrong() {}\n');
+
+        const res = compileDirectoryToGraph(tmp, { workspaceName: 'r04-rust' });
+        assert.equal(res.ok, true);
+        const g = res.data;
+
+        assert.ok(g.edges.some((e) => e.from === 'file:src/rust/crate/tests/common/mod.rs' && e.to === 'file:src/rust/crate/tests/smoke.rs' && e.type === 'IMPACTS'));
+        assert.equal(g.edges.some((e) => e.from === 'file:src/rust/crate/tests/smoke/common/mod.rs' && e.to === 'file:src/rust/crate/tests/smoke.rs'), false);
+
+        assert.ok(g.edges.some((e) => e.from === 'file:src/foo/tests/shared/mod.rs' && e.to === 'file:src/foo/tests/smoke.rs' && e.type === 'IMPACTS'));
+        assert.equal(g.edges.some((e) => e.from === 'file:src/foo/tests/smoke/shared/mod.rs' && e.to === 'file:src/foo/tests/smoke.rs'), false);
+
+        assert.ok(g.edges.some((e) => e.from === 'file:app/src/sub/tests/smoke/helper.rs' && e.to === 'file:app/src/sub/tests/smoke.rs' && e.type === 'IMPACTS'));
+        assert.equal(g.edges.some((e) => e.from === 'file:app/src/sub/tests/helper.rs' && e.to === 'file:app/src/sub/tests/smoke.rs'), false);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});

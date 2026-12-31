@@ -340,6 +340,7 @@ function buildWorkspaceSnapshot(
     const sha256ByRelPath = new Map();
     const readErrors = new Map();
     const dirReadErrors = new Map();
+    const absentFiles = new Set();
     const dataDirCache = new Map();
 
     const walkDirectory = (currentAbsDir) => {
@@ -348,8 +349,8 @@ function buildWorkspaceSnapshot(
         try {
             entries = fs.readdirSync(currentAbsDir, { withFileTypes: true });
         } catch (err) {
-            if (!isAbsenceError(err)) {
-                const relDir = path.relative(resolvedRoot, currentAbsDir).split(path.sep).join('/');
+            const relDir = path.relative(resolvedRoot, currentAbsDir).split(path.sep).join('/');
+            if (!relDir || !isAbsenceError(err)) {
                 dirReadErrors.set(relDir || '.', err?.code || 'FS_ERROR');
             }
             return;
@@ -391,7 +392,10 @@ function buildWorkspaceSnapshot(
             try {
                 fileStat = fs.statSync(fullPath);
             } catch (err) {
-                if (!isAbsenceError(err)) {
+                if (isAbsenceError(err)) {
+                    absentFiles.add(relPath);
+                    absentFiles.add(cls.relPath);
+                } else {
                     readErrors.set(relPath, err?.code || 'FS_ERROR');
                 }
                 continue;
@@ -402,7 +406,10 @@ function buildWorkspaceSnapshot(
             try {
                 buf = fs.readFileSync(fullPath);
             } catch (err) {
-                if (!isAbsenceError(err)) {
+                if (isAbsenceError(err)) {
+                    absentFiles.add(relPath);
+                    absentFiles.add(cls.relPath);
+                } else {
                     readErrors.set(relPath, err?.code || 'FS_ERROR');
                 }
                 continue;
@@ -454,6 +461,7 @@ function buildWorkspaceSnapshot(
         ),
         readErrors,
         dirReadErrors,
+        absentFiles,
     };
 }
 
@@ -600,7 +608,7 @@ export function applyFileDeltas(
         if (!rebuilt.ok) {
             return rebuilt;
         }
-        const { readErrors, dirReadErrors } = built;
+        const { readErrors, dirReadErrors, absentFiles } = built;
         if (dirReadErrors && (dirReadErrors.has('.') || dirReadErrors.has(''))) {
             const rootCode = dirReadErrors.get('.') || dirReadErrors.get('') || 'FS_ERROR';
             return errorEnvelope(
@@ -668,6 +676,25 @@ export function applyFileDeltas(
         snapshot.workspacePrefix = nextSnap.workspacePrefix;
         snapshot.graph = nextGraph;
         snapshot.updatedAt = nextSnap.updatedAt;
+
+        for (const relPath of validChanged) {
+            if (nextFiles.has(relPath)) continue;
+            if (absentFiles?.has(relPath)) {
+                validChanged.delete(relPath);
+                validDeleted.add(relPath);
+                continue;
+            }
+            if (readErrors?.has(relPath)) continue;
+            const coveredByDirError =
+                dirReadErrors &&
+                [...dirReadErrors.keys()].some((dirRel) => dirRel === '.' || relPath.startsWith(`${dirRel}/`));
+            if (coveredByDirError) continue;
+            const chain = hasSymlinkInChain(resolvedRoot, relPath);
+            if (!chain.error && !chain.exists) {
+                validChanged.delete(relPath);
+                validDeleted.add(relPath);
+            }
+        }
 
         const diff = diffGraphs(prevGraph, snapshot.graph);
         return okEnvelope(

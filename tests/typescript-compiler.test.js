@@ -1225,3 +1225,48 @@ test('R03 TypeScript regressions: conditional export nulls, >= angle pop, ternar
         ['DEL_OPT', 'DEL_OPT_BRACKET']
     );
 });
+
+test('R04 typescript & resolution regressions: fallback array null barrier, member obj.extends, ASI env postfix', () => {
+    // #6: `['./missing.js', null]` blocks fallthrough to `default`; `[null, './cjs.js']` still resolves `./cjs.js`.
+    const expRes = compile({
+        'packages/f/package.json': JSON.stringify({
+            name: 'pkg-f',
+            exports: { '.': { require: ['./missing.js', null], default: './esm.js' } },
+        }),
+        'packages/f/esm.js': 'export const f = 1;',
+        'packages/g/package.json': JSON.stringify({
+            name: 'pkg-g',
+            exports: { '.': { require: [null, './cjs.js'], default: './esm.js' } },
+        }),
+        'packages/g/cjs.js': 'export const g = 1;',
+        'packages/g/esm.js': 'export const gesm = 1;',
+        'app/f.cjs': "require('pkg-f');",
+        'app/g.cjs': "require('pkg-g');",
+    });
+    assert.deepEqual(dependencies(expRes, 'app/f.cjs'), []);
+    assert.deepEqual(dependencies(expRes, 'app/g.cjs'), ['packages/g/cjs.js']);
+
+    // #7: Member access `obj.extends` / `obj?.extends` must not set angleHasExtends.
+    assert.deepEqual(
+        scanTypeScript("const v = a < obj.extends ? x : y > /[/*]/.exec(s).index; import './e1'; export const E1 = 1;"),
+        { symbols: ['E1'], imports: ['./e1'], env: [] }
+    );
+    assert.deepEqual(
+        scanTypeScript("const v = a < obj?.extends ? x : y > /[/*]/.exec(s).index; import './e2'; export const E2 = 1;"),
+        { symbols: ['E2'], imports: ['./e2'], env: [] }
+    );
+    assert.deepEqual(
+        scanTypeScript("const n = a < config.extends.length ? 1 : 2 > /[/*]/.exec(s).index; import './e3'; export const E3 = 1;"),
+        { symbols: ['E3'], imports: ['./e3'], env: [] }
+    );
+
+    // #8: `advanceEnvPostfix` must not cross ASI newline statement boundaries to hit the next statement's `=`.
+    assert.deepEqual(
+        scanTypeScript("const port = process.env.PORT as string\nconst other = 1;\nprocess.env.HOST satisfies string\nconst next = 2;").env,
+        ['PORT', 'HOST']
+    );
+    assert.deepEqual(
+        scanTypeScript("const token = process.env['API_TOKEN'] as string\nconst flag = true;").env,
+        ['API_TOKEN']
+    );
+});

@@ -248,27 +248,29 @@ function scan(src, relPath, c, unguarded) {
         let i = next(start);
         if (t[i] === ':') {
             const RETURN_TYPE_JOIN_TOKS = new Set([':', '|', '&', '?', 'extends', 'infer', 'readonly', 'keyof', 'typeof']);
-            const RETURN_TYPE_AFTER_BRACE = new Set(['{', '=>', '|', '&', '[', 'extends', 'as', 'satisfies']);
+            const RETURN_TYPE_AFTER_BRACE = new Set(['=>', '|', '&', 'extends', 'as', 'satisfies']);
             i = next(i);
             let angleDepth = 0;
+            let expectTypeOperand = true;
             for (let n = 0; n < 80 && i < t.length && t[i]; n++) {
                 const tok = t[i];
-                if (tok === '<') { angleDepth++; i++; continue; }
-                if (tok === '<<') { angleDepth += 2; i++; continue; }
-                if (tok === '>' && angleDepth > 0) { angleDepth--; i++; continue; }
-                if (tok === '>>' && angleDepth > 0) { angleDepth = Math.max(0, angleDepth - 2); i++; continue; }
-                if (tok === '>>>' && angleDepth > 0) { angleDepth = Math.max(0, angleDepth - 3); i++; continue; }
+                if (tok === '<') { angleDepth++; expectTypeOperand = true; i++; continue; }
+                if (tok === '<<') { angleDepth += 2; expectTypeOperand = true; i++; continue; }
+                if (tok === '>' && angleDepth > 0) { angleDepth--; expectTypeOperand = false; i++; continue; }
+                if (tok === '>>' && angleDepth > 0) { angleDepth = Math.max(0, angleDepth - 2); expectTypeOperand = false; i++; continue; }
+                if (tok === '>>>' && angleDepth > 0) { angleDepth = Math.max(0, angleDepth - 3); expectTypeOperand = false; i++; continue; }
                 if (angleDepth === 0) {
                     if (tok === '=>' || tok === ';') break;
                     if (tok === '{') {
-                        const prevTok = t[i - 1];
                         const afterBrace = pair[i] !== undefined ? t[pair[i] + 1] : undefined;
-                        if (RETURN_TYPE_JOIN_TOKS.has(prevTok) || (afterBrace !== undefined && RETURN_TYPE_AFTER_BRACE.has(afterBrace))) {
+                        if (expectTypeOperand || (afterBrace !== undefined && RETURN_TYPE_AFTER_BRACE.has(afterBrace))) {
                             i = next(i);
+                            expectTypeOperand = false;
                             continue;
                         }
                         break;
                     }
+                    expectTypeOperand = (RETURN_TYPE_JOIN_TOKS.has(tok) || tok === '(') && pair[i] === undefined;
                 }
                 i = next(i);
             }
@@ -443,6 +445,56 @@ function scan(src, relPath, c, unguarded) {
                 '=', ',', ';', ':', '{', '(', '[', '=>', '?', '&&', '||', '??',
                 'return', 'throw', 'async', '>', '>>', '>>>', 'await', 'yield',
             ]);
+            const isAllowedArrowPrev = (openIdx) => {
+                const beforeOpen = t[openIdx - 1];
+                return beforeOpen === undefined ||
+                    ARROW_PARAM_PREV_OK.has(beforeOpen) ||
+                    (beforeOpen === 'default' && t[openIdx - 2] === 'export');
+            };
+            const isUnambiguousParamList = (openIdx, closeIdx) => {
+                if (closeIdx <= openIdx) return false;
+                if (closeIdx === openIdx + 1) return true;
+                let sawParamMarker = false;
+                let k = openIdx + 1;
+                while (k < closeIdx) {
+                    const itemStart = k;
+                    if (t[k] === '...') {
+                        sawParamMarker = true;
+                        k++;
+                    }
+                    const head = t[k];
+                    if (identifier(head) || ((head === '{' || head === '[') && pair[k] !== undefined && pair[k] < closeIdx)) {
+                        k = (head === '{' || head === '[') ? pair[k] + 1 : k + 1;
+                    } else {
+                        return false;
+                    }
+                    if (t[k] === '?' && (t[k + 1] === ':' || t[k + 1] === ',' || k + 1 === closeIdx)) {
+                        sawParamMarker = true;
+                        k++;
+                    }
+                    if (t[k] === ':') {
+                        sawParamMarker = true;
+                        k++;
+                        while (k < closeIdx && t[k] !== ',' && t[k] !== '=') {
+                            k = next(k);
+                        }
+                    }
+                    if (t[k] === '=') {
+                        sawParamMarker = true;
+                        k++;
+                        while (k < closeIdx && t[k] !== ',') {
+                            k = next(k);
+                        }
+                    }
+                    if (k === itemStart) return false;
+                    if (k < closeIdx) {
+                        if (t[k] !== ',') return false;
+                        k++;
+                        if (k === closeIdx) break;
+                    }
+                }
+                return sawParamMarker;
+            };
             const findArrowParamOpen = (arrowIdx) => {
                 if (t[arrowIdx - 1] === ')' && pair[arrowIdx - 1] !== undefined) {
                     return pair[arrowIdx - 1];
@@ -453,8 +505,11 @@ function scan(src, relPath, c, unguarded) {
                     const beforeColon = t[arrowIdx - 3];
                     if (beforeColon === ')' && pair[arrowIdx - 3] !== undefined) {
                         const open = pair[arrowIdx - 3];
-                        const beforeOpen = t[open - 1];
-                        if (beforeOpen !== undefined && !ARROW_PARAM_PREV_OK.has(beforeOpen)) {
+                        const close = arrowIdx - 3;
+                        if (!isAllowedArrowPrev(open)) {
+                            return -1;
+                        }
+                        if (t[open - 1] === '?' && !isUnambiguousParamList(open, close)) {
                             return -1;
                         }
                         if (identifier(t[open + 1]) && t[open + 2] === '(') {
@@ -483,8 +538,10 @@ function scan(src, relPath, c, unguarded) {
                     if (depth === 0) {
                         if (tok === ':' && t[k - 1] === ')' && pair[k - 1] !== undefined) {
                             const open = pair[k - 1];
-                            const beforeOpen = t[open - 1];
-                            if (beforeOpen !== undefined && !ARROW_PARAM_PREV_OK.has(beforeOpen)) {
+                            if (!isAllowedArrowPrev(open)) {
+                                break;
+                            }
+                            if (t[open - 1] === '?' && !isUnambiguousParamList(open, k - 1)) {
                                 break;
                             }
                             if (identifier(t[open + 1]) && t[open + 2] === '(') {

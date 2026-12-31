@@ -27,7 +27,7 @@ export const MAX_FILE_BYTES = 131072; // 128 KiB
 // Configuration is compiler input only. Never follow a user-provided path to disk.
 const MAX_METADATA_FILES = 1024;
 const MAX_METADATA_BYTES = 16 * 1024 * 1024;
-const METADATA_NAME = /^(?:[jt]sconfig[^/]*\.json|package\.json|pyproject\.toml)$/i;
+const METADATA_NAME = /^(?:[jt]sconfig[^/]*\.json|package\.json|pyproject\.toml|cargo\.toml)$/i;
 const JS_SOURCE = /\.[cm]?[jt]sx?$/i;
 const PY_SOURCE = /\.pyi?$/i;
 
@@ -46,7 +46,13 @@ function readCompilerMetadata(dir, root, entries, budget) {
             budget.bytes += stat.size;
             if (budget.bytes > MAX_METADATA_BYTES) break;
             const key = path.relative(root, name).split(path.sep).join('/');
-            metadata.set(key, entry.name.toLowerCase() === 'pyproject.toml' ? '' : fs.readFileSync(fd, 'utf8'));
+            const lowerEntryName = entry.name.toLowerCase();
+            metadata.set(
+                key,
+                lowerEntryName === 'pyproject.toml' || lowerEntryName === 'cargo.toml'
+                    ? ''
+                    : fs.readFileSync(fd, 'utf8')
+            );
         } catch {
             // Optional unreadable config cannot prevent compilation.
         } finally {
@@ -208,6 +214,8 @@ export function shouldSkipDataDirectory(absDirPath, relDirPath = '', cache = nul
         return cache.get(cacheKey);
     }
     let sawError = false;
+    let firstError = null;
+    let firstErrorDir = null;
     const record = (result) => {
         if (cache && !sawError) cache.set(cacheKey, result);
         return result;
@@ -222,6 +230,10 @@ export function shouldSkipDataDirectory(absDirPath, relDirPath = '', cache = nul
         } catch (err) {
             if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') {
                 sawError = true;
+                if (!firstError) {
+                    firstError = err;
+                    firstErrorDir = dir;
+                }
                 if (typeof onDirError === 'function') {
                     onDirError(dir, err);
                 }
@@ -260,6 +272,9 @@ export function shouldSkipDataDirectory(absDirPath, relDirPath = '', cache = nul
                 }
             }
         }
+    }
+    if (sawError && typeof onDirError === 'function' && firstErrorDir !== absDirPath) {
+        onDirError(absDirPath, firstError);
     }
     return record(true);
 }
@@ -1660,7 +1675,35 @@ function extractDefinedEnvKeys(content) {
  * @param {Map<string, object>} codeByPath - Lookup map from normalized path to GraphNode
  * @returns {object|null}
  */
-function resolveImportedCodeNode(importerPath, specifier, codeByPath, nodeByPath = codeByPath) {
+function isCargoIntegrationTestFile(normalizedImporter, cargoManifestDirs) {
+    if (!/(?:^|\/)tests\/[^/]+\.rs$/i.test(normalizedImporter)) return false;
+    const testsDir = path.posix.dirname(normalizedImporter);
+    const parentDir = path.posix.dirname(testsDir);
+    const crateCandidate = parentDir === '.' ? '' : parentDir;
+    if (cargoManifestDirs && cargoManifestDirs.has(crateCandidate)) {
+        return true;
+    }
+    if (cargoManifestDirs && cargoManifestDirs.size > 0) {
+        let sawSrcAncestor = false;
+        let cur = crateCandidate;
+        while (cur && cur !== '.') {
+            if (cargoManifestDirs.has(cur)) {
+                return !sawSrcAncestor;
+            }
+            if (path.posix.basename(cur).toLowerCase() === 'src') {
+                sawSrcAncestor = true;
+            }
+            const next = path.posix.dirname(cur);
+            cur = next === '.' || next === cur ? '' : next;
+        }
+        if (cargoManifestDirs.has('')) {
+            return !sawSrcAncestor;
+        }
+    }
+    return !/(?:^|\/)src\/tests\/[^/]+\.rs$/i.test(normalizedImporter);
+}
+
+function resolveImportedCodeNode(importerPath, specifier, codeByPath, nodeByPath = codeByPath, cargoManifestDirs = null) {
     const cleanSpec = String(specifier || '').split('?')[0].split('#')[0].trim();
     if (!cleanSpec) return null;
 
@@ -1716,9 +1759,7 @@ function resolveImportedCodeNode(importerPath, specifier, codeByPath, nodeByPath
         const lowerFile = fileName.toLowerCase();
         const normalizedImporter = path.posix.normalize(String(importerPath || '').replace(/\\/g, '/'));
         const isCargoBinRoot = /(?:^|\/)src\/bin\/[^/]+\.rs$/i.test(normalizedImporter);
-        const isCargoIntegrationTestRoot =
-            /(?:^|\/)tests\/[^/]+\.rs$/i.test(normalizedImporter) &&
-            !/(?:^|\/)src\/(?:.*\/)?tests\/[^/]+\.rs$/i.test(normalizedImporter);
+        const isCargoIntegrationTestRoot = isCargoIntegrationTestFile(normalizedImporter, cargoManifestDirs);
         const isDirRootFile =
             lowerFile === 'lib.rs' ||
             lowerFile === 'main.rs' ||
@@ -2011,6 +2052,16 @@ function compileGraph(artifacts, workspaceName, metadata, workspacePrefix) {
 
     const resolvePython = createPythonResolver(codeByPath, metadata, workspacePrefix);
     const resolveScript = createTypeScriptResolver(codeByPath, metadata, workspacePrefix);
+    const cargoManifestDirs = new Set();
+    if (metadata instanceof Map) {
+        for (const key of metadata.keys()) {
+            const normKey = String(key || '').replace(/\\/g, '/').replace(/^\/+/, '');
+            if (/(?:^|\/)cargo\.toml$/i.test(normKey)) {
+                const dir = path.posix.dirname(normKey);
+                cargoManifestDirs.add(dir === '.' ? '' : dir);
+            }
+        }
+    }
     const envReadsByNodeId = new Map();
 
     for (const node of nodes) {
@@ -2194,7 +2245,7 @@ function compileGraph(artifacts, workspaceName, metadata, workspacePrefix) {
                     } else {
                         const dependencyNode = meta.analysis
                             ? resolvePython(node.path, spec)
-                            : resolveImportedCodeNode(node.path, spec, codeByPath, nodeByPath);
+                            : resolveImportedCodeNode(node.path, spec, codeByPath, nodeByPath, cargoManifestDirs);
                         if (dependencyNode) {
                             // File `node` imports `dependencyNode`, so mutating `dependencyNode` impacts caller `node`.
                             addEdge(

@@ -188,6 +188,42 @@ export function createWorkspaceWatcher({
         }
     }
 
+    function inspectAncestorChain(relPath) {
+        const parts = relPath.split('/').filter(Boolean);
+        let current = resolvedRoot;
+        for (let i = 0; i < parts.length - 1; i++) {
+            current = path.join(current, parts[i]);
+            let st;
+            try {
+                st = fs.lstatSync(current);
+            } catch (err) {
+                if (isAbsenceError(err)) {
+                    return { isSymlink: false, notDir: false, absent: true, error: null, ancestorRel: null };
+                }
+                return { isSymlink: false, notDir: false, absent: false, error: err, ancestorRel: null };
+            }
+            if (st.isSymbolicLink()) {
+                return {
+                    isSymlink: true,
+                    notDir: false,
+                    absent: false,
+                    error: null,
+                    ancestorRel: parts.slice(0, i + 1).join('/'),
+                };
+            }
+            if (!st.isDirectory()) {
+                return {
+                    isSymlink: false,
+                    notDir: true,
+                    absent: false,
+                    error: null,
+                    ancestorRel: parts.slice(0, i + 1).join('/'),
+                };
+            }
+        }
+        return { isSymlink: false, notDir: false, absent: false, error: null, ancestorRel: null };
+    }
+
     function reconcileTrackedSubtree(relPath) {
         const prefix = `${relPath}/`;
         let added = 0;
@@ -287,12 +323,25 @@ export function createWorkspaceWatcher({
                     detachSubtree(absCandidate);
                     reconcileTrackedSubtree(relPath);
                     if (pendingPaths.size > 0) scheduleFlush(gen);
+                    if (st.isSymbolicLink()) return;
+                } else if (st.isSymbolicLink() && reconcileTrackedSubtree(relPath) > 0) {
+                    scheduleFlush(gen);
+                    return;
                 }
             } catch (err) {
                 if (isAbsenceError(err) && watchedDirs.has(absCandidate)) {
                     detachSubtree(absCandidate);
                     reconcileTrackedSubtree(relPath);
                     if (pendingPaths.size > 0) scheduleFlush(gen);
+                } else if (!isAbsenceError(err)) {
+                    const ancestor = inspectAncestorChain(relPath);
+                    if (ancestor.isSymlink && ancestor.ancestorRel) {
+                        detachSubtree(path.join(resolvedRoot, ancestor.ancestorRel));
+                        if (reconcileTrackedSubtree(ancestor.ancestorRel) > 0) {
+                            scheduleFlush(gen);
+                            return;
+                        }
+                    }
                 }
                 // File may have been deleted; let it flow through normal classification.
             }
@@ -307,6 +356,15 @@ export function createWorkspaceWatcher({
                 if (isAbsenceError(err) && reconcileTrackedSubtree(relPath) > 0) {
                     scheduleFlush(gen);
                     return;
+                }
+                if (!isAbsenceError(err)) {
+                    const ancestor = inspectAncestorChain(relPath);
+                    if (ancestor.isSymlink && ancestor.ancestorRel) {
+                        if (reconcileTrackedSubtree(ancestor.ancestorRel) > 0) {
+                            scheduleFlush(gen);
+                            return;
+                        }
+                    }
                 }
             }
         }
@@ -420,6 +478,17 @@ export function createWorkspaceWatcher({
         const changedPaths = [];
         const deletedPaths = [];
         for (const relPath of paths) {
+            const ancestor = inspectAncestorChain(relPath);
+            if (ancestor.isSymlink || ancestor.notDir || ancestor.absent) {
+                trackedFiles.delete(relPath);
+                trackedDataPaths.delete(relPath);
+                deletedPaths.push(relPath);
+                continue;
+            }
+            if (ancestor.error) {
+                reportError(ancestor.error);
+                continue;
+            }
             const absPath = path.join(resolvedRoot, relPath);
             let st;
             try {

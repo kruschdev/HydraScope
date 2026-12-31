@@ -1365,7 +1365,7 @@ function indexJsxCloseTags(src, tagEndCache = new Map()) {
             (w === 'literal' && (prevWord === 'import' || prevWord === 'from') && prevPrevWord !== '.')
         );
         if (isJumpKw) nextRegex = true;
-        if (w === 'extends' && angleStackDepths.length > 0 && angleStackDepths.at(-1) === stack.length) {
+        if (w === 'extends' && prevWord !== '.' && angleStackDepths.length > 0 && angleStackDepths.at(-1) === stack.length) {
             angleHasExtends[angleHasExtends.length - 1] = true;
         }
         if ((w === '?' && !isOptionalChain) || w === ':') {
@@ -1911,7 +1911,7 @@ function tokenize(src, jsxEnabled = true) {
             (tok === 'literal-value' && (prev === 'import' || prev === 'from') && words.at(-2) !== '.')
         );
         if (isJumpKw) nextCanStartRegex = true;
-        if (tok === 'extends' && angleStackDepths.length > 0 && angleStackDepths.at(-1) === stack.length) {
+        if (tok === 'extends' && prev !== '.' && angleStackDepths.length > 0 && angleStackDepths.at(-1) === stack.length) {
             angleHasExtends[angleHasExtends.length - 1] = true;
         }
         if ((tok === '?' && !isOptionalChain) || tok === ':') {
@@ -2668,6 +2668,7 @@ export function scanTypeScript(content, _tsData, options = {}) {
             const advanceEnvPostfix = (startAfter, stopIdx = w.length) => {
                 let k = startAfter;
                 while (k < stopIdx) {
+                    if (nl[k]) break;
                     if (w[k] === '!' && !prefixBangAt.has(k)) {
                         k++;
                         continue;
@@ -2678,6 +2679,10 @@ export function scanTypeScript(content, _tsData, options = {}) {
                         let typeToks = 0;
                         while (k < stopIdx) {
                             const tk = w[k];
+                            if (angleDepth === 0 && typeToks > 0 && nl[k] &&
+                                !continuesAcrossNewline(w[k - 1], tk, false, false, prefixBangAt.has(k - 1))) {
+                                break;
+                            }
                             if (tk === '(' || tk === '[' || tk === '{') {
                                 const pairEnd = ends.get(k);
                                 k = pairEnd !== undefined ? pairEnd + 1 : k + 1;

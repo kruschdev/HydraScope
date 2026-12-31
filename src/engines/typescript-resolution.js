@@ -90,7 +90,6 @@ function* targets(value, depth = 0, mode = 'import') {
     if (typeof value === 'string') {
         yield value;
     } else if (depth < MAX_HOPS && Array.isArray(value)) {
-        let emitted = false;
         let sawNull = false;
         for (const item of value) {
             if (item === null) {
@@ -102,11 +101,10 @@ function* targets(value, depth = 0, mode = 'import') {
                     sawNull = true;
                     break;
                 }
-                emitted = true;
                 yield t;
             }
         }
-        if (!emitted && sawNull) {
+        if (sawNull) {
             yield null;
         }
     } else if (depth < MAX_HOPS && record(value)) {
