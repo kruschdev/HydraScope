@@ -121,4 +121,72 @@ describe('HydraScope SelfGraph PPR & Bi-Temporal Adapter', () => {
         assert.equal(cliRun.exitCode, 0);
         assert.ok(cliLines.some((l) => l.includes('Partner Fee Calculation Engine')));
     });
+
+    it('R01 regressions: preserves distinct logical IDs, typed recordActiveRule nodes, and errorEnvelope arg order', async () => {
+        const { toSelfGraphEntityId } = await import('../src/connectors/selfgraph-store.js');
+
+        // #5: Distinct logical IDs that previously collapsed to codesymbol:src-a-b-js must remain distinct
+        const idDash = toSelfGraphEntityId('file:src/a-b.js', 'CodeSymbol');
+        const idUnder = toSelfGraphEntityId('file:src/a_b.js', 'CodeSymbol');
+        assert.notEqual(idDash, idUnder);
+        assert.ok(idDash.startsWith('codesymbol:'));
+        assert.ok(idUnder.startsWith('codesymbol:'));
+        // Deterministic across repeated calls
+        assert.equal(idDash, toSelfGraphEntityId('file:src/a-b.js', 'CodeSymbol'));
+
+        const adapter = await createHydraScopeSelfGraphAdapter({
+            backend: 'kuzu',
+            kuzuPath: path.join(tmpDir, 'r01-regressions.kuzu'),
+            namespace: 'hs_r01'
+        });
+        cleanups.push(() => adapter.close());
+
+        // #7: Swapped errorEnvelope arguments must emit (code, message, details, tool)
+        const badRetrieve = await adapter.retrievePpr({ query: '' });
+        assert.equal(badRetrieve.ok, false);
+        assert.equal(badRetrieve.error.code, 'VALIDATION_ERROR');
+        assert.equal(badRetrieve.tool, 'hydrascope.selfgraph.retrieve');
+
+        const badAnswerable = await adapter.checkAnswerable({ query: '   ' });
+        assert.equal(badAnswerable.ok, false);
+        assert.equal(badAnswerable.error.code, 'VALIDATION_ERROR');
+        assert.equal(badAnswerable.tool, 'hydrascope.selfgraph.check_answerable');
+
+        const badDiff = await adapter.diffWindow({});
+        assert.equal(badDiff.ok, false);
+        assert.equal(badDiff.error.code, 'VALIDATION_ERROR');
+        assert.equal(badDiff.tool, 'hydrascope.selfgraph.diff');
+
+        // #5 & #6: Sync colliding logical IDs plus Skill and McpTool nodes, then recordActiveRule
+        const syncRes = await adapter.syncHydraScopeGraph({
+            nodes: [
+                { id: 'file:src/a-b.js', kind: 'symbol', title: 'Dash Module', tokens: 20 },
+                { id: 'file:src/a_b.js', kind: 'symbol', title: 'Underscore Module', tokens: 20 },
+                { id: 'skill:deploy', kind: 'skill', title: 'Deploy Skill', tokens: 30 },
+                { id: 'tool:audit_log', kind: 'mcp_tool', title: 'Audit Log Tool', tokens: 25 },
+                { id: 'adr:ADR-500', kind: 'adr', title: 'ADR-500', tokens: 15 }
+            ],
+            edges: [
+                { from: 'skill:deploy', to: 'tool:audit_log', type: 'IMPACTS' }
+            ]
+        });
+        assert.equal(syncRes.ok, true);
+        assert.equal(syncRes.data.entityCount, 5);
+
+        const skillRule = await adapter.recordActiveRule({
+            targetLogicalId: 'skill:deploy',
+            decisionLogicalId: 'adr:ADR-500',
+            title: 'ADR-500 Deploy Guard',
+            effectiveAt: '2026-10-01T00:00:00Z'
+        });
+        assert.equal(skillRule.ok, true);
+
+        const toolRule = await adapter.recordActiveRule({
+            targetLogicalId: 'tool:audit_log',
+            decisionLogicalId: 'adr:ADR-501',
+            title: 'ADR-501 Audit Rule',
+            effectiveAt: '2026-10-02T00:00:00Z'
+        });
+        assert.equal(toolRule.ok, true);
+    });
 });

@@ -58,6 +58,37 @@ export const METRIC_GRAPH_EDGE_TYPES = Object.freeze([
 
 const SAFE_KEY_RE = /^[a-zA-Z0-9._:-]{1,96}$/;
 
+function canonicalMetricKey(rawKey) {
+    return String(rawKey ?? '').trim().replace(/^metric:/, '');
+}
+
+function metricLogicalIdFor(rawKey) {
+    const key = canonicalMetricKey(rawKey);
+    return key ? `metric:${key}` : '';
+}
+
+function cloneMetricValue(val) {
+    if (val === null || val === undefined || typeof val !== 'object') {
+        return val;
+    }
+    if (typeof structuredClone === 'function') {
+        try {
+            return structuredClone(val);
+        } catch {
+            // Fall back to safe structural clone below
+        }
+    }
+    if (Array.isArray(val)) {
+        return val.map((item) => cloneMetricValue(item));
+    }
+    const copy = {};
+    for (const [k, v] of Object.entries(val)) {
+        if (FORBIDDEN_OBJECT_KEYS.has(k)) continue;
+        copy[k] = cloneMetricValue(v);
+    }
+    return copy;
+}
+
 function stableSerializeValue(val) {
     if (val === null || val === undefined) return 'null';
     if (typeof val === 'number' || typeof val === 'boolean') return JSON.stringify(val);
@@ -99,7 +130,7 @@ function evaluateDerivedMetricsTopologically(baseValues, derivedDefs = []) {
     const resolved = Object.create(null);
     for (const [k, v] of Object.entries(baseValues || {})) {
         if (FORBIDDEN_OBJECT_KEYS.has(k)) continue;
-        resolved[k] = v;
+        resolved[k] = cloneMetricValue(v);
     }
 
     if (!Array.isArray(derivedDefs) || derivedDefs.length === 0) {
@@ -107,11 +138,38 @@ function evaluateDerivedMetricsTopologically(baseValues, derivedDefs = []) {
     }
 
     const defByKey = new Map();
+    const seenCanonicalDerived = new Set();
+    const baseCanonicalSet = new Set(Object.keys(resolved).map((k) => canonicalMetricKey(k)));
     for (const def of derivedDefs) {
         if (!def || typeof def.key !== 'string' || !SAFE_KEY_RE.test(def.key)) {
             return {
                 ok: false,
                 error: { code: 'INVALID_DERIVED_KEY', message: `Invalid derived metric key: ${String(def?.key)}` }
+            };
+        }
+        const canonKey = canonicalMetricKey(def.key);
+        if (!canonKey) {
+            return {
+                ok: false,
+                error: { code: 'INVALID_DERIVED_KEY', message: `Invalid derived metric key: ${String(def.key)}` }
+            };
+        }
+        if (Object.hasOwn(resolved, def.key) || baseCanonicalSet.has(canonKey)) {
+            return {
+                ok: false,
+                error: {
+                    code: 'METRIC_KEY_COLLISION',
+                    message: `Derived metric "${def.key}" collides with an existing base metric key`
+                }
+            };
+        }
+        if (defByKey.has(def.key) || seenCanonicalDerived.has(canonKey)) {
+            return {
+                ok: false,
+                error: {
+                    code: 'DUPLICATE_DERIVED_KEY',
+                    message: `Duplicate derived metric key: "${def.key}"`
+                }
             };
         }
         if (typeof def.compute !== 'function') {
@@ -120,11 +178,18 @@ function evaluateDerivedMetricsTopologically(baseValues, derivedDefs = []) {
                 error: { code: 'INVALID_DERIVED_COMPUTE', message: `Derived metric "${def.key}" missing compute()` }
             };
         }
+        seenCanonicalDerived.add(canonKey);
         defByKey.set(def.key, {
             key: def.key,
+            canonKey,
             dependsOn: Array.isArray(def.dependsOn) ? def.dependsOn.map(String) : [],
             compute: def.compute
         });
+    }
+
+    const derivedByCanon = new Map();
+    for (const [k, def] of defByKey.entries()) {
+        derivedByCanon.set(def.canonKey, k);
     }
 
     const inDegree = new Map();
@@ -132,11 +197,13 @@ function evaluateDerivedMetricsTopologically(baseValues, derivedDefs = []) {
     for (const [key, def] of defByKey.entries()) {
         let deg = 0;
         for (const dep of def.dependsOn) {
-            if (defByKey.has(dep)) {
+            const depCanon = canonicalMetricKey(dep);
+            if (defByKey.has(dep) || derivedByCanon.has(depCanon)) {
+                const targetDepKey = defByKey.has(dep) ? dep : derivedByCanon.get(depCanon);
                 deg += 1;
-                if (!dependents.has(dep)) dependents.set(dep, []);
-                dependents.get(dep).push(key);
-            } else if (!(dep in resolved)) {
+                if (!dependents.has(targetDepKey)) dependents.set(targetDepKey, []);
+                dependents.get(targetDepKey).push(key);
+            } else if (!(dep in resolved) && !baseCanonicalSet.has(depCanon)) {
                 return {
                     ok: false,
                     error: {
@@ -160,7 +227,7 @@ function evaluateDerivedMetricsTopologically(baseValues, derivedDefs = []) {
         const current = queue.shift();
         order.push(current);
         const def = defByKey.get(current);
-        resolved[current] = def.compute({ ...resolved });
+        resolved[current] = cloneMetricValue(def.compute(cloneMetricValue(resolved)));
 
         for (const nextKey of dependents.get(current) || []) {
             const nextDeg = (inDegree.get(nextKey) || 0) - 1;
@@ -200,10 +267,21 @@ export function compileMetricPropagationGraph(input = {}) {
         typeof input.namespace === 'string' && input.namespace.trim()
             ? input.namespace.trim()
             : 'portfolio-telemetry';
-    const recordedAt =
+    const recordedAtRaw =
         typeof input.recordedAt === 'string' && input.recordedAt.trim()
             ? input.recordedAt.trim()
             : new Date().toISOString();
+    const recordedCheck = normalizeOptionalTimestamp(recordedAtRaw);
+    if (!recordedCheck.ok || recordedCheck.targetMs === null) {
+        return errorEnvelope(
+            'INVALID_RECORDED_AT',
+            `Invalid recordedAt timestamp: ${recordedCheck.error || recordedAtRaw}`,
+            { recordedAt: recordedAtRaw },
+            TOOL_NAME
+        );
+    }
+    const recordedAt = recordedAtRaw;
+    const recordedAtMs = recordedCheck.targetMs;
 
     const sources = Array.isArray(input.sources) ? input.sources : [];
     const rawBase = input.baseMetrics && typeof input.baseMetrics === 'object' ? input.baseMetrics : {};
@@ -214,15 +292,29 @@ export function compileMetricPropagationGraph(input = {}) {
 
     const baseValues = Object.create(null);
     const metricMeta = new Map();
+    const seenBaseCanonical = new Set();
 
     for (const [key, entry] of Object.entries(rawBase)) {
         if (FORBIDDEN_OBJECT_KEYS.has(key)) continue;
         if (!SAFE_KEY_RE.test(key)) {
             return errorEnvelope('INVALID_METRIC_KEY', `Invalid base metric key: "${key}"`, { key }, TOOL_NAME);
         }
+        const canonKey = canonicalMetricKey(key);
+        if (!canonKey) {
+            return errorEnvelope('INVALID_METRIC_KEY', `Invalid base metric key: "${key}"`, { key }, TOOL_NAME);
+        }
+        if (seenBaseCanonical.has(canonKey)) {
+            return errorEnvelope(
+                'METRIC_KEY_COLLISION',
+                `Base metric key "${key}" collides with an existing metric key after prefix normalization`,
+                { key },
+                TOOL_NAME
+            );
+        }
+        seenBaseCanonical.add(canonKey);
         const isDescriptor =
             entry && typeof entry === 'object' && !Array.isArray(entry) && Object.hasOwn(entry, 'value');
-        const value = isDescriptor ? entry.value : entry;
+        const value = cloneMetricValue(isDescriptor ? entry.value : entry);
         baseValues[key] = value;
         metricMeta.set(key, {
             key,
@@ -251,12 +343,14 @@ export function compileMetricPropagationGraph(input = {}) {
     const resolvedValues = derivedEval.values;
     const nodes = [];
     const edges = [];
+    const obsoleteEdges = [];
     const nextLedger = {};
     const changedMetricKeys = [];
 
     const addNode = (node) => {
         nodes.push({
             ...node,
+            namespace: safeNamespace,
             surrogateId: surrogateVertexId(safeNamespace, node.logicalId)
         });
     };
@@ -281,22 +375,29 @@ export function compileMetricPropagationGraph(input = {}) {
 
     // 2. MetricKey + temporal MetricFact (:SUPERSEDES) nodes & edges
     for (const [key, meta] of metricMeta.entries()) {
-        const metricLogicalId = `metric:${key}`;
-        const val = resolvedValues[key];
+        const canonKey = canonicalMetricKey(key);
+        const metricLogicalId = metricLogicalIdFor(key);
+        const val = cloneMetricValue(resolvedValues[key]);
         const serialized = stableSerializeValue(val);
 
-        const priorChain = Array.isArray(prevHistory[key])
-            ? prevHistory[key].map((item) => ({ ...item }))
-            : [];
+        const rawPriorList = Array.isArray(prevHistory[key])
+            ? prevHistory[key]
+            : Array.isArray(prevHistory[canonKey])
+              ? prevHistory[canonKey]
+              : [];
+        const priorChain = rawPriorList.map((item) => ({
+            ...item,
+            value: cloneMetricValue(item.value)
+        }));
         const activeIdx = priorChain.findIndex((f) => f.isCurrent !== false);
         const activePrior = activeIdx >= 0 ? priorChain[activeIdx] : null;
 
         let activeFact = activePrior;
         if (!activePrior) {
-            const factId = `fact:${key}@v1-${shortValueHash(serialized)}`;
+            const factId = `fact:${canonKey}@v1-${shortValueHash(serialized)}`;
             activeFact = {
                 factId,
-                value: val,
+                value: cloneMetricValue(val),
                 serialized,
                 recordedAt,
                 isCurrent: true,
@@ -307,15 +408,31 @@ export function compileMetricPropagationGraph(input = {}) {
             priorChain.push(activeFact);
             changedMetricKeys.push(key);
         } else if (activePrior.serialized !== serialized) {
+            const priorCheck = normalizeOptionalTimestamp(activePrior.recordedAt);
+            if (priorCheck.ok && priorCheck.targetMs !== null && recordedAtMs < priorCheck.targetMs) {
+                return errorEnvelope(
+                    'OUT_OF_ORDER_METRIC_UPDATE',
+                    `Metric "${key}" update (${recordedAt}) precedes latest recorded fact (${activePrior.recordedAt})`,
+                    { key, recordedAt, latestRecordedAt: activePrior.recordedAt },
+                    TOOL_NAME
+                );
+            }
             const seq = priorChain.length + 1;
-            const factId = `fact:${key}@v${seq}-${shortValueHash(serialized)}`;
+            const factId = `fact:${canonKey}@v${seq}-${shortValueHash(serialized)}`;
             activePrior.isCurrent = false;
             activePrior.retiredAt = recordedAt;
             activePrior.supersededBy = factId;
 
+            obsoleteEdges.push({
+                from: metricLogicalId,
+                to: activePrior.factId,
+                type: 'CURRENT_FACT',
+                reason: 'superseded_fact'
+            });
+
             activeFact = {
                 factId,
-                value: val,
+                value: cloneMetricValue(val),
                 serialized,
                 recordedAt,
                 isCurrent: true,
@@ -364,7 +481,7 @@ export function compileMetricPropagationGraph(input = {}) {
         for (const depKey of meta.dependsOn) {
             edges.push({
                 from: metricLogicalId,
-                to: `metric:${depKey}`,
+                to: metricLogicalIdFor(depKey),
                 type: 'DERIVED_FROM'
             });
         }
@@ -440,20 +557,46 @@ export function compileMetricPropagationGraph(input = {}) {
         });
 
         for (const mKey of boundMetrics) {
+            const mLogicalId = metricLogicalIdFor(mKey);
             if (isPinned) {
                 edges.push({
                     from: slotLogicalId,
-                    to: `metric:${mKey}`,
+                    to: mLogicalId,
                     type: 'PINNED_AS_OF'
                 });
             } else {
                 edges.push({
-                    from: `metric:${mKey}`,
+                    from: mLogicalId,
                     to: slotLogicalId,
                     type: 'RENDERS_LIVE'
                 });
             }
         }
+    }
+
+    if (Array.isArray(input.previousEdges) && input.previousEdges.length > 0) {
+        const currentEdgeKeys = new Set(edges.map((e) => `${e.from}|${e.type}|${e.to}`));
+        const obsoleteEdgeKeys = new Set(obsoleteEdges.map((e) => `${e.from}|${e.type}|${e.to}`));
+        for (const prevEdge of input.previousEdges) {
+            if (!prevEdge || (prevEdge.type !== 'CURRENT_FACT' && prevEdge.type !== 'RENDERS_LIVE')) {
+                continue;
+            }
+            const k = `${prevEdge.from}|${prevEdge.type}|${prevEdge.to}`;
+            if (!currentEdgeKeys.has(k) && !obsoleteEdgeKeys.has(k)) {
+                obsoleteEdgeKeys.add(k);
+                obsoleteEdges.push({
+                    from: prevEdge.from,
+                    to: prevEdge.to,
+                    type: prevEdge.type,
+                    reason: 'removed_or_pinned'
+                });
+            }
+        }
+    }
+
+    const clonedResolvedValues = {};
+    for (const [k, v] of Object.entries(resolvedValues)) {
+        clonedResolvedValues[k] = cloneMetricValue(v);
     }
 
     return okEnvelope(
@@ -464,7 +607,8 @@ export function compileMetricPropagationGraph(input = {}) {
             recordedAt,
             nodes,
             edges,
-            resolvedValues: { ...resolvedValues },
+            obsoleteEdges,
+            resolvedValues: clonedResolvedValues,
             changedMetricKeys,
             ledger: nextLedger
         }
@@ -515,8 +659,8 @@ export function traverseImpactedSurfaceSlots(compiledGraph, seedMetricKeys) {
     const impactedMetricLogicalIds = new Set();
     const bfsQueue = [];
     for (const key of seeds) {
-        const logicalId = key.startsWith('metric:') ? key : `metric:${key}`;
-        if (!impactedMetricLogicalIds.has(logicalId)) {
+        const logicalId = metricLogicalIdFor(key);
+        if (logicalId && !impactedMetricLogicalIds.has(logicalId)) {
             impactedMetricLogicalIds.add(logicalId);
             bfsQueue.push(logicalId);
         }
@@ -683,7 +827,9 @@ export async function syncMetricGraphToHydra(compiledGraph, hydraClient, options
         );
     }
 
+    const ns = compiledGraph.namespace || 'portfolio-telemetry';
     const syncRes = await hydraClient.syncGraphSnapshot({
+        namespace: ns,
         nodes: compiledGraph.nodes,
         edges: compiledGraph.edges
     });
@@ -695,6 +841,7 @@ export async function syncMetricGraphToHydra(compiledGraph, hydraClient, options
     const liveSynced = Boolean(syncRes.data?.liveSynced);
     const verifyKeys = Array.isArray(options.verifyMetricKeys) ? options.verifyMetricKeys : [];
     const hydraVerifiedSlots = [];
+    let obsoleteEdgesRemoved = 0;
 
     const queryFn =
         typeof hydraClient.queryCypher === 'function'
@@ -703,19 +850,41 @@ export async function syncMetricGraphToHydra(compiledGraph, hydraClient, options
               ? hydraClient.queryOpenCypher.bind(hydraClient)
               : null;
 
+    const obsoleteToClean = [
+        ...(Array.isArray(compiledGraph.obsoleteEdges) ? compiledGraph.obsoleteEdges : []),
+        ...(Array.isArray(options.obsoleteEdges) ? options.obsoleteEdges : [])
+    ];
+    if (liveSynced && queryFn && obsoleteToClean.length > 0) {
+        const seenObsolete = new Set();
+        for (const edge of obsoleteToClean) {
+            if (!edge || (edge.type !== 'CURRENT_FACT' && edge.type !== 'RENDERS_LIVE')) continue;
+            const key = `${edge.from}|${edge.type}|${edge.to}`;
+            if (seenObsolete.has(key)) continue;
+            seenObsolete.add(key);
+            const fromVid = surrogateVertexId(ns, edge.from);
+            const toVid = surrogateVertexId(ns, edge.to);
+            const delRes = await queryFn(
+                `MATCH (a:GraphNode {id: $fromId, namespace: $ns})-[r:${edge.type}]->(b:GraphNode {id: $toId, namespace: $ns}) DELETE r`,
+                { fromId: fromVid, toId: toVid, ns }
+            );
+            if (delRes?.ok) {
+                obsoleteEdgesRemoved += 1;
+            }
+        }
+    }
+
     if (liveSynced && verifyKeys.length > 0 && queryFn) {
-        const ns = compiledGraph.namespace || 'portfolio-telemetry';
         for (const rawKey of verifyKeys.slice(0, 8)) {
-            const metricLogicalId = rawKey.startsWith('metric:') ? rawKey : `metric:${rawKey}`;
+            const metricLogicalId = metricLogicalIdFor(rawKey);
             const metricVertexId = surrogateVertexId(ns, metricLogicalId);
             const queryRes = await queryFn(
-                'MATCH (m:GraphNode {id: $id})-[:RENDERS_LIVE]->(s:GraphNode) RETURN s.logicalId AS slotId, s.path AS filePath',
-                { id: metricVertexId }
+                'MATCH (m:GraphNode {id: $id, namespace: $ns})-[:RENDERS_LIVE]->(s:GraphNode) RETURN s.logicalId AS slotId, s.path AS filePath',
+                { id: metricVertexId, ns }
             );
             if (queryRes.ok && Array.isArray(queryRes.data?.records)) {
                 for (const rec of queryRes.data.records) {
                     hydraVerifiedSlots.push({
-                        metricKey: metricLogicalId.replace(/^metric:/, ''),
+                        metricKey: canonicalMetricKey(metricLogicalId),
                         slotId: String(rec.slotId || '').replace(/^slot:/, ''),
                         file: String(rec.filePath || '')
                     });
@@ -732,6 +901,8 @@ export async function syncMetricGraphToHydra(compiledGraph, hydraClient, options
                 : 'Retained metric propagation graph in embedded fallback mode',
             {
                 ...syncRes.data,
+                namespace: ns,
+                obsoleteEdgesRemoved,
                 hydraVerifiedSlots
             }
         )

@@ -61,12 +61,30 @@ export function decodeHydraCell(cell) {
             lowerType === 'int' ||
             lowerType === 'integer' ||
             lowerType === 'int64' ||
-            lowerType === 'uint64' ||
-            lowerType === 'float' ||
-            lowerType === 'float64' ||
-            lowerType === 'double' ||
-            lowerType === 'number'
+            lowerType === 'uint64'
         ) {
+            if (typeof record.value === 'number') return record.value;
+            if (typeof record.value === 'string') {
+                const trimmed = record.value.trim();
+                if (/^-?\d+$/.test(trimmed)) {
+                    try {
+                        const big = BigInt(trimmed);
+                        if (
+                            big >= BigInt(Number.MIN_SAFE_INTEGER) &&
+                            big <= BigInt(Number.MAX_SAFE_INTEGER)
+                        ) {
+                            return Number(trimmed);
+                        }
+                        return trimmed;
+                    } catch {
+                        return trimmed;
+                    }
+                }
+            }
+            const parsedNum = Number(record.value);
+            return Number.isFinite(parsedNum) ? parsedNum : record.value ?? null;
+        }
+        if (lowerType === 'float' || lowerType === 'float64' || lowerType === 'double' || lowerType === 'number') {
             if (typeof record.value === 'number') return record.value;
             const parsedNum = Number(record.value);
             return Number.isFinite(parsedNum) ? parsedNum : record.value ?? null;
@@ -639,8 +657,8 @@ export function createHydraOpenCypherClient(options = {}) {
             const logicalId = String(rawNode.logicalId ?? rawNode.id ?? '').trim();
             if (!logicalId) continue;
             const hasMatchingPrecomputedId =
-                (!rawNode.namespace || String(rawNode.namespace).trim() === effectiveNamespace) &&
-                effectiveNamespace === safeNamespace;
+                String(rawNode.namespace || '').trim() === effectiveNamespace ||
+                (!rawNode.namespace && effectiveNamespace === safeNamespace);
             const vertexId =
                 hasMatchingPrecomputedId &&
                 Number.isSafeInteger(rawNode.surrogateId) &&
@@ -734,14 +752,14 @@ export function createHydraOpenCypherClient(options = {}) {
             edgeOps.push({
                 cypher: `MERGE (a:GraphNode {id: $fromId, namespace: $ns, logicalId: $fromLogicalId})-[:${safeType}]->(b:GraphNode {id: $toId, namespace: $ns, logicalId: $toLogicalId})`,
                 parameters: {
-                    ns: safeNamespace,
+                    ns: effectiveNamespace,
                     fromId:
                         vertexIdByLogicalId.get(fromLogicalId) ??
-                        surrogateVertexId(safeNamespace, fromLogicalId),
+                        surrogateVertexId(effectiveNamespace, fromLogicalId),
                     fromLogicalId,
                     toId:
                         vertexIdByLogicalId.get(toLogicalId) ??
-                        surrogateVertexId(safeNamespace, toLogicalId),
+                        surrogateVertexId(effectiveNamespace, toLogicalId),
                     toLogicalId,
                 },
             });
@@ -835,6 +853,8 @@ export function createHydraOpenCypherClient(options = {}) {
 
         const remainingNodes = firstIsNode ? nodeOps.slice(1) : [];
         let trippedError = null;
+        let failedOps = 0;
+        let firstError = null;
 
         for (let i = 0; i < remainingNodes.length; i += DEFAULT_SYNC_CONCURRENCY) {
             const chunk = remainingNodes.slice(i, i + DEFAULT_SYNC_CONCURRENCY);
@@ -844,8 +864,14 @@ export function createHydraOpenCypherClient(options = {}) {
             for (const res of results) {
                 if (res.ok) {
                     nodesWritten += 1;
-                } else if (!trippedError && isTransportTripError(res.error?.code)) {
-                    trippedError = res.error;
+                } else {
+                    failedOps += 1;
+                    if (!firstError) {
+                        firstError = res.error || { code: 'HYDRADB_QUERY_ERROR', message: 'Node write failed' };
+                    }
+                    if (!trippedError && isTransportTripError(res.error?.code)) {
+                        trippedError = res.error;
+                    }
                 }
             }
             if (trippedError) break;
@@ -861,8 +887,14 @@ export function createHydraOpenCypherClient(options = {}) {
                 for (const res of results) {
                     if (res.ok) {
                         edgesWritten += 1;
-                    } else if (!trippedError && isTransportTripError(res.error?.code)) {
-                        trippedError = res.error;
+                    } else {
+                        failedOps += 1;
+                        if (!firstError) {
+                            firstError = res.error || { code: 'HYDRADB_QUERY_ERROR', message: 'Edge write failed' };
+                        }
+                        if (!trippedError && isTransportTripError(res.error?.code)) {
+                            trippedError = res.error;
+                        }
                     }
                 }
                 if (trippedError) break;
@@ -880,11 +912,36 @@ export function createHydraOpenCypherClient(options = {}) {
                     graphId: safeGraphId,
                     nodesWritten,
                     edgesWritten,
+                    failedOps,
+                    errorCode: trippedError.code || 'FETCH_FAILED',
                     cypherStatements,
                     lastBookmark,
                     lastReadEpoch,
                     fallbackReason: /** @type {string} */ (
                         scrubSensitiveStrings(trippedError.message || 'Transport interrupted')
+                    ),
+                    latencyMs,
+                }
+            );
+        }
+
+        if (failedOps > 0) {
+            return okEnvelope(
+                TOOL_NAME,
+                `Partial HydraDB sync failure (${failedOps} failed op(s); ${nodesWritten} node(s) and ${edgesWritten} edge(s) written)`,
+                {
+                    liveSynced: false,
+                    mode: 'hydradb_partial_failure',
+                    graphId: safeGraphId,
+                    nodesWritten,
+                    edgesWritten,
+                    failedOps,
+                    errorCode: firstError?.code || 'HYDRADB_QUERY_ERROR',
+                    cypherStatements,
+                    lastBookmark,
+                    lastReadEpoch,
+                    fallbackReason: /** @type {string} */ (
+                        scrubSensitiveStrings(firstError?.message || 'One or more snapshot writes failed')
                     ),
                     latencyMs,
                 }
@@ -900,6 +957,7 @@ export function createHydraOpenCypherClient(options = {}) {
                 graphId: safeGraphId,
                 nodesWritten,
                 edgesWritten,
+                failedOps: 0,
                 cypherStatements,
                 lastBookmark,
                 lastReadEpoch,
@@ -1011,6 +1069,18 @@ export function createHydraOpenCypherClient(options = {}) {
         const executedStatements = new Set();
         const discoveredSet = new Set();
         const allRecords = [];
+        const failedQueries = [];
+
+        const recordFailedQuery = (relation, anchor, error) => {
+            failedQueries.push({
+                relation,
+                anchor,
+                code: error?.code || 'HYDRADB_QUERY_ERROR',
+                message: /** @type {string} */ (
+                    scrubSensitiveStrings(error?.message || 'Secondary traversal query failed')
+                ),
+            });
+        };
 
         const recordDiscovered = (candidate) => {
             if (typeof candidate === 'string') {
@@ -1109,7 +1179,10 @@ export function createHydraOpenCypherClient(options = {}) {
         const envCandidateSet = new Set();
 
         for (const { task, res } of phase1Out) {
-            if (!res.ok) continue;
+            if (!res.ok) {
+                recordFailedQuery(task.relation, task.anchor, res.error);
+                continue;
+            }
             for (const rec of res.data.records) {
                 if (task.relation === 'IMPACTS') {
                     recordDiscovered(rec.logicalId);
@@ -1130,19 +1203,24 @@ export function createHydraOpenCypherClient(options = {}) {
             }
         }
 
-        // If a PR/Incident seed touched code symbols, expand :IMPACTS*1..hops from those symbols too.
+        // If a PR/Incident seed touched code symbols, expand :IMPACTS*1..remainingHops from those symbols too.
         const extraImpactSeeds = touchedFromSeeds.filter((id) => !seenSeeds.has(id)).slice(0, 8);
-        if (extraImpactSeeds.length > 0) {
+        const remainingHopsAfterTouch = hops - 1;
+        if (extraImpactSeeds.length > 0 && remainingHopsAfterTouch > 0) {
+            const cypherExtraImpacts = `MATCH (s:GraphNode {id: $seedId})-[:IMPACTS*1..${remainingHopsAfterTouch}]->(d:GraphNode) WHERE d.id <> $seedId RETURN d.id AS vertexId, d.logicalId AS logicalId, d.kind AS kind, d.title AS title, d.isCurrent AS isCurrent`;
             const extraOut = await runBatch(
                 extraImpactSeeds.map((id) => ({
                     relation: 'IMPACTS',
                     anchor: id,
-                    cypher: cypherImpacts,
+                    cypher: cypherExtraImpacts,
                     parameters: { seedId: surrogateVertexId(safeNamespace, id) },
                 }))
             );
             for (const { task, res } of extraOut) {
-                if (!res.ok) continue;
+                if (!res.ok) {
+                    recordFailedQuery(task.relation, task.anchor, res.error);
+                    continue;
+                }
                 for (const rec of res.data.records) {
                     recordDiscovered(rec.logicalId);
                     allRecords.push({ relation: task.relation, anchor: task.anchor, ...rec });
@@ -1197,7 +1275,10 @@ export function createHydraOpenCypherClient(options = {}) {
         const docCandidateSet = new Set(cleanSeeds);
 
         for (const { task, res } of phase2Out) {
-            if (!res.ok) continue;
+            if (!res.ok) {
+                recordFailedQuery(task.relation, task.anchor, res.error);
+                continue;
+            }
             for (const rec of res.data.records) {
                 if (task.relation === 'GOVERNS') {
                     recordDiscovered(rec.govId);
@@ -1237,7 +1318,10 @@ export function createHydraOpenCypherClient(options = {}) {
                 }))
             );
             for (const { task, res } of envOut) {
-                if (!res.ok) continue;
+                if (!res.ok) {
+                    recordFailedQuery(task.relation, task.anchor, res.error);
+                    continue;
+                }
                 for (const rec of res.data.records) {
                     recordDiscovered(rec.linkedId);
                     allRecords.push({ relation: task.relation, anchor: task.anchor, ...rec });
@@ -1274,7 +1358,10 @@ export function createHydraOpenCypherClient(options = {}) {
             const supOut = await runBatch(supTasks);
             const nextFrontier = [];
             for (const { task, res } of supOut) {
-                if (!res.ok) continue;
+                if (!res.ok) {
+                    recordFailedQuery(task.relation, task.anchor, res.error);
+                    continue;
+                }
                 for (const rec of res.data.records) {
                     if (task.relation === 'SUPERSEDES' && typeof rec.newerId === 'string') {
                         const newerTrimmed = rec.newerId.trim();
@@ -1299,12 +1386,17 @@ export function createHydraOpenCypherClient(options = {}) {
         const cypherStatements = [...executedStatements];
         const discoveredLogicalIds = [...discoveredSet];
         const latencyMs = Number((performance.now() - startedAt).toFixed(2));
+        const partial = failedQueries.length > 0;
 
         return okEnvelope(
             TOOL_NAME,
-            `Traversed ${discoveredLogicalIds.length} node(s) across HydraDB v0.4.0 in ${latencyMs}ms`,
+            partial
+                ? `Traversed ${discoveredLogicalIds.length} node(s) across HydraDB v0.4.0 with ${failedQueries.length} failed secondary query/queries in ${latencyMs}ms`
+                : `Traversed ${discoveredLogicalIds.length} node(s) across HydraDB v0.4.0 in ${latencyMs}ms`,
             {
                 liveQueried: true,
+                partial,
+                failedQueries,
                 mode: 'hydradb_opencypher_live',
                 graphId: safeGraphId,
                 cypherStatements,
@@ -1387,8 +1479,8 @@ export function createHydraOpenCypherClient(options = {}) {
             const logicalId = String(rawNode.logicalId ?? rawNode.id ?? '').trim();
             if (!logicalId) continue;
             const hasMatchingPrecomputedId =
-                (!rawNode.namespace || String(rawNode.namespace).trim() === effectiveNamespace) &&
-                effectiveNamespace === safeNamespace;
+                String(rawNode.namespace || '').trim() === effectiveNamespace ||
+                (!rawNode.namespace && effectiveNamespace === safeNamespace);
             const vertexId =
                 hasMatchingPrecomputedId &&
                 Number.isSafeInteger(rawNode.surrogateId) &&
@@ -1595,6 +1687,8 @@ export function createHydraOpenCypherClient(options = {}) {
         recordKind(first.kind);
 
         let trippedError = null;
+        let failedOps = 0;
+        let firstError = null;
         const remaining = allOps.slice(1);
         for (let i = 0; i < remaining.length; i += DEFAULT_SYNC_CONCURRENCY) {
             const chunk = remaining.slice(i, i + DEFAULT_SYNC_CONCURRENCY);
@@ -1605,8 +1699,14 @@ export function createHydraOpenCypherClient(options = {}) {
                 const res = results[j];
                 if (res.ok) {
                     recordKind(chunk[j].kind);
-                } else if (!trippedError && isTransportTripError(res.error?.code)) {
-                    trippedError = res.error;
+                } else {
+                    failedOps += 1;
+                    if (!firstError) {
+                        firstError = res.error || { code: 'HYDRADB_QUERY_ERROR', message: 'Delta write failed' };
+                    }
+                    if (!trippedError && isTransportTripError(res.error?.code)) {
+                        trippedError = res.error;
+                    }
                 }
             }
             if (trippedError) break;
@@ -1624,11 +1724,37 @@ export function createHydraOpenCypherClient(options = {}) {
                     nodesUpserted,
                     edgesUpserted,
                     nodesTombstoned,
+                    failedOps,
+                    errorCode: trippedError.code || 'FETCH_FAILED',
                     cypherStatements,
                     lastBookmark,
                     lastReadEpoch,
                     fallbackReason: /** @type {string} */ (
                         scrubSensitiveStrings(trippedError.message || 'Transport interrupted')
+                    ),
+                    latencyMs,
+                }
+            );
+        }
+
+        if (failedOps > 0) {
+            return okEnvelope(
+                TOOL_NAME,
+                `Partial HydraDB delta failure (${failedOps} failed op(s); ${nodesUpserted} upserted, ${edgesUpserted} edges, ${nodesTombstoned} tombstoned)`,
+                {
+                    liveSynced: false,
+                    mode: 'hydradb_partial_failure',
+                    graphId: safeGraphId,
+                    nodesUpserted,
+                    edgesUpserted,
+                    nodesTombstoned,
+                    failedOps,
+                    errorCode: firstError?.code || 'HYDRADB_QUERY_ERROR',
+                    cypherStatements,
+                    lastBookmark,
+                    lastReadEpoch,
+                    fallbackReason: /** @type {string} */ (
+                        scrubSensitiveStrings(firstError?.message || 'One or more delta writes failed')
                     ),
                     latencyMs,
                 }
@@ -1645,6 +1771,7 @@ export function createHydraOpenCypherClient(options = {}) {
                 nodesUpserted,
                 edgesUpserted,
                 nodesTombstoned,
+                failedOps: 0,
                 cypherStatements,
                 lastBookmark,
                 lastReadEpoch,

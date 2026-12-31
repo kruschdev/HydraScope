@@ -1029,3 +1029,353 @@ test('8. Wave 10.1 Hardening: query-only no-sync, clean re-ingest, 512-brick cap
     assert.equal(limitRes.ok, false);
     assert.equal(limitRes.error.code, 'SNAPSHOT_LIMIT_EXCEEDED');
 });
+
+test('9. R01 regressions: Brick Ontology org isolation, path format, undated retirement, historical facet filtering, term maps, converging BFS, and cycle index', async () => {
+    const HASH_SHARED = 'deadbeef'.repeat(8);
+    const HASH_V1 = '12121212'.repeat(8);
+    const HASH_V2 = '34343434'.repeat(8);
+
+    // #10: Identical brickId@hash across orgs are isolated (never merge properties or edges)
+    const crossOrgSnap = {
+        bricks: [
+            {
+                brickId: 'shared-widget',
+                orgId: 'alpha',
+                name: 'Alpha Widget',
+                sourceHash: HASH_SHARED,
+                ontology: { stacks: ['node-esm'], producesPorts: ['ledger_event'], validFrom: '2026-09-01' },
+            },
+            {
+                brickId: 'shared-widget',
+                orgId: 'beta',
+                name: 'Beta Widget',
+                sourceHash: HASH_SHARED,
+                ontology: { stacks: ['python-fastapi'], producesPorts: ['audit_record'], validFrom: '2026-09-01' },
+            },
+        ],
+    };
+    const crossOrgCompiled = compileExchangeSnapshotToHydraGraph(crossOrgSnap);
+    assert.equal(crossOrgCompiled.ok, true);
+    const widgetNodes = crossOrgCompiled.data.nodes.filter((n) => n.brickId === 'shared-widget');
+    assert.equal(widgetNodes.length, 2);
+    assert.notEqual(widgetNodes[0].id, widgetNodes[1].id);
+
+    // #10 (Mode 1 pre-compiled conflict fails closed)
+    const conflictMode1 = compileExchangeSnapshotToHydraGraph({
+        nodes: [
+            { id: `brick:dup@${HASH_SHARED}`, kind: 'brick', orgId: 'alpha', title: 'A' },
+            { id: `brick:dup@${HASH_SHARED}`, kind: 'brick', orgId: 'beta', title: 'B' },
+        ],
+        edges: [],
+    });
+    assert.equal(conflictMode1.ok, false);
+    assert.equal(conflictMode1.error.code, 'BRICK_OWNERSHIP_CONFLICT');
+
+    // #12: Default ontology brick path avoids `@` email redaction mangling
+    assert.equal(widgetNodes[0].path.includes('[REDACTED_EMAIL]'), false);
+    assert.equal(widgetNodes[0].path.includes('@'), false);
+
+    // #13: Explicit isCurrent=false stays retired even when supersededBy target is unresolved
+    const unresolvedSup = compileExchangeSnapshotToHydraGraph({
+        bricks: [
+            {
+                brickId: 'legacy-undated',
+                orgId: 'alpha',
+                sourceHash: HASH_V1,
+                isCurrent: false,
+                supersededBy: `brick:missing@${HASH_V2}`,
+                ontology: { stacks: ['node-esm'] },
+            },
+        ],
+    });
+    assert.equal(unresolvedSup.ok, true);
+    const legacyNode = unresolvedSup.data.nodes.find((n) => n.brickId === 'legacy-undated');
+    assert.equal(legacyNode.isCurrent, false);
+
+    // #11: Automatic :GOVERNS links never cross org boundaries
+    const alphaRepo = {
+        workspaceName: 'alpha-app',
+        orgId: 'alpha',
+        nodes: [
+            {
+                id: 'file:bricks/shared-widget/index.js',
+                kind: 'code',
+                title: 'Alpha vendored widget',
+                path: 'bricks/shared-widget/index.js',
+                tokens: 10,
+                isCurrent: true,
+            },
+        ],
+        edges: [],
+        ontology: {
+            terms: { alphaWidget: ['file:bricks/shared-widget/index.js'] },
+            knownConcepts: ['alphaWidget'],
+            synonyms: {},
+        },
+    };
+    const mergedOrgIso = mergeOntologyIntoRepoGraph(alphaRepo, crossOrgCompiled.data);
+    assert.equal(mergedOrgIso.ok, true);
+    assert.equal(mergedOrgIso.data.governsLinks.length, 1);
+    const alphaBrickNode = widgetNodes.find((n) => n.orgId === 'alpha');
+    assert.equal(mergedOrgIso.data.governsLinks[0].from, alphaBrickNode.id);
+
+    // #15: Preserves repo ontology.terms -> nodeId mapping during merge
+    assert.equal(Array.isArray(mergedOrgIso.data.ontology.terms), false);
+    assert.deepEqual(mergedOrgIso.data.ontology.terms.alphaWidget, ['file:bricks/shared-widget/index.js']);
+
+    // #14: Historical ontology queries exclude inactive ports/stacks/channels/moeProfiles
+    const temporalFacetRes = await syncAndQueryBrickOntology({
+        snapshot: {
+            ports: [
+                { id: 'future_port', validFrom: '2026-11-01' },
+                { id: 'active_port', validFrom: '2026-09-01' },
+            ],
+            bricks: [
+                {
+                    brickId: 'facet-brick',
+                    sourceHash: HASH_V1,
+                    ontology: {
+                        stacks: ['node-esm'],
+                        producesPorts: ['active_port', 'future_port'],
+                        validFrom: '2026-09-01',
+                    },
+                },
+            ],
+        },
+        asOf: '2026-10-01',
+    });
+    assert.equal(temporalFacetRes.ok, true);
+    assert.deepEqual(temporalFacetRes.data.oneHopMatches[0].producesPorts, ['active_port']);
+
+    // #16: Converging multi-source BFS propagates governedByBrickIds from ALL bricks to shared downstream node
+    const convergingRes = await syncAndQueryBrickOntology({
+        snapshot: {
+            bricks: [
+                { brickId: 'brick-a', sourceHash: HASH_V1, governs: ['file:src/a.js'], ontology: { stacks: ['node-esm'] } },
+                { brickId: 'brick-b', sourceHash: HASH_V2, governs: ['file:src/b.js'], ontology: { stacks: ['node-esm'] } },
+            ],
+        },
+        baseRepoGraph: {
+            workspaceName: 'converge',
+            nodes: [
+                { id: 'file:src/a.js', kind: 'code', path: 'src/a.js', tokens: 5, isCurrent: true },
+                { id: 'file:src/b.js', kind: 'code', path: 'src/b.js', tokens: 5, isCurrent: true },
+                { id: 'file:src/mid.js', kind: 'code', path: 'src/mid.js', tokens: 5, isCurrent: true },
+                { id: 'file:src/sink.js', kind: 'code', path: 'src/sink.js', tokens: 5, isCurrent: true },
+            ],
+            edges: [
+                { from: 'file:src/a.js', to: 'file:src/mid.js', type: 'IMPACTS' },
+                { from: 'file:src/b.js', to: 'file:src/mid.js', type: 'IMPACTS' },
+                { from: 'file:src/mid.js', to: 'file:src/sink.js', type: 'IMPACTS' },
+            ],
+        },
+        targetStack: 'node-esm',
+        maxHops: 3,
+    });
+    assert.equal(convergingRes.ok, true);
+    const sinkCaller = convergingRes.data.downstreamRepoCallers.find((c) => c.id === 'file:src/sink.js');
+    assert.ok(sinkCaller);
+    assert.equal(sinkCaller.governedByBrickIds.length, 2);
+
+    // #17: Cycle detection blocks A -> B -> A supersedes loop cleanly
+    const cyclicSup = compileExchangeSnapshotToHydraGraph({
+        bricks: [
+            { brickId: 'cyc-a', sourceHash: HASH_V1, ontology: { supersedes: [HASH_V2], validFrom: '2026-10-01' } },
+            { brickId: 'cyc-b', sourceHash: HASH_V2, ontology: { supersedes: [HASH_V1], validFrom: '2026-10-02' } },
+        ],
+    });
+    assert.equal(cyclicSup.ok, true);
+    assert.equal(cyclicSup.data.edges.filter((e) => e.type === 'SUPERSEDES').length, 1);
+});
+
+test('10. R01 regressions: hydradb-client, scrubber, structural-retriever, vector-benchmark, and agent-context-layer', async () => {
+    const { decodeHydraCell } = await import('../src/connectors/hydradb-client.js');
+    const { scrubSensitiveStrings, scrubSensitiveText } = await import('../src/utils/scrubber.js');
+    const { checkAnswerable } = await import('../src/engines/structural-retriever.js');
+    const { buildVectorIndex, updateVectorIndexDelta, queryVectorTopK, runBenchmarkSuite } =
+        await import('../src/engines/vector-benchmark.js');
+    const { runAgentContextContinualEval, runHydraLoadBenchmark } =
+        await import('../src/engines/agent-context-layer.js');
+
+    // #8 & #9: Scrubber DAG shared refs, non-HTTP creds, file:///home, bare IPv6, short Bearer, sensitive containers
+    const shared = { note: 'safe text' };
+    const dag = scrubSensitiveStrings({ first: shared, second: shared });
+    assert.deepEqual(dag, { first: { note: 'safe text' }, second: { note: 'safe text' } });
+    assert.equal(scrubSensitiveText('bolt://neo4j:s3cr3t@example.com:7687'), 'bolt://[REDACTED_CREDENTIALS]@example.com:7687');
+    assert.equal(scrubSensitiveText('file:///home/alice/secret.txt'), '[REDACTED_LOCAL_PATH]');
+    assert.equal(scrubSensitiveText('::1'), '[REDACTED_INTERNAL_HOST]');
+    assert.equal(scrubSensitiveText('fd00::1'), '[REDACTED_INTERNAL_HOST]');
+    assert.equal(scrubSensitiveText('00:00:00'), '00:00:00');
+    assert.equal(scrubSensitiveText('Bearer demo'), 'Bearer [REDACTED_TOKEN]');
+    const scrubbedContainers = scrubSensitiveStrings({ password: ['p1'], apiKey: { k: 'v' }, emptyList: [] });
+    assert.equal(scrubbedContainers.password, '[REDACTED_SECRET]');
+    assert.equal(scrubbedContainers.apiKey, '[REDACTED_SECRET]');
+    assert.deepEqual(scrubbedContainers.emptyList, []);
+
+    // #3: int64 precision preserved for strings outside safe integer range; 48-bit stays number
+    assert.equal(decodeHydraCell({ type: 'int64', value: '9007199254740993' }), '9007199254740993');
+    assert.equal(decodeHydraCell({ type: 'int64', value: '281474976711655' }), 281474976711655);
+
+    // #1, #2, #4: syncGraphSnapshot uses effectiveNamespace on edges, reports partial write failures, tracks failedQueries
+    const captured = [];
+    const partialClient = createHydraOpenCypherClient({
+        baseUrl: 'https://hydra-r01.example.com:8443',
+        namespace: 'default-ns',
+        lookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
+        fetchImpl: async (_url, init = {}) => {
+            const body = init.body ? JSON.parse(String(init.body)) : {};
+            captured.push(body);
+            if (body.query?.includes('-[:IMPACTS]->') && body.parameters?.ns === 'override-ns') {
+                return new Response(JSON.stringify({ error: 'simulated edge error' }), { status: 500 });
+            }
+            if (body.query?.includes('-[:GOVERNS]->')) {
+                return new Response(JSON.stringify({ error: 'secondary fail' }), { status: 500 });
+            }
+            return new Response(JSON.stringify({ columns: [], rows: [] }), { status: 200 });
+        },
+    });
+    const partialSync = await partialClient.syncGraphSnapshot({
+        namespace: 'override-ns',
+        nodes: [{ id: 'a', kind: 'code' }, { id: 'b', kind: 'code' }],
+        edges: [{ from: 'a', to: 'b', type: 'IMPACTS' }],
+    });
+    assert.equal(partialSync.ok, true);
+    assert.equal(partialSync.data.liveSynced, false);
+    assert.equal(partialSync.data.failedOps, 1);
+    const edgeCall = captured.find((c) => c.query?.includes('-[:IMPACTS]->'));
+    assert.equal(edgeCall.parameters.ns, 'override-ns');
+    assert.equal(edgeCall.parameters.fromId, surrogateVertexId('override-ns', 'a'));
+
+    const travRes = await partialClient.traverseMultiHop({ seedLogicalIds: ['a'], maxHops: 2 });
+    assert.equal(travRes.ok, true);
+    assert.equal(travRes.data.partial, true);
+    assert.ok(travRes.data.failedQueries.length >= 1);
+
+    // #18: checkAnswerable exempts JavaScript/TypeScript and enforces word-boundary synonym matching
+    const synGraph = {
+        workspaceName: 'syn-test',
+        nodes: [{ id: 'fn:calc', kind: 'code', title: 'calc', content: 'x', tokens: 1, isCurrent: true }],
+        edges: [],
+        ontology: { terms: [], knownConcepts: [], synonyms: { fee: 'fn:calc' } },
+    };
+    assert.equal(checkAnswerable(synGraph, 'feedback message').data.answerable, false);
+    assert.equal(checkAnswerable(synGraph, 'How does JavaScript handle fee rounding?').data.answerable, true);
+
+    // #23, #24, #25: supersede validation, future effective date, multibyte UTF-8 truncation
+    const supGraph = {
+        workspaceName: 'sup-r01',
+        nodes: [
+            { id: 'file:src/x.js', kind: 'code', title: 'x', content: '日本語テスト'.repeat(200), tokens: 100, isCurrent: true },
+            { id: 'adr:ADR-1', kind: 'adr', title: 'ADR-1', content: 'rule one', validFrom: '2026-06-01', tokens: 5, isCurrent: true },
+        ],
+        edges: [{ from: 'adr:ADR-1', to: 'file:src/x.js', type: 'GOVERNS' }],
+    };
+    assert.equal(
+        (await supersedeDecisionInGraph(supGraph, { oldId: 'file:src/x.js', newId: 'adr:ADR-2', title: 'Bad', content: 'Bad' })).error.code,
+        'INVALID_DECISION_NODE'
+    );
+    assert.equal(
+        (await supersedeDecisionInGraph(supGraph, { oldId: 'adr:ADR-1', newId: 'adr:ADR-2', title: 'Back', content: 'Back', effectiveAt: '2026-01-01' })).error.code,
+        'INVALID_EFFECTIVE_DATE'
+    );
+    assert.equal(
+        (await supersedeDecisionInGraph(supGraph, { oldId: 'adr:ADR-1', newId: 'adr:ADR-2', title: 'Miss', content: 'Miss', governsIds: ['file:missing.js'] })).error.code,
+        'GOVERNED_TARGET_NOT_FOUND'
+    );
+    assert.equal(supGraph.nodes.find((n) => n.id === 'adr:ADR-1').isCurrent, true);
+    const futureSup = await supersedeDecisionInGraph(supGraph, {
+        oldId: 'adr:ADR-1',
+        newId: 'adr:ADR-2',
+        title: 'Future ADR-2',
+        content: 'Takes effect in 2027',
+        effectiveAt: '2027-06-01',
+    });
+    assert.equal(futureSup.ok, true);
+    assert.equal(supGraph.nodes.find((n) => n.id === 'adr:ADR-1').isCurrent, true);
+    assert.equal(supGraph.nodes.find((n) => n.id === 'adr:ADR-2').isCurrent, false);
+    assert.equal(supGraph.totalRepoTokens, 105 + futureSup.data.newNode.tokens);
+
+    const mbTrav = await traverseStructuralContext(supGraph, { query: 'ADR-1', tokenBudget: 120 });
+    assert.ok(new TextEncoder().encode(mbTrav.data.contextText).byteLength <= 120 * 4);
+
+    // #32, #33, #34, #35, #36: vector-benchmark regressions
+    const vecGraph = {
+        workspaceName: 'vec-r01',
+        nodes: [
+            { id: 'adr:redwood', kind: 'adr', title: 'Redwood', content: '🚀'.repeat(200), tokens: 20, isCurrent: true },
+            { id: 'fn:redwood', kind: 'code', title: 'RedwoodFn', content: 'redwood fn', tokens: 10, isCurrent: true },
+        ],
+        edges: [],
+    };
+    const vIdx = await buildVectorIndex(vecGraph, { preferOllama: false });
+    const vRes = await queryVectorTopK(vIdx, 'redwood', { topK: 2, tokenBudget: 120 });
+    assert.ok(new TextEncoder().encode(vRes.contextText).byteLength <= 120 * 4);
+    assert.equal(vRes.selectedNodeIds.length, 1);
+
+    const vDeltaSame = await updateVectorIndexDelta(vIdx, vecGraph, {});
+    assert.equal(vDeltaSame, vIdx);
+
+    const benchOffline = await runBenchmarkSuite({
+        graph: vecGraph,
+        vectorIndex: vIdx,
+        hydraClient: { isConfigured: () => true, traverseMultiHop: async () => ({ ok: false, data: { liveQueried: false } }) },
+        scenarios: [
+            {
+                id: 'B1',
+                category: 'blast_radius',
+                query: 'redwood',
+                expectAnswerable: true,
+                requiredNodeIds: ['fn:redwood'],
+            },
+            {
+                id: 'B2',
+                category: 'ungrounded_trap',
+                query: 'redwood',
+                expectAnswerable: false,
+                requiredNodeIds: [],
+            },
+        ],
+    });
+    assert.equal(benchOffline.data.hydraLiveMode, false);
+    assert.equal(benchOffline.data.scenarioResults[1].hydraScope.passed, false);
+
+    // #37, #38, #40: agent-context-layer scoped cleanup, no destructive DELETE on continual eval, real empty retrieval
+    const evalQueries = [];
+    const evalSyncNamespaces = [];
+    const evalMock = {
+        namespace: 'prod-ns',
+        isConfigured: () => true,
+        async syncGraphSnapshot(payload) {
+            evalSyncNamespaces.push(payload.namespace);
+            return { ok: true, data: { liveSynced: true, lastBookmark: 'bm:1', lastReadEpoch: 1 } };
+        },
+        async queryCypher(cypher, params) {
+            evalQueries.push({ cypher, params });
+            return { ok: true, data: { records: [] } };
+        },
+    };
+    const evalRes = await runAgentContextContinualEval({ hydraClient: evalMock, preferOllama: false });
+    assert.equal(evalRes.ok, true);
+    assert.equal(evalQueries.some((q) => q.cypher.includes('DETACH DELETE')), false);
+    assert.ok(evalSyncNamespaces.every((ns) => ns && ns !== 'prod-ns'));
+    // Empty live retrieval must NOT substitute task.requiredTools -> recall 0%, singleTurn 0%
+    assert.equal(evalRes.data.epochs[3].toolRecallPct, 0);
+    assert.equal(evalRes.data.epochs[3].singleTurnAccuracyPct, 0);
+
+    const loadQueries = [];
+    const loadMock = {
+        namespace: 'bench-ns',
+        isConfigured: () => true,
+        async queryCypher(cypher, params) {
+            loadQueries.push({ cypher, params });
+            return { ok: true, data: { records: [], readEpoch: 1 } };
+        },
+    };
+    await runHydraLoadBenchmark({ hydraClient: loadMock, totalRequests: 8, concurrency: 2 });
+    const cleanup = loadQueries.find((q) => q.cypher.includes('DETACH DELETE'));
+    assert.ok(cleanup);
+    assert.ok(cleanup.cypher.includes('runId: $runId'));
+    assert.ok(cleanup.cypher.includes('namespace: $ns'));
+    assert.equal(cleanup.params.ns, 'bench-ns');
+    assert.ok(cleanup.params.runId);
+});

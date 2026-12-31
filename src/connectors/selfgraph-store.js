@@ -6,6 +6,7 @@
  * bi-temporal replay, known-time `graph.diff(since, until)`, `readiness()`, `certify`, and reversible `merge`/`unmerge`.
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -94,7 +95,22 @@ export function toSelfGraphEntityId(rawId, entityType = 'CodeSymbol') {
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '-')
         .replace(/^-+|-+$/g, '') || 'unnamed';
-    return `${typeSlug}:${slug}`;
+    const hash = crypto.createHash('sha256').update(raw, 'utf8').digest('hex').slice(0, 8);
+    return `${typeSlug}:${slug}-${hash}`;
+}
+
+function inferEntityTypeFromId(sgId, fallback = 'CodeSymbol') {
+    const prefix = String(sgId || '').split(':')[0].toLowerCase();
+    if (prefix === 'skill' || prefix === 'workflow') return 'Skill';
+    if (prefix === 'mcptool' || prefix === 'mcp_tool' || prefix === 'tool') return 'McpTool';
+    if (prefix === 'adrrule' || prefix === 'adr' || prefix === 'decision' || prefix === 'inv' || prefix === 'invariant') {
+        return 'AdrRule';
+    }
+    if (prefix === 'resolvedentity' || prefix === 'entity' || prefix === 'partner') {
+        return 'ResolvedEntity';
+    }
+    if (prefix === 'codesymbol') return 'CodeSymbol';
+    return fallback;
 }
 
 /**
@@ -139,16 +155,19 @@ export async function createHydraScopeSelfGraphAdapter(options = {}) {
     await graph.initialize();
 
     const idMap = new Map();
+    const typeMap = new Map();
 
     async function syncHydraScopeGraph(compiledGraph, { sourceId = 'workspace-compile' } = {}) {
         const nodes = Array.isArray(compiledGraph?.nodes) ? compiledGraph.nodes : [];
         const edges = Array.isArray(compiledGraph?.edges) ? compiledGraph.edges : [];
         idMap.clear();
+        typeMap.clear();
 
         const entities = nodes.map((node) => {
             const sgType = mapNodeKindToSelfGraphType(node.kind);
             const sgId = toSelfGraphEntityId(node.id, sgType);
             idMap.set(node.id, sgId);
+            typeMap.set(node.id, sgType);
             const props = {
                 logical_id: String(node.id),
                 kind: String(node.kind || 'symbol')
@@ -213,7 +232,7 @@ export async function createHydraScopeSelfGraphAdapter(options = {}) {
     async function retrievePpr({ query, asOf = null, knownAt = null, budgetTokens = 900, depth = 3, strategy = 'ppr' } = {}) {
         const cleanQuery = String(query || '').trim();
         if (!cleanQuery) {
-            return errorEnvelope(`${TOOL_NAME}.retrieve`, 'VALIDATION_ERROR', 'query is required');
+            return errorEnvelope('VALIDATION_ERROR', 'query is required', null, `${TOOL_NAME}.retrieve`);
         }
         const opts = {
             strategy,
@@ -234,7 +253,7 @@ export async function createHydraScopeSelfGraphAdapter(options = {}) {
     async function checkAnswerable({ query, terms = null, asOf = null } = {}) {
         const cleanQuery = String(query || '').trim();
         if (!cleanQuery) {
-            return errorEnvelope(`${TOOL_NAME}.check_answerable`, 'VALIDATION_ERROR', 'query is required');
+            return errorEnvelope('VALIDATION_ERROR', 'query is required', null, `${TOOL_NAME}.check_answerable`);
         }
         const opts = {};
         if (Array.isArray(terms) && terms.length > 0) opts.terms = terms.map(String);
@@ -249,7 +268,7 @@ export async function createHydraScopeSelfGraphAdapter(options = {}) {
 
     async function diffWindow({ since, until = null } = {}) {
         if (!since) {
-            return errorEnvelope(`${TOOL_NAME}.diff`, 'VALIDATION_ERROR', 'since is required');
+            return errorEnvelope('VALIDATION_ERROR', 'since is required', null, `${TOOL_NAME}.diff`);
         }
         const diffRes = toJsonable(await graph.diff(String(since), until ? String(until) : null));
         return okEnvelope(
@@ -260,12 +279,18 @@ export async function createHydraScopeSelfGraphAdapter(options = {}) {
     }
 
     async function recordActiveRule({ targetLogicalId, decisionLogicalId, title, effectiveAt = null } = {}) {
-        const targetSgId = idMap.get(targetLogicalId) || toSelfGraphEntityId(targetLogicalId, 'CodeSymbol');
-        const decSgId = idMap.get(decisionLogicalId) || toSelfGraphEntityId(decisionLogicalId, 'AdrRule');
+        const targetType =
+            typeMap.get(targetLogicalId) || inferEntityTypeFromId(targetLogicalId, 'CodeSymbol');
+        const decType =
+            typeMap.get(decisionLogicalId) || inferEntityTypeFromId(decisionLogicalId, 'AdrRule');
+        const targetSgId = idMap.get(targetLogicalId) || toSelfGraphEntityId(targetLogicalId, targetType);
+        const decSgId = idMap.get(decisionLogicalId) || toSelfGraphEntityId(decisionLogicalId, decType);
+        const resolvedTargetType = inferEntityTypeFromId(targetSgId, targetType);
+        const resolvedDecType = inferEntityTypeFromId(decSgId, decType);
         const facts = {
             entities: [
-                { id: targetSgId, type: 'CodeSymbol', name: String(targetLogicalId) },
-                { id: decSgId, type: 'AdrRule', name: String(title || decisionLogicalId) }
+                { id: targetSgId, type: resolvedTargetType, name: String(targetLogicalId) },
+                { id: decSgId, type: resolvedDecType, name: String(title || decisionLogicalId) }
             ],
             relations: [
                 {

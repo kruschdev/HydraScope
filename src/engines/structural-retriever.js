@@ -67,6 +67,59 @@ const EXTERNAL_SUBSYSTEM_TERMS = new Set([
     'supabase', 'firebase', 'prisma', 'typeorm', 'sequelize', 'drizzle',
 ]);
 
+const COMMON_ECOSYSTEM_PASCAL_WORDS = new Set([
+    'javascript', 'typescript', 'ecmascript', 'nodejs', 'nextjs', 'nuxtjs', 'vuejs',
+    'reactjs', 'angularjs', 'sveltekit', 'fastapi', 'github', 'gitlab', 'bitbucket',
+    'macos', 'ios', 'ipad', 'iphone', 'android', 'oauth', 'openid', 'websocket',
+    'websockets', 'webpack', 'esbuild', 'postcss', 'tailwind', 'bootstrap', 'pytorch',
+    'tensorflow', 'playwright', 'puppeteer', 'pytest', 'linkedin', 'youtube', 'devops',
+    'devsecops', 'openapi', 'dockerfile', 'makefile', 'powershell', 'markdown',
+    'filesystem', 'localhost', 'middleware', 'endpoint', 'endpoints', 'callback',
+    'callbacks', 'timestamp', 'timestamps', 'database', 'databases', 'username',
+    'password', 'hostname', 'pathname', 'filepath', 'frontend', 'backend', 'fullstack',
+    'codebase', 'workflow', 'workflows', 'webhook', 'webhooks', 'timeout', 'timeouts',
+    'rollback', 'rollouts', 'rollout', 'failover', 'hotfix', 'lifecycle', 'runtime',
+    'readonly', 'readme', 'changelog', 'roadmap', 'runbook', 'postmortem', 'playbook',
+    'dashboard', 'workspace', 'quickstart', 'benchmark', 'benchmarks', 'bytecode',
+    'stacktrace', 'devtools', 'sysadmin', 'checksum', 'fingerprint', 'handshake',
+    'heartbeat', 'deadlock', 'hashmap', 'hashtable',
+]);
+
+const DECISION_NODE_KINDS = new Set(['decision', 'adr', 'rule', 'invariant']);
+
+function escapeRegExp(str) {
+    return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function containsWholePhrase(lowerText, phrase) {
+    if (!lowerText || !phrase) return false;
+    const re = new RegExp(`(?<![a-z0-9_])${escapeRegExp(phrase)}(?![a-z0-9_])`, 'i');
+    return re.test(lowerText);
+}
+
+function truncateUtf8ByBytes(text, maxBytes) {
+    if (!text || maxBytes <= 0) return '';
+    const str = String(text);
+    if (UTF8_ENCODER.encode(str).byteLength <= maxBytes) return str;
+    let low = 0;
+    let high = str.length;
+    while (low < high) {
+        const mid = Math.ceil((low + high) / 2);
+        if (UTF8_ENCODER.encode(str.slice(0, mid)).byteLength <= maxBytes) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    if (low > 0 && low < str.length) {
+        const prev = str.charCodeAt(low - 1);
+        if (prev >= 0xd800 && prev <= 0xdbff) {
+            low -= 1;
+        }
+    }
+    return str.slice(0, low);
+}
+
 const FORWARD_TRAVERSAL_TYPES = new Set([
     'IMPACTS',
     'CALLS',
@@ -334,8 +387,15 @@ export function isNodeActiveAt(node, asOf = null) {
     const cleanAsOf = asOfCheck.ok ? asOfCheck.value : null;
     const validFrom = normalizeIsoDateOrTimestamp(node.validFrom);
     const retiredAt = normalizeIsoDateOrTimestamp(node.retiredAt);
+    const todayUtc = new Date().toISOString().slice(0, 10);
     if (!cleanAsOf) {
-        return node.isCurrent !== false && !retiredAt;
+        if (validFrom && validFrom > todayUtc) {
+            return false;
+        }
+        if (retiredAt) {
+            return retiredAt > todayUtc;
+        }
+        return node.isCurrent !== false;
     }
     if (validFrom && validFrom > cleanAsOf) {
         return false;
@@ -344,6 +404,10 @@ export function isNodeActiveAt(node, asOf = null) {
         return retiredAt > cleanAsOf;
     }
     if (node.isCurrent === false) {
+        // Future-effective decisions carry `isCurrent: false` today, but become active at `cleanAsOf >= validFrom`.
+        if (validFrom && validFrom > todayUtc && validFrom <= cleanAsOf) {
+            return true;
+        }
         return false;
     }
     return true;
@@ -387,7 +451,7 @@ export function checkAnswerable(graph, query, prebuiltIndex = null) {
     const ungroundedDomainCandidates = [];
 
     for (const [phrase, target] of idx.synonyms.entries()) {
-        if (phrase.length >= 3 && !PATH_NOISE.has(phrase) && lowerQuery.includes(phrase)) {
+        if (phrase.length >= 3 && !PATH_NOISE.has(phrase) && containsWholePhrase(lowerQuery, phrase)) {
             synonymMatches.push(`${phrase} -> ${target}`);
             groundedSet.add(phrase);
         }
@@ -410,6 +474,11 @@ export function checkAnswerable(graph, query, prebuiltIndex = null) {
         const lower = ident.toLowerCase();
         if (idx.exactTerms.has(lower) || idx.bareIdToNodeId.has(lower)) {
             groundedSet.add(ident);
+        } else if (
+            !EXTERNAL_SUBSYSTEM_TERMS.has(lower) &&
+            COMMON_ECOSYSTEM_PASCAL_WORDS.has(lower)
+        ) {
+            continue;
         } else {
             missingSet.add(lower);
         }
@@ -513,7 +582,7 @@ function normalizeEdge(edge) {
 /**
  * Score candidate seed nodes by structural symbol/ID/synonym/title match and graph degree.
  */
-function selectSeedNodes(graph, query, idx) {
+function selectSeedNodes(graph, query, idx, cleanAsOf = null, adj = null) {
     const rawQuery = String(query || '').replace(/\b\d{4}-\d{2}-\d{2}\b/g, ' ');
     const lowerQuery = rawQuery.toLowerCase();
     const queryTokens = (lowerQuery.match(/[a-z0-9][a-z0-9_-]*/g) || []).filter(
@@ -530,7 +599,7 @@ function selectSeedNodes(graph, query, idx) {
 
     const synonymTargetBoost = new Map();
     for (const [phrase, target] of idx.synonyms.entries()) {
-        if (phrase.length >= 3 && !PATH_NOISE.has(phrase) && lowerQuery.includes(phrase)) {
+        if (phrase.length >= 3 && !PATH_NOISE.has(phrase) && containsWholePhrase(lowerQuery, phrase)) {
             const resolved = idx.nodeById.has(target)
                 ? target
                 : (idx.bareIdToNodeId.get(target.toLowerCase()) || target);
@@ -564,7 +633,7 @@ function selectSeedNodes(graph, query, idx) {
         if (Array.isArray(node.synonyms)) {
             for (const syn of node.synonyms) {
                 const s = String(syn || '').trim().toLowerCase();
-                if (s.length >= 3 && !PATH_NOISE.has(s) && lowerQuery.includes(s)) {
+                if (s.length >= 3 && !PATH_NOISE.has(s) && containsWholePhrase(lowerQuery, s)) {
                     lexicalScore += 80;
                 }
             }
@@ -658,11 +727,73 @@ function selectSeedNodes(graph, query, idx) {
     scored.sort((a, b) => b.score - a.score || b.degree - a.degree || (a.node.id < b.node.id ? -1 : 1));
     if (scored.length === 0) return [];
 
-    const topSeeds = [scored[0]];
-    if (scored.length > 1 && scored[1].score >= Math.max(40, scored[0].score * 0.68)) {
-        topSeeds.push(scored[1]);
+    // Apply temporal filtering and :SUPERSEDES lineage resolution BEFORE slicing top seeds.
+    const activeById = new Map();
+    for (const entry of scored) {
+        if (isNodeActiveAt(entry.node, cleanAsOf)) {
+            const prev = activeById.get(entry.node.id);
+            if (!prev || entry.score > prev.score) {
+                activeById.set(entry.node.id, {
+                    ...entry,
+                    retiredMembers: [],
+                    usedSupersedesEdges: [],
+                });
+            }
+        } else {
+            const lineage = resolveSupersedesComponent(entry.node.id, idx.nodeById, edges, cleanAsOf, adj);
+            for (const replacement of lineage.activeMembers) {
+                const repDegree = degreeByNode.get(replacement.id) || entry.degree;
+                const prev = activeById.get(replacement.id);
+                if (!prev || entry.score > prev.score) {
+                    activeById.set(replacement.id, {
+                        node: replacement,
+                        score: entry.score,
+                        degree: repDegree,
+                        retiredMembers: lineage.retiredMembers,
+                        usedSupersedesEdges: lineage.usedSupersedesEdges,
+                    });
+                }
+            }
+        }
     }
-    return topSeeds;
+
+    const activeRanked = [...activeById.values()].sort(
+        (a, b) => b.score - a.score || b.degree - a.degree || (a.node.id < b.node.id ? -1 : 1)
+    );
+    if (activeRanked.length === 0) {
+        return { seeds: [], retiredMembers: [], usedSupersedesEdges: [] };
+    }
+
+    const topSeeds = [activeRanked[0]];
+    if (activeRanked.length > 1 && activeRanked[1].score >= Math.max(40, activeRanked[0].score * 0.68)) {
+        topSeeds.push(activeRanked[1]);
+    }
+    const hasDecisionSeed = topSeeds.some((s) =>
+        DECISION_NODE_KINDS.has(String(s.node.kind || '').toLowerCase())
+    );
+    if (!hasDecisionSeed) {
+        const bestDecision = activeRanked.find(
+            (entry) =>
+                DECISION_NODE_KINDS.has(String(entry.node.kind || '').toLowerCase()) &&
+                entry.score >= 80 &&
+                !topSeeds.some((s) => s.node.id === entry.node.id)
+        );
+        if (bestDecision) {
+            topSeeds.push(bestDecision);
+        }
+    }
+
+    const retiredMembers = [];
+    const usedSupersedesEdges = [];
+    for (const seed of topSeeds) {
+        retiredMembers.push(...seed.retiredMembers);
+        usedSupersedesEdges.push(...seed.usedSupersedesEdges);
+    }
+    return {
+        seeds: topSeeds.map(({ node, score, degree }) => ({ node, score, degree })),
+        retiredMembers,
+        usedSupersedesEdges,
+    };
 }
 
 /**
@@ -788,9 +919,16 @@ function formatCompactNodeExcerpt(node, maxTokens, precomputedFullTokens = undef
     }
 
     if (kept.length > 0) {
-        return `${kept.join('\n')}\n// ... [truncated to structural budget]`;
+        const marker = '\n// ... [truncated to structural budget]';
+        const markerBytes = UTF8_ENCODER.encode(marker).byteLength;
+        const body = kept.join('\n');
+        if (UTF8_ENCODER.encode(body).byteLength + markerBytes <= Math.max(48, Math.floor(maxTokens * 4))) {
+            return `${body}${marker}`;
+        }
+        return `${truncateUtf8ByBytes(body, Math.max(0, Math.floor(maxTokens * 4) - markerBytes))}${marker}`;
     }
-    return `${rawContent.slice(0, Math.max(32, maxBytes - 12))}...`;
+    const suffix = '...';
+    return `${truncateUtf8ByBytes(rawContent, Math.max(0, maxBytes - suffix.length))}${suffix}`;
 }
 
 /**
@@ -881,10 +1019,10 @@ export async function traverseStructuralContext(
         );
     }
 
-    // Step 2: Structural seed selection & O(|E|) adjacency indexing
+    // Step 2: O(|E|) adjacency indexing & temporally-aware structural seed selection
     const edges = (Array.isArray(graph.edges) ? graph.edges : []).map(normalizeEdge).filter(Boolean);
     const adj = buildAdjacencyIndex(edges);
-    const rawSeeds = selectSeedNodes(graph, boundedQuery, idx);
+    const seedSelection = selectSeedNodes(graph, boundedQuery, idx, cleanAsOf, adj);
 
     const retiredBlockedMap = new Map();
     const traversedEdgeMap = new Map();
@@ -909,20 +1047,10 @@ export async function traverseStructuralContext(
         return hit;
     };
 
-    const activeSeedEntries = [];
-    for (const entry of rawSeeds) {
-        if (isNodeActiveAt(entry.node, cleanAsOf)) {
-            activeSeedEntries.push(entry);
-        } else {
-            const lineage = getLineage(entry.node.id);
-            for (const r of lineage.retiredMembers) retiredBlockedMap.set(r.id, r);
-            for (const se of lineage.usedSupersedesEdges) recordEdge(se);
-            for (const replacement of lineage.activeMembers) {
-                if (!activeSeedEntries.some((s) => s.node.id === replacement.id)) {
-                    activeSeedEntries.push({ node: replacement, score: entry.score, degree: entry.degree });
-                }
-            }
-        }
+    const activeSeedEntries = Array.isArray(seedSelection) ? seedSelection : seedSelection.seeds;
+    if (!Array.isArray(seedSelection)) {
+        for (const r of seedSelection.retiredMembers) retiredBlockedMap.set(r.id, r);
+        for (const se of seedSelection.usedSupersedesEdges) recordEdge(se);
     }
 
     const seedNodes = activeSeedEntries.map((s) => ({
@@ -1075,33 +1203,58 @@ export async function traverseStructuralContext(
     }
 
     // Fold live HydraDB v0.4.0 OpenCypher-discovered nodes directly into reachedMap / retiredBlockedMap
+    // while strictly enforcing temporal eligibility along the full path and the `effectiveMaxHops` budget.
     if (hydraExecution.liveQueried && liveDiscoveredLogicalIds.length > 0) {
+        const activeParentHop = (nodeId) => {
+            let bestHop = Infinity;
+            for (const edge of adj.inAdj.get(nodeId) || []) {
+                const parent = reachedMap.get(edge.from);
+                if (parent && parent.hop < effectiveMaxHops && FORWARD_TRAVERSAL_TYPES.has(edge.type)) {
+                    bestHop = Math.min(bestHop, parent.hop + 1);
+                } else if (parent && parent.hop < effectiveMaxHops && edge.type === 'GOVERNS') {
+                    bestHop = Math.min(bestHop, parent.hop + 1);
+                }
+            }
+            for (const edge of adj.outAdj.get(nodeId) || []) {
+                const parent = reachedMap.get(edge.to);
+                if (parent && parent.hop < effectiveMaxHops && REVERSE_TRAVERSAL_TYPES.has(edge.type)) {
+                    bestHop = Math.min(bestHop, parent.hop + 1);
+                }
+            }
+            return bestHop;
+        };
+
         for (const rawLid of liveDiscoveredLogicalIds) {
             const lid = String(rawLid || '').trim();
             if (!lid) continue;
             const liveNode = idx.nodeById.get(lid);
             if (!liveNode) continue;
+            const reachableHop = activeParentHop(liveNode.id);
             if (!isNodeActiveAt(liveNode, cleanAsOf)) {
+                if (reachableHop > effectiveMaxHops && !reachedMap.has(liveNode.id)) continue;
                 const lineage = getLineage(liveNode.id);
                 for (const r of lineage.retiredMembers) retiredBlockedMap.set(r.id, r);
                 for (const se of lineage.usedSupersedesEdges) recordEdge(se);
                 for (const activeRep of lineage.activeMembers) {
-                    if (!reachedMap.has(activeRep.id)) {
+                    if (!reachedMap.has(activeRep.id) && reachableHop <= effectiveMaxHops) {
                         reachedMap.set(activeRep.id, {
                             node: activeRep,
-                            hop: 2,
+                            hop: reachableHop,
                             role: 'hydradb_opencypher_replacement',
                             priority: 2,
                         });
                     }
                 }
             } else if (!reachedMap.has(liveNode.id)) {
-                reachedMap.set(liveNode.id, {
-                    node: liveNode,
-                    hop: 2,
-                    role: 'hydradb_opencypher_hop',
-                    priority: 3,
-                });
+                // Only admit live discoveries that connect via an active-at-asOf path within effectiveMaxHops
+                if (reachableHop <= effectiveMaxHops) {
+                    reachedMap.set(liveNode.id, {
+                        node: liveNode,
+                        hop: reachableHop,
+                        role: 'hydradb_opencypher_hop',
+                        priority: 3,
+                    });
+                }
             }
         }
     }
@@ -1117,21 +1270,34 @@ export async function traverseStructuralContext(
             const govNode = idx.nodeById.get(edge.from);
             if (!govNode) continue;
 
+            if (isNodeActiveAt(govNode, cleanAsOf)) {
+                recordEdge(edge);
+                if (!reachedMap.has(govNode.id)) {
+                    const targetHop = reachedMap.get(nodeId)?.hop ?? 0;
+                    reachedMap.set(govNode.id, {
+                        node: govNode,
+                        hop: targetHop + 1,
+                        role: 'governing_policy',
+                        priority: 2,
+                    });
+                }
+                continue;
+            }
+
+            // Governance node is inactive at `cleanAsOf`: record retired lineage without
+            // falsely transferring its `:GOVERNS` edge onto unrelated historical versions.
             const lineage = getLineage(govNode.id);
             for (const r of lineage.retiredMembers) retiredBlockedMap.set(r.id, r);
             for (const se of lineage.usedSupersedesEdges) recordEdge(se);
 
+            // Only include an active replacement version if it explicitly carries its own `:GOVERNS`
+            // edge to `nodeId`. Never synthesize cross-version `:GOVERNS` transfers.
             for (const activeGov of lineage.activeMembers) {
-                if (activeGov.id === govNode.id) {
-                    recordEdge(edge);
-                } else {
-                    recordEdge({
-                        from: activeGov.id,
-                        to: nodeId,
-                        type: 'GOVERNS',
-                        reason: `Active superseding governance via ${govNode.id}`,
-                    });
-                }
+                const explicitEdge = (adj.incomingGoverns.get(nodeId) || []).find(
+                    (g) => g.from === activeGov.id
+                );
+                if (!explicitEdge) continue;
+                recordEdge(explicitEdge);
                 if (!reachedMap.has(activeGov.id)) {
                     const targetHop = reachedMap.get(nodeId)?.hop ?? 0;
                     reachedMap.set(activeGov.id, {
@@ -1205,30 +1371,36 @@ export async function traverseStructuralContext(
                 : Math.min(hardCeilingForNode, fairShareForNode);
 
         const excerpt = formatCompactNodeExcerpt(entry.node, Math.min(rawTokens, maxExcerptTokens), rawTokens);
-        const section = excerpt ? `${metaHeader}\n${excerpt}` : metaHeader;
-        const sectionTokens = estimateStructuralTokens(section) + 1;
-        if (usedTokens + sectionTokens > effectiveBudget && traversedNodes.length > 0) {
-            const fallbackHeaderOnlyTokens = estimateStructuralTokens(metaHeader) + 1;
-            if (usedTokens + fallbackHeaderOnlyTokens <= effectiveBudget) {
-                bodySections.push(metaHeader);
-                usedTokens += fallbackHeaderOnlyTokens;
-                activeIncludedIds.add(entry.node.id);
-                traversedNodes.push({
-                    id: entry.node.id,
-                    kind: entry.node.kind || 'file',
-                    title: entry.node.title || entry.node.id,
-                    path: entry.node.path || null,
-                    symbols: Array.isArray(entry.node.symbols) ? entry.node.symbols : [],
-                    hop: entry.hop,
-                    role: entry.role,
-                    tokens: fallbackHeaderOnlyTokens,
-                    validFrom: entry.node.validFrom || null,
-                    retiredAt: entry.node.retiredAt || null,
-                    isCurrent: entry.node.isCurrent !== false,
-                    supersededBy: entry.node.supersededBy || null,
-                });
+        let section = excerpt ? `${metaHeader}\n${excerpt}` : metaHeader;
+        let sectionTokens = estimateStructuralTokens(section) + 1;
+        if (usedTokens + sectionTokens > effectiveBudget) {
+            if (traversedNodes.length === 0) {
+                const maxFirstBytes = Math.max(32, (effectiveBudget - usedTokens) * 4);
+                section = truncateUtf8ByBytes(section, maxFirstBytes);
+                sectionTokens = estimateStructuralTokens(section);
+            } else {
+                const fallbackHeaderOnlyTokens = estimateStructuralTokens(metaHeader) + 1;
+                if (usedTokens + fallbackHeaderOnlyTokens <= effectiveBudget) {
+                    bodySections.push(metaHeader);
+                    usedTokens += fallbackHeaderOnlyTokens;
+                    activeIncludedIds.add(entry.node.id);
+                    traversedNodes.push({
+                        id: entry.node.id,
+                        kind: entry.node.kind || 'file',
+                        title: entry.node.title || entry.node.id,
+                        path: entry.node.path || null,
+                        symbols: Array.isArray(entry.node.symbols) ? entry.node.symbols : [],
+                        hop: entry.hop,
+                        role: entry.role,
+                        tokens: fallbackHeaderOnlyTokens,
+                        validFrom: entry.node.validFrom || null,
+                        retiredAt: entry.node.retiredAt || null,
+                        isCurrent: entry.node.isCurrent !== false,
+                        supersededBy: entry.node.supersededBy || null,
+                    });
+                }
+                continue;
             }
-            continue;
         }
 
         bodySections.push(section);
@@ -1257,8 +1429,12 @@ export async function traverseStructuralContext(
             (activeIncludedIds.has(e.to) || retiredIds.has(e.to))
     );
 
-    const contextText = bodySections.join('\n\n');
-    const tokenCount = Math.min(effectiveBudget, estimateStructuralTokens(contextText));
+    let contextText = bodySections.join('\n\n');
+    const maxContextBytes = effectiveBudget * 4;
+    if (UTF8_ENCODER.encode(contextText).byteLength > maxContextBytes) {
+        contextText = truncateUtf8ByBytes(contextText, maxContextBytes);
+    }
+    const tokenCount = estimateStructuralTokens(contextText);
     const tokenSavingsRatio =
         fullRepoTokens > 0 ? Number(Math.max(0, (fullRepoTokens - tokenCount) / fullRepoTokens).toFixed(4)) : 0;
     const cypherQuery =
@@ -1357,11 +1533,30 @@ export async function supersedeDecisionInGraph(
         );
     }
 
+    if (!DECISION_NODE_KINDS.has(String(oldNode.kind || '').toLowerCase())) {
+        return errorEnvelope(
+            'INVALID_DECISION_NODE',
+            `Node "${oldNode.id}" (kind="${oldNode.kind || 'unknown'}") is not a decision, ADR, rule, or invariant.`,
+            { oldId: oldNode.id, kind: oldNode.kind || null },
+            'hydrascope.supersede'
+        );
+    }
+
     if (oldNode.isCurrent === false) {
         return errorEnvelope(
             'DECISION_ALREADY_RETIRED',
             `Decision node "${oldNode.id}" is already retired${oldNode.supersededBy ? ` by ${oldNode.supersededBy}` : ''}. Supersede the currently active replacement instead.`,
             { oldId: oldNode.id, supersededBy: oldNode.supersededBy || null },
+            'hydrascope.supersede'
+        );
+    }
+
+    const oldValidFrom = normalizeIsoDateOrTimestamp(oldNode.validFrom);
+    if (oldValidFrom && cleanEffectiveAt < oldValidFrom) {
+        return errorEnvelope(
+            'INVALID_EFFECTIVE_DATE',
+            `effectiveAt (${cleanEffectiveAt}) cannot precede "${oldNode.id}" validFrom (${oldValidFrom}).`,
+            { oldId: oldNode.id, validFrom: oldValidFrom, effectiveAt: cleanEffectiveAt },
             'hydrascope.supersede'
         );
     }
@@ -1386,18 +1581,48 @@ export async function supersedeDecisionInGraph(
         );
     }
 
-    oldNode.isCurrent = false;
+    // Resolve and validate ALL explicit governsIds BEFORE mutating any graph state.
+    const existingEdgesList = Array.isArray(graph.edges) ? graph.edges : [];
+    const inheritedTargets = existingEdgesList
+        .map(normalizeEdge)
+        .filter((e) => e && e.type === 'GOVERNS' && e.from === oldNode.id)
+        .map((e) => e.to);
+
+    let requestedTargets = inheritedTargets;
+    if (sanitizedGovernsIds.length > 0) {
+        const resolvedTargets = [];
+        const unresolvedTargets = [];
+        for (const gid of sanitizedGovernsIds) {
+            const match =
+                graph.nodes.find((n) => n.id === gid) ||
+                graph.nodes.find((n) => bareLogicalId(n.id).toLowerCase() === bareLogicalId(gid).toLowerCase());
+            if (match) {
+                resolvedTargets.push(match.id);
+            } else {
+                unresolvedTargets.push(gid);
+            }
+        }
+        if (unresolvedTargets.length > 0) {
+            return errorEnvelope(
+                'GOVERNED_TARGET_NOT_FOUND',
+                `Unresolved governsIds target(s): ${unresolvedTargets.join(', ')}.`,
+                { unresolvedTargets },
+                'hydrascope.supersede'
+            );
+        }
+        requestedTargets = resolvedTargets;
+    }
+
+    const todayUtc = new Date().toISOString().slice(0, 10);
+    const isFutureEffective = cleanEffectiveAt > todayUtc;
+
+    oldNode.isCurrent = isFutureEffective ? true : false;
     oldNode.retiredAt = cleanEffectiveAt;
     oldNode.supersededBy = resolvedNewId;
 
     if (!Array.isArray(graph.edges)) {
         graph.edges = [];
     }
-
-    const inheritedTargets = graph.edges
-        .map(normalizeEdge)
-        .filter((e) => e && e.type === 'GOVERNS' && e.from === oldNode.id)
-        .map((e) => e.to);
 
     const existingNodeIds = new Set(graph.nodes.map((n) => n.id));
     const existingEdgeKeys = new Set(
@@ -1407,16 +1632,13 @@ export async function supersedeDecisionInGraph(
             .map((e) => `${e.from}|${e.type}|${e.to}`)
     );
 
-    const requestedTargets = sanitizedGovernsIds.length > 0
-        ? sanitizedGovernsIds
-            .map((gid) => {
-                const match =
-                    graph.nodes.find((n) => n.id === gid) ||
-                    graph.nodes.find((n) => bareLogicalId(n.id).toLowerCase() === bareLogicalId(gid).toLowerCase());
-                return match ? match.id : null;
-            })
-            .filter(Boolean)
-        : inheritedTargets;
+    const baseTotalRepoTokens =
+        Number(graph.totalRepoTokens) > 0
+            ? Number(graph.totalRepoTokens)
+            : graph.nodes.reduce(
+                  (sum, n) => sum + (Number(n?.tokens) || estimateStructuralTokens(n?.content || '')),
+                  0
+              );
 
     const slug = bareLogicalId(resolvedNewId)
         .toLowerCase()
@@ -1432,13 +1654,13 @@ export async function supersedeDecisionInGraph(
         tokens: estimateStructuralTokens(cleanContent),
         validFrom: cleanEffectiveAt,
         retiredAt: null,
-        isCurrent: true,
+        isCurrent: !isFutureEffective,
         supersededBy: null,
         _dynamicSupersede: true,
     };
 
     graph.nodes.push(newNode);
-    graph.totalRepoTokens = (Number(graph.totalRepoTokens) || 0) + newNode.tokens;
+    graph.totalRepoTokens = baseTotalRepoTokens + newNode.tokens;
 
     const newEdges = [
         {
