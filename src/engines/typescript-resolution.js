@@ -84,16 +84,30 @@ const REQUIRE_CONDITIONS = new Set([
     'bun', 'node', 'node-addons', 'require', 'development', 'production', 'default'
 ]);
 
+const NULL_IGNORED_CONDITIONS = new Set(['browser', 'development']);
+
 function* targets(value, depth = 0, mode = 'import') {
     if (typeof value === 'string') {
         yield value;
     } else if (depth < MAX_HOPS && Array.isArray(value)) {
+        let emitted = false;
+        let sawNull = false;
         for (const item of value) {
-            if (item === null) continue;
+            if (item === null) {
+                sawNull = true;
+                continue;
+            }
             for (const t of targets(item, depth + 1, mode)) {
-                if (t === null) break;
+                if (t === null) {
+                    sawNull = true;
+                    break;
+                }
+                emitted = true;
                 yield t;
             }
+        }
+        if (!emitted && sawNull) {
+            yield null;
         }
     } else if (depth < MAX_HOPS && record(value)) {
         const allowed = mode === 'require' ? REQUIRE_CONDITIONS : IMPORT_CONDITIONS;
@@ -101,11 +115,13 @@ function* targets(value, depth = 0, mode = 'import') {
         for (const [cond, item] of Object.entries(value)) {
             if (!allowed.has(cond)) continue;
             if (item === null) {
+                if (NULL_IGNORED_CONDITIONS.has(cond)) continue;
                 yield null;
                 return;
             }
             for (const t of targets(item, depth + 1, mode)) {
                 if (t === null) {
+                    if (NULL_IGNORED_CONDITIONS.has(cond)) break;
                     yield null;
                     return;
                 }

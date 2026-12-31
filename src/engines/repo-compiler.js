@@ -198,7 +198,7 @@ const DATA_BUILD_MANIFESTS = new Set([
     'tsconfig.json',
 ]);
 
-export function shouldSkipDataDirectory(absDirPath, relDirPath = '', cache = null) {
+export function shouldSkipDataDirectory(absDirPath, relDirPath = '', cache = null, onDirError = null) {
     const posixRel = String(relDirPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
     if (posixRel && KOTLIN_SOURCE_ROOT_RE.test(posixRel)) {
         return false;
@@ -207,8 +207,9 @@ export function shouldSkipDataDirectory(absDirPath, relDirPath = '', cache = nul
     if (cache && cache.has(cacheKey)) {
         return cache.get(cacheKey);
     }
+    let sawError = false;
     const record = (result) => {
-        if (cache) cache.set(cacheKey, result);
+        if (cache && !sawError) cache.set(cacheKey, result);
         return result;
     };
     let scanned = 0;
@@ -218,7 +219,13 @@ export function shouldSkipDataDirectory(absDirPath, relDirPath = '', cache = nul
         let entries;
         try {
             entries = fs.readdirSync(dir, { withFileTypes: true });
-        } catch {
+        } catch (err) {
+            if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') {
+                sawError = true;
+                if (typeof onDirError === 'function') {
+                    onDirError(dir, err);
+                }
+            }
             continue;
         }
         entries.sort((a, b) => a.name.localeCompare(b.name));
@@ -1709,7 +1716,9 @@ function resolveImportedCodeNode(importerPath, specifier, codeByPath, nodeByPath
         const lowerFile = fileName.toLowerCase();
         const normalizedImporter = path.posix.normalize(String(importerPath || '').replace(/\\/g, '/'));
         const isCargoBinRoot = /(?:^|\/)src\/bin\/[^/]+\.rs$/i.test(normalizedImporter);
-        const isCargoIntegrationTestRoot = /(?:^|\/)tests\/[^/]+\.rs$/i.test(normalizedImporter);
+        const isCargoIntegrationTestRoot =
+            /(?:^|\/)tests\/[^/]+\.rs$/i.test(normalizedImporter) &&
+            !/(?:^|\/)src\/(?:.*\/)?tests\/[^/]+\.rs$/i.test(normalizedImporter);
         const isDirRootFile =
             lowerFile === 'lib.rs' ||
             lowerFile === 'main.rs' ||
@@ -2498,7 +2507,8 @@ function parseMarkdownArtifactMeta(content, relPath) {
     let supersedesRef = null;
     if (supersedesMatch) {
         const supRaw = supersedesMatch[1].trim();
-        const firstTok = supRaw.split(/[,\s]/)[0].replace(/^`|`$/g, '').trim();
+        const backtickMatch = /^`([^`]+)`/.exec(supRaw);
+        const firstTok = (backtickMatch ? backtickMatch[1] : supRaw.split(/[,\s]/)[0]).trim();
         const isExplicitTypedRef = /^(?:adr|inv|inc|pr|doc):/i.test(firstTok);
         if (isExplicitTypedRef) {
             const colonIdx = firstTok.indexOf(':');
@@ -2936,7 +2946,9 @@ export function compileDiscoveredFilesToGraph(
     const deferredMarkdownLinks = [];
     const knownCodeRelPaths = new Set();
     const knownEnvIds = new Set();
+    const envPathToId = new Map();
     const knownDocIds = new Set();
+    const docPathToId = new Map();
     const envKeyToNodes = new Map();
     const mdCodeToNodes = new Map();
 
@@ -3012,6 +3024,7 @@ export function compileDiscoveredFilesToGraph(
             const { sanitizedEnv, definedKeys, baseId } = envMetaByItem.get(item);
             const primaryId = (envIdCounts.get(baseId) || 0) > 1 ? `env:${item.relPath}` : baseId;
             knownEnvIds.add(primaryId);
+            envPathToId.set(`env:${item.relPath}`, primaryId);
             for (const key of definedKeys) {
                 if (!envKeyToNodes.has(key)) envKeyToNodes.set(key, []);
                 envKeyToNodes.get(key).push({ relPath: item.relPath, id: primaryId });
@@ -3038,6 +3051,7 @@ export function compileDiscoveredFilesToGraph(
             const prefix = mdMeta.id.includes(':') ? mdMeta.id.slice(0, mdMeta.id.indexOf(':')) : 'doc';
             const resolvedId = isColliding ? `${prefix}:${item.relPath}` : mdMeta.id;
             knownDocIds.add(resolvedId);
+            docPathToId.set(`${prefix}:${item.relPath}`, resolvedId);
             if (mdMeta.id !== `doc:${item.relPath}`) {
                 if (!mdCodeToNodes.has(mdMeta.id)) mdCodeToNodes.set(mdMeta.id, []);
                 mdCodeToNodes.get(mdMeta.id).push({ relPath: item.relPath, id: resolvedId });
@@ -3071,6 +3085,9 @@ export function compileDiscoveredFilesToGraph(
             if (knownDocIds.has(ref)) {
                 return ref;
             }
+            if (docPathToId.has(ref)) {
+                return docPathToId.get(ref);
+            }
             if (mdCodeToNodes.has(ref)) {
                 return pickNearestCandidate(originRelPath, mdCodeToNodes.get(ref));
             }
@@ -3080,13 +3097,19 @@ export function compileDiscoveredFilesToGraph(
             return ref;
         }
         if (ref.startsWith('env:')) {
+            const envTarget = ref.slice(4).trim();
+            const isPathQualified = envTarget.includes('/') || envTarget.startsWith('.env') || /\.env/i.test(envTarget);
+            if (!isPathQualified && envKeyToNodes.has(envTarget)) {
+                return pickNearestCandidate(originRelPath, envKeyToNodes.get(envTarget));
+            }
             if (knownEnvIds.has(ref)) {
                 return ref;
             }
-            const envTarget = ref.slice(4).trim();
+            if (envPathToId.has(ref)) {
+                return envPathToId.get(ref);
+            }
             if (envKeyToNodes.has(envTarget)) {
-                const picked = pickNearestCandidate(originRelPath, envKeyToNodes.get(envTarget));
-                if (picked) return picked;
+                return pickNearestCandidate(originRelPath, envKeyToNodes.get(envTarget));
             }
             return ref;
         }

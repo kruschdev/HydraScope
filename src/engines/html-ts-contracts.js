@@ -247,7 +247,31 @@ function scan(src, relPath, c, unguarded) {
         }
         let i = next(start);
         if (t[i] === ':') {
-            for (let n = 0; n < 40 && t[i] && !['{', '=>', ';'].includes(t[i]); n++) i = next(i);
+            const RETURN_TYPE_JOIN_TOKS = new Set([':', '|', '&', '?', 'extends', 'infer', 'readonly', 'keyof', 'typeof']);
+            const RETURN_TYPE_AFTER_BRACE = new Set(['{', '=>', '|', '&', '[', 'extends', 'as', 'satisfies']);
+            i = next(i);
+            let angleDepth = 0;
+            for (let n = 0; n < 80 && i < t.length && t[i]; n++) {
+                const tok = t[i];
+                if (tok === '<') { angleDepth++; i++; continue; }
+                if (tok === '<<') { angleDepth += 2; i++; continue; }
+                if (tok === '>' && angleDepth > 0) { angleDepth--; i++; continue; }
+                if (tok === '>>' && angleDepth > 0) { angleDepth = Math.max(0, angleDepth - 2); i++; continue; }
+                if (tok === '>>>' && angleDepth > 0) { angleDepth = Math.max(0, angleDepth - 3); i++; continue; }
+                if (angleDepth === 0) {
+                    if (tok === '=>' || tok === ';') break;
+                    if (tok === '{') {
+                        const prevTok = t[i - 1];
+                        const afterBrace = pair[i] !== undefined ? t[pair[i] + 1] : undefined;
+                        if (RETURN_TYPE_JOIN_TOKS.has(prevTok) || (afterBrace !== undefined && RETURN_TYPE_AFTER_BRACE.has(afterBrace))) {
+                            i = next(i);
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                i = next(i);
+            }
         }
         if (t[i] === '=>') return i + 1;
         return t[start] === '(' && t[i] === '{' ? i : -1;
@@ -384,15 +408,23 @@ function scan(src, relPath, c, unguarded) {
         if (name === '=>' && i > 0) {
             const isBlockArrow = t[i + 1] === '{' && Boolean(pair[i + 1]);
             const targetScope = isBlockArrow ? i + 1 : -1;
-            const isAsiBoundary = (prevTok, curTok) => {
+            const isAsiBoundary = (prevTok, curTok, prevPrevTok) => {
                 if (!prevTok || !curTok) return true;
-                if (/^[([{,;:?=!&|^~+\-*%<>]$/.test(prevTok) ||
+                if (/^[([{,;:?=!&|^~+\-*%<>/]$/.test(prevTok) ||
                     prevTok === '=>' || prevTok === '.' || prevTok === '?.' ||
                     prevTok === '&&' || prevTok === '||' || prevTok === '??' ||
                     prevTok === '==' || prevTok === '===' || prevTok === '!=' || prevTok === '!==' ||
                     prevTok === '<=' || prevTok === '>=' || prevTok === '<<' || prevTok === '>>' || prevTok === '>>>' ||
-                    prevTok === '+=' || prevTok === 'return' || prevTok === 'throw' ||
-                    prevTok === 'in' || prevTok === 'instanceof') {
+                    prevTok === '+=') {
+                    return false;
+                }
+                if (!isDot(prevPrevTok) && (
+                    prevTok === 'return' || prevTok === 'throw' ||
+                    prevTok === 'await' || prevTok === 'yield' ||
+                    prevTok === 'typeof' || prevTok === 'void' ||
+                    prevTok === 'delete' || prevTok === 'new' ||
+                    prevTok === 'in' || prevTok === 'instanceof'
+                )) {
                     return false;
                 }
                 if (curTok === '.' || curTok === '?.' || curTok === '[' || curTok === '(' ||
@@ -407,9 +439,30 @@ function scan(src, relPath, c, unguarded) {
                 }
                 return true;
             };
+            const ARROW_PARAM_PREV_OK = new Set([
+                '=', ',', ';', ':', '{', '(', '[', '=>', '?', '&&', '||', '??',
+                'return', 'throw', 'async', '>', '>>', '>>>', 'await', 'yield',
+            ]);
             const findArrowParamOpen = (arrowIdx) => {
                 if (t[arrowIdx - 1] === ')' && pair[arrowIdx - 1] !== undefined) {
                     return pair[arrowIdx - 1];
+                }
+                // Immediate single-identifier parameter (`enabled ? makeFn() : data => data.local`):
+                // never walk backward across a ternary `:` to grab a preceding call expression's `(...)`.
+                if (identifier(t[arrowIdx - 1]) && t[arrowIdx - 2] === ':') {
+                    const beforeColon = t[arrowIdx - 3];
+                    if (beforeColon === ')' && pair[arrowIdx - 3] !== undefined) {
+                        const open = pair[arrowIdx - 3];
+                        const beforeOpen = t[open - 1];
+                        if (beforeOpen !== undefined && !ARROW_PARAM_PREV_OK.has(beforeOpen)) {
+                            return -1;
+                        }
+                        if (identifier(t[open + 1]) && t[open + 2] === '(') {
+                            return -1;
+                        }
+                        return open;
+                    }
+                    return -1;
                 }
                 let depth = 0;
                 let k = arrowIdx - 1;
@@ -429,7 +482,15 @@ function scan(src, relPath, c, unguarded) {
                     if (tok === '<<') { if (depth > 0) depth = Math.max(0, depth - 2); continue; }
                     if (depth === 0) {
                         if (tok === ':' && t[k - 1] === ')' && pair[k - 1] !== undefined) {
-                            return pair[k - 1];
+                            const open = pair[k - 1];
+                            const beforeOpen = t[open - 1];
+                            if (beforeOpen !== undefined && !ARROW_PARAM_PREV_OK.has(beforeOpen)) {
+                                break;
+                            }
+                            if (identifier(t[open + 1]) && t[open + 2] === '(') {
+                                break;
+                            }
+                            return open;
                         }
                         if (tok === ';' || tok === ',' || tok === '=' || tok === '=>' || tok === '{' || tok === '(' || tok === '[') {
                             break;
@@ -442,7 +503,7 @@ function scan(src, relPath, c, unguarded) {
             if (!isBlockArrow) {
                 arrowEnd = i + 1;
                 while (arrowEnd < t.length && ![';', ',', ')', ']', '}'].includes(t[arrowEnd])) {
-                    if (arrowEnd > i + 1 && nl[arrowEnd] && isAsiBoundary(t[arrowEnd - 1], t[arrowEnd])) {
+                    if (arrowEnd > i + 1 && nl[arrowEnd] && isAsiBoundary(t[arrowEnd - 1], t[arrowEnd], t[arrowEnd - 2])) {
                         break;
                     }
                     arrowEnd = next(arrowEnd);

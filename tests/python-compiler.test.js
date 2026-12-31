@@ -723,3 +723,23 @@ test('R02 Python regressions: local regular package shadows shared fallback; spl
     ]);
     assert.deepEqual(deps(splitNs, 'ns_one'), ['ns_two']);
 });
+
+test('R03 Python regressions: dotted split-namespace PEP 420 imports and regular package shadowing', () => {
+    const deps = (g, id) => g.edges.filter((e) => e.type === 'IMPACTS' && e.to === id).map((e) => e.from).sort();
+
+    // #13: Dotted split-namespace imports must not treat terminal leaf module as a blocking regular package.
+    const dottedNs = compileArtifactsToGraph([
+        { id: 'ns_one', path: 'packages/a/src/ns/one.py', content: 'import ns.two\nfrom ns.two import X\nimport ns.sub.y\n' },
+        { id: 'ns_two', path: 'packages/b/src/ns/two.py', content: 'X = 2\n' },
+        { id: 'ns_sub_y', path: 'packages/c/src/ns/sub/y.py', content: 'Y = 3\n' },
+    ]);
+    assert.deepEqual(deps(dottedNs, 'ns_one'), ['ns_sub_y', 'ns_two']);
+
+    // Local regular package ns/__init__.py still shadows split-namespace fallback.
+    const shadowedDotted = compileArtifactsToGraph([
+        { id: 'local_ns', path: 'packages/a/src/ns/__init__.py', content: '' },
+        { id: 'local_one', path: 'packages/a/src/ns/one.py', content: 'import ns.two\nfrom ns.two import X\n' },
+        { id: 'remote_two', path: 'packages/b/src/ns/two.py', content: 'X = 2\n' },
+    ]);
+    assert.deepEqual(deps(shadowedDotted, 'local_one'), []);
+});

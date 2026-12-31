@@ -940,7 +940,7 @@ export function createPythonResolver(codeByPath, metadata = new Map(), workspace
         const sharedList = packages.get(first);
         if (!sharedList?.length) return null;
         const walkPath = name ? [...parts, name] : parts;
-        const namespacePrefixLen = parts.length;
+        const namespacePrefixLen = Math.max(0, walkPath.length - 1);
         const matches = [];
         const seenDirs = new Set();
         for (const shared of sharedList) {

@@ -359,3 +359,42 @@ test('R02 html-ts-contracts regressions: param binding depths, generic fn, retur
         ]
     );
 });
+
+test('R03 html-ts-contracts regressions: ternary arrow colon, generic fn object return type, multiline concise arrow continuations', () => {
+    // #14: Conditional-expression colon must not be mistaken for a return-typed arrow parameter list.
+    const cTernary = scan(`
+        const data = window.__TEST_DATA__;
+        const f = enabled ? makeFn() : data => data.local;
+        console.log(data.outer);
+    `);
+    const keys14 = cTernary.reads.map((r) => `${r.container}.${r.key}`);
+    assert.ok(keys14.includes('__TEST_DATA__.outer'));
+    assert.ok(!keys14.includes('__TEST_DATA__.local'));
+
+    // #15: Generic function with object-literal return type must bind parameter scope to body `{`, not return type `{`.
+    const cObjRet = scan(`
+        const data = window.__TEST_DATA__;
+        function f<T extends { name: string }>(data: T): { name: string } {
+            return { name: data.name };
+        }
+        console.log(data.outerRead);
+    `);
+    const keys15 = cObjRet.reads.map((r) => `${r.container}.${r.key}`);
+    assert.ok(keys15.includes('__TEST_DATA__.outerRead'));
+    assert.ok(!keys15.includes('__TEST_DATA__.name'));
+
+    // #16: Multiline concise arrow continuations across division `/` and prefix `await`.
+    const cMulti = scan(`
+        const data = window.__TEST_DATA__;
+        const ratio = data => data.value /
+            data.total;
+        const load = async data => await
+            data.load();
+        console.log(data.afterArrows);
+    `);
+    const keys16 = cMulti.reads.map((r) => `${r.container}.${r.key}`);
+    assert.ok(keys16.includes('__TEST_DATA__.afterArrows'));
+    assert.ok(!keys16.includes('__TEST_DATA__.value'));
+    assert.ok(!keys16.includes('__TEST_DATA__.total'));
+    assert.ok(!keys16.includes('__TEST_DATA__.load'));
+});

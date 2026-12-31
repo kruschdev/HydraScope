@@ -368,7 +368,12 @@ function buildWorkspaceSnapshot(
                 if (
                     SKIPPED_DIRS.has(name) ||
                     name.startsWith('.') ||
-                    (name === 'data' && shouldSkipDataDirectory(fullPath, relDirPath, dataDirCache))
+                    (name === 'data' && shouldSkipDataDirectory(fullPath, relDirPath, dataDirCache, (errDir, err) => {
+                        if (!isAbsenceError(err)) {
+                            const relErrDir = path.relative(resolvedRoot, errDir).split(path.sep).join('/');
+                            dirReadErrors.set(relErrDir || '.', err?.code || 'FS_ERROR');
+                        }
+                    }))
                 ) {
                     continue;
                 }
@@ -596,6 +601,15 @@ export function applyFileDeltas(
             return rebuilt;
         }
         const { readErrors, dirReadErrors } = built;
+        if (dirReadErrors && (dirReadErrors.has('.') || dirReadErrors.has(''))) {
+            const rootCode = dirReadErrors.get('.') || dirReadErrors.get('') || 'FS_ERROR';
+            return errorEnvelope(
+                'WORKSPACE_READ_ERROR',
+                `Full snapshot fallback failed because workspace root is unreadable (${rootCode}).`,
+                { code: rootCode, fallbackReason },
+                TOOL_DELTA
+            );
+        }
         const nextSnap = rebuilt.data.snapshot;
         let nextFiles = nextSnap.discoveredFilesByRelPath;
         let nextHashes = nextSnap.sha256ByRelPath;
@@ -706,6 +720,8 @@ export function applyFileDeltas(
             if (stagedFiles.delete(relPath)) {
                 stagedHashes.delete(relPath);
                 appliedDeleted.push(relPath);
+                validChanged.delete(relPath);
+                validDeleted.add(relPath);
             }
             rejectedPaths.push({ path: sanitizeSafeLabel(relPath), reason: 'symlink_rejected' });
             continue;
@@ -714,6 +730,8 @@ export function applyFileDeltas(
             if (stagedFiles.delete(relPath)) {
                 stagedHashes.delete(relPath);
                 appliedDeleted.push(relPath);
+                validChanged.delete(relPath);
+                validDeleted.add(relPath);
             }
             continue;
         }
@@ -721,6 +739,8 @@ export function applyFileDeltas(
             if (stagedFiles.delete(relPath)) {
                 stagedHashes.delete(relPath);
                 appliedDeleted.push(relPath);
+                validChanged.delete(relPath);
+                validDeleted.add(relPath);
             }
             continue;
         }
@@ -734,6 +754,8 @@ export function applyFileDeltas(
                 if (stagedFiles.delete(relPath)) {
                     stagedHashes.delete(relPath);
                     appliedDeleted.push(relPath);
+                    validChanged.delete(relPath);
+                    validDeleted.add(relPath);
                 }
             } else {
                 rejectedPaths.push({
@@ -748,6 +770,8 @@ export function applyFileDeltas(
             if (stagedFiles.delete(relPath)) {
                 stagedHashes.delete(relPath);
                 appliedDeleted.push(relPath);
+                validChanged.delete(relPath);
+                validDeleted.add(relPath);
             }
             rejectedPaths.push({ path: sanitizeSafeLabel(relPath), reason: 'symlink_escape' });
             continue;
@@ -757,6 +781,8 @@ export function applyFileDeltas(
             if (stagedFiles.delete(relPath)) {
                 stagedHashes.delete(relPath);
                 appliedDeleted.push(relPath);
+                validChanged.delete(relPath);
+                validDeleted.add(relPath);
             }
             continue;
         }
@@ -769,6 +795,8 @@ export function applyFileDeltas(
                 if (stagedFiles.delete(relPath)) {
                     stagedHashes.delete(relPath);
                     appliedDeleted.push(relPath);
+                    validChanged.delete(relPath);
+                    validDeleted.add(relPath);
                 }
             } else {
                 rejectedPaths.push({
@@ -783,6 +811,8 @@ export function applyFileDeltas(
             if (stagedFiles.delete(relPath)) {
                 stagedHashes.delete(relPath);
                 appliedDeleted.push(relPath);
+                validChanged.delete(relPath);
+                validDeleted.add(relPath);
             }
             continue;
         }

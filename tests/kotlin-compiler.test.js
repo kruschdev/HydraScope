@@ -1507,3 +1507,71 @@ test('R02 repo-compiler regressions: explicit path-qualified Supersedes, collidi
         fs.rmSync(tmp, { recursive: true, force: true });
     }
 });
+
+test('R03 repo-compiler regressions: colliding env Governs ambiguity, unique path-qualified ADR, spaced backtick Supersedes, nested src/tests/*.rs', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hydrascope-r03-repo-'));
+    try {
+        // #1: Colliding env key PORT where only one file got shorthand id `env:PORT`.
+        // Root doc `Governs: env:PORT` is ambiguous and must NOT silently pick services/a/.env.example.
+        // Path-qualified `Governs: env:services/a/.env.example` still resolves explicitly.
+        writeFile(tmp, 'services/a/.env.example', 'PORT=3001\nAPP_A=1\n');
+        writeFile(tmp, 'services/b/.env.example', 'OTHER=2\nPORT=3002\n');
+        writeFile(tmp, 'docs/ambiguous.md', '# Ambiguous Port Doc\nGoverns: env:PORT\n\nShould not pick arbitrarily.');
+        writeFile(tmp, 'docs/explicit.md', '# Explicit Port Doc\nGoverns: env:services/a/.env.example\n\nTargets A explicitly.');
+
+        // #2: Unique ADR keeps shorthand id `adr:ADR-001`, yet path-qualified `Supersedes: adr:pkg/ADR-001.md` resolves cleanly.
+        writeFile(tmp, 'pkg/ADR-001.md', '# ADR-001 Unique\n\nOld unique decision.');
+        writeFile(tmp, 'pkg/ADR-002.md', '# ADR-002 Replacement\nSupersedes: adr:pkg/ADR-001.md\n\nReplaces unique ADR via path.');
+
+        // #3: Backtick-quoted doc path with spaces in Supersedes must not truncate at whitespace.
+        writeFile(tmp, 'policies/old policy.md', '# Old Policy\n\nLegacy policy text.');
+        writeFile(tmp, 'policies/new policy.md', '# New Policy\nSupersedes: `doc:policies/old policy.md`\n\nUpdated policy text.');
+
+        // #4: Nested src/tests/*.rs is a normal submodule file, NOT a Cargo integration-test crate root.
+        writeFile(tmp, 'crate/src/tests/smoke.rs', 'mod helper;\n#[test] fn ok() {}\n');
+        writeFile(tmp, 'crate/src/tests/smoke/helper.rs', 'pub fn assist() {}\n');
+        writeFile(tmp, 'crate/src/tests/helper.rs', 'pub fn wrong() {}\n');
+        writeFile(tmp, 'crate/tests/smoke.rs', 'mod common;\n#[test] fn ok() {}\n');
+        writeFile(tmp, 'crate/tests/common/mod.rs', 'pub fn setup() {}\n');
+        writeFile(tmp, 'crate/tests/smoke/common/mod.rs', 'pub fn wrong() {}\n');
+
+        const res = compileDirectoryToGraph(tmp, { workspaceName: 'r03-repo' });
+        assert.equal(res.ok, true);
+        const g = res.data;
+
+        // #1 assertions
+        const envA = g.nodes.find((n) => n.kind === 'env' && n.path === 'services/a/.env.example');
+        const envB = g.nodes.find((n) => n.kind === 'env' && n.path === 'services/b/.env.example');
+        const ambDoc = g.nodes.find((n) => n.path === 'docs/ambiguous.md');
+        const expDoc = g.nodes.find((n) => n.path === 'docs/explicit.md');
+        assert.ok(envA && envB && ambDoc && expDoc);
+        assert.equal(envA.id, 'env:PORT', 'precondition: services/a/.env.example kept shorthand id env:PORT');
+        assert.equal(g.edges.some((e) => e.from === ambDoc.id && e.type === 'GOVERNS'), false, 'ambiguous root Governs: env:PORT must not emit a GOVERNS edge');
+        assert.ok(g.edges.some((e) => e.from === expDoc.id && e.to === envA.id && e.type === 'GOVERNS'), 'explicit path-qualified env: ref must resolve');
+
+        // #2 assertions
+        const uniqueAdr = g.nodes.find((n) => n.path === 'pkg/ADR-001.md');
+        const replAdr = g.nodes.find((n) => n.path === 'pkg/ADR-002.md');
+        assert.ok(uniqueAdr && replAdr);
+        assert.equal(uniqueAdr.id, 'adr:ADR-001', 'precondition: unique ADR kept shorthand id');
+        assert.equal(uniqueAdr.isCurrent, false, 'unique ADR must be retired by path-qualified Supersedes');
+        assert.equal(uniqueAdr.supersededBy, replAdr.id);
+        assert.ok(g.edges.some((e) => e.from === replAdr.id && e.to === uniqueAdr.id && e.type === 'SUPERSEDES'));
+
+        // #3 assertions
+        const oldPol = g.nodes.find((n) => n.path === 'policies/old policy.md');
+        const newPol = g.nodes.find((n) => n.path === 'policies/new policy.md');
+        assert.ok(oldPol && newPol);
+        assert.equal(oldPol.isCurrent, false, 'spaced backtick-quoted Supersedes doc must be retired');
+        assert.equal(oldPol.supersededBy, newPol.id);
+        assert.ok(g.edges.some((e) => e.from === newPol.id && e.to === oldPol.id && e.type === 'SUPERSEDES'));
+
+        // #4 assertions
+        assert.ok(g.edges.some((e) => e.from === 'file:crate/src/tests/smoke/helper.rs' && e.to === 'file:crate/src/tests/smoke.rs' && e.type === 'IMPACTS'));
+        assert.equal(g.edges.some((e) => e.from === 'file:crate/src/tests/helper.rs' && e.to === 'file:crate/src/tests/smoke.rs'), false);
+        assert.ok(g.edges.some((e) => e.from === 'file:crate/tests/common/mod.rs' && e.to === 'file:crate/tests/smoke.rs' && e.type === 'IMPACTS'));
+        assert.equal(g.edges.some((e) => e.from === 'file:crate/tests/smoke/common/mod.rs' && e.to === 'file:crate/tests/smoke.rs'), false);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});

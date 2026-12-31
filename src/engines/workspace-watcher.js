@@ -296,6 +296,19 @@ export function createWorkspaceWatcher({
                 }
                 // File may have been deleted; let it flow through normal classification.
             }
+        } else {
+            try {
+                const st = fs.lstatSync(absCandidate);
+                if (st.isSymbolicLink() && reconcileTrackedSubtree(relPath) > 0) {
+                    scheduleFlush(gen);
+                    return;
+                }
+            } catch (err) {
+                if (isAbsenceError(err) && reconcileTrackedSubtree(relPath) > 0) {
+                    scheduleFlush(gen);
+                    return;
+                }
+            }
         }
 
         const isKnownDataPath = trackedDataPaths.has(relPath);
@@ -321,8 +334,11 @@ export function createWorkspaceWatcher({
     }
 
     function detachWatcher(absDir, watcher) {
-        watchedDirs.delete(absDir);
-        watchedDirMeta.delete(absDir);
+        const currentMeta = watchedDirMeta.get(absDir);
+        if (!watcher || !currentMeta || currentMeta.watcher === watcher) {
+            watchedDirs.delete(absDir);
+            watchedDirMeta.delete(absDir);
+        }
         if (watcher) {
             watchers = watchers.filter((w) => w !== watcher);
             try {
@@ -353,10 +369,12 @@ export function createWorkspaceWatcher({
         try {
             const w = fs.watch(absDir, { persistent: false }, (eventType, filename) => {
                 if (gen !== generation || cancelled || !active) return;
+                if (watchedDirMeta.get(absDir)?.watcher !== w) return;
                 handleWatchEvent(eventType, filename, absDir, gen);
             });
             w.on('error', (err) => {
                 if (gen !== generation || cancelled || !active) return;
+                if (watchedDirMeta.get(absDir)?.watcher !== w) return;
                 detachWatcher(absDir, w);
                 reportError(err);
             });
@@ -425,6 +443,11 @@ export function createWorkspaceWatcher({
             try {
                 const realEntry = fs.realpathSync(absPath);
                 if (!isInsideRoot(resolvedRoot, realEntry)) {
+                    if (trackedFiles.has(relPath) || trackedDataPaths.has(relPath)) {
+                        trackedFiles.delete(relPath);
+                        trackedDataPaths.delete(relPath);
+                        deletedPaths.push(relPath);
+                    }
                     continue;
                 }
             } catch (err) {
@@ -492,11 +515,15 @@ export function createWorkspaceWatcher({
                 { recursive: true, persistent: false },
                 (eventType, filename) => {
                     if (gen !== generation || cancelled || !active) return;
+                    const currentMeta = watchedDirMeta.get(resolvedRoot);
+                    if (currentMeta && currentMeta.watcher !== rootWatcher) return;
                     handleWatchEvent(eventType, filename, resolvedRoot, gen);
                 }
             );
             rootWatcher.on('error', (err) => {
                 if (gen !== generation || cancelled || !active) return;
+                const currentMeta = watchedDirMeta.get(resolvedRoot);
+                if (currentMeta && currentMeta.watcher !== rootWatcher) return;
                 detachWatcher(resolvedRoot, rootWatcher);
                 degraded = true;
                 reportError(err);

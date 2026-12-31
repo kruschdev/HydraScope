@@ -1146,3 +1146,82 @@ test('R02 TypeScript regressions: explicit null export condition, relational < t
         ['READ']
     );
 });
+
+test('R03 TypeScript regressions: conditional export nulls, >= angle pop, ternary relational <, optional-chain delete & TS assertion env targets', () => {
+    // #10: Mutually exclusive browser/development nulls do NOT abort node/production/default;
+    // arrays exhausting with only null / { node: null } DO abort default; [null, './cjs.js'] resolves.
+    const expRes = compile({
+        'packages/a/package.json': JSON.stringify({
+            name: 'pkg-a',
+            exports: { '.': { browser: null, node: './node.js', default: './def.js' } },
+        }),
+        'packages/a/node.js': 'export const a = 1;',
+        'packages/a/def.js': 'export const d = 1;',
+        'packages/b/package.json': JSON.stringify({
+            name: 'pkg-b',
+            exports: { '.': { development: null, production: './prod.js', default: './def.js' } },
+        }),
+        'packages/b/prod.js': 'export const b = 1;',
+        'packages/b/def.js': 'export const d = 1;',
+        'packages/c/package.json': JSON.stringify({
+            name: 'pkg-c',
+            exports: { '.': { require: [null], default: './esm.js' } },
+        }),
+        'packages/c/esm.js': 'export const c = 1;',
+        'packages/d/package.json': JSON.stringify({
+            name: 'pkg-d',
+            exports: { '.': { require: [{ node: null }], default: './esm.js' } },
+        }),
+        'packages/d/esm.js': 'export const d = 1;',
+        'packages/e/package.json': JSON.stringify({
+            name: 'pkg-e',
+            exports: { '.': { require: [null, './cjs.js'], default: './esm.js' } },
+        }),
+        'packages/e/cjs.js': 'export const e = 1;',
+        'packages/e/esm.js': 'export const esm = 1;',
+        'app/a.mjs': "import 'pkg-a';",
+        'app/b.mjs': "import 'pkg-b';",
+        'app/c.cjs': "require('pkg-c');",
+        'app/c.mjs': "import 'pkg-c';",
+        'app/d.cjs': "require('pkg-d');",
+        'app/e.cjs': "require('pkg-e');",
+    });
+    assert.deepEqual(dependencies(expRes, 'app/a.mjs'), ['packages/a/node.js']);
+    assert.deepEqual(dependencies(expRes, 'app/b.mjs'), ['packages/b/prod.js']);
+    assert.deepEqual(dependencies(expRes, 'app/c.cjs'), []);
+    assert.deepEqual(dependencies(expRes, 'app/c.mjs'), ['packages/c/esm.js']);
+    assert.deepEqual(dependencies(expRes, 'app/d.cjs'), []);
+    assert.deepEqual(dependencies(expRes, 'app/e.cjs'), ['packages/e/cjs.js']);
+
+    // #11: >= fast path pops generic angle; ternary relational < pops cleanly before regex literals.
+    assert.deepEqual(
+        scanTypeScript("const xs: Array<number>=n > /[/*]/.exec(s).index ? [] : [0]; import './g1'; export const G1=1;"),
+        { symbols: ['G1'], imports: ['./g1'], env: [] }
+    );
+    assert.deepEqual(
+        scanTypeScript("const m: Map<string, number>=new Map(); const ok = n > /[/*]/.exec(s).index; import './g2'; export const G2=1;"),
+        { symbols: ['G2'], imports: ['./g2'], env: [] }
+    );
+    assert.deepEqual(
+        scanTypeScript("const v = a < b ? x : y > /[/*]/.exec(s).index; import './t1'; export const T1=1;"),
+        { symbols: ['T1'], imports: ['./t1'], env: [] }
+    );
+    assert.deepEqual(
+        scanTypeScript("const v = cond ? a < b : c > /[/*]/.exec(s).index; import './t2'; export const T2=1;"),
+        { symbols: ['T2'], imports: ['./t2'], env: [] }
+    );
+
+    // #12: Optional-chain delete emits READS_ENV; parenthesized TS assertion/non-null writes emit zero reads.
+    assert.deepEqual(
+        scanTypeScript(
+            "delete (process.env.DEL_OPT)?.extra; " +
+            "delete (process.env['DEL_OPT_BRACKET'])?.extra; " +
+            "(process.env.AS_STR as string) = '3000'; " +
+            "(process.env.AS_ANY as any) = '3000'; " +
+            "(process.env.NON_NULL!) = '3000'; " +
+            "(process.env.SAT satisfies string) = '3000'; " +
+            "(process.env['BRACKET_AS'] as string) = '3000';"
+        ).env,
+        ['DEL_OPT', 'DEL_OPT_BRACKET']
+    );
+});
