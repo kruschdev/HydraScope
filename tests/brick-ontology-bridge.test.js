@@ -2582,3 +2582,177 @@ test('R05 regression: suffix-only org isolation (Mode 1 & 2), earlier replacemen
         )
     );
 });
+
+test('R06 regression: non-hex version tokens never register prefix supersession aliases while hex digest 8/12-char prefixes keep working', async () => {
+    // #1: Unresolved final-version ref `brick:fee@v1-10-12` MUST NOT match `brick:fee@v1-10-12-rc1~alpha`
+    const unresolvedRcOnly = compileExchangeSnapshotToHydraGraph({
+        nodes: [
+            {
+                id: 'brick:fee@v1-10-11~alpha',
+                kind: 'brick',
+                orgId: 'alpha',
+                validFrom: '2026-01-01',
+                supersededBy: 'brick:fee@v1-10-12',
+            },
+            {
+                id: 'brick:fee@v1-10-12-rc1~alpha',
+                kind: 'brick',
+                orgId: 'alpha',
+                validFrom: '2026-03-01',
+            },
+        ],
+        edges: [],
+    });
+    assert.equal(unresolvedRcOnly.ok, true);
+    const rcOnlyPrev = unresolvedRcOnly.data.nodes.find((n) => n.id === 'brick:fee@v1-10-11~alpha');
+    const rcOnlyCand = unresolvedRcOnly.data.nodes.find((n) => n.id === 'brick:fee@v1-10-12-rc1~alpha');
+    assert.equal(rcOnlyPrev.isCurrent, true);
+    assert.equal(rcOnlyPrev.supersededBy, null);
+    assert.equal(rcOnlyPrev.retiredAt, null);
+    assert.equal(rcOnlyCand.isCurrent, true);
+    assert.equal(
+        unresolvedRcOnly.data.edges.some((e) => e.type === 'SUPERSEDES'),
+        false
+    );
+
+    // #2: Mode 2 non-hex version tokens also MUST NOT register 8/12-char prefix aliases
+    const mode2RcOnly = compileExchangeSnapshotToHydraGraph({
+        bricks: [
+            {
+                id: 'brick:fee@v1-10-11~alpha',
+                orgId: 'alpha',
+                supersededBy: 'fee@v1-10-12',
+                ontology: { validFrom: '2026-01-01', stacks: ['node-esm'] },
+            },
+            {
+                id: 'brick:fee@v1-10-12-rc1~alpha',
+                orgId: 'alpha',
+                ontology: { validFrom: '2026-03-01', stacks: ['node-esm'] },
+            },
+        ],
+    });
+    assert.equal(mode2RcOnly.ok, true);
+    const m2RcPrev = mode2RcOnly.data.nodes.find((n) => n.id === 'brick:fee@v1-10-11');
+    const m2RcCand = mode2RcOnly.data.nodes.find((n) => n.id === 'brick:fee@v1-10-12-rc1');
+    assert.ok(m2RcPrev && m2RcCand);
+    assert.equal(m2RcPrev.isCurrent, true);
+    assert.equal(m2RcPrev.supersededBy, null);
+    assert.equal(m2RcPrev.retiredAt, null);
+    assert.equal(m2RcCand.isCurrent, true);
+    assert.equal(
+        mode2RcOnly.data.edges.some((e) => e.type === 'SUPERSEDES'),
+        false
+    );
+
+    // #3: When exact final version IS present alongside rc1, both `brick:fee@v1-10-12` and `fee@v1-10-12` resolve to it
+    for (const ref of ['brick:fee@v1-10-12', 'fee@v1-10-12']) {
+        const withFinal = compileExchangeSnapshotToHydraGraph({
+            nodes: [
+                {
+                    id: 'brick:fee@v1-10-11~alpha',
+                    kind: 'brick',
+                    orgId: 'alpha',
+                    validFrom: '2026-01-01',
+                    supersededBy: ref,
+                },
+                {
+                    id: 'brick:fee@v1-10-12-rc1~alpha',
+                    kind: 'brick',
+                    orgId: 'alpha',
+                    validFrom: '2026-03-01',
+                },
+                {
+                    id: 'brick:fee@v1-10-12~alpha',
+                    kind: 'brick',
+                    orgId: 'alpha',
+                    validFrom: '2026-04-01',
+                },
+            ],
+            edges: [],
+        });
+        assert.equal(withFinal.ok, true);
+        const prev = withFinal.data.nodes.find((n) => n.id === 'brick:fee@v1-10-11~alpha');
+        const rc = withFinal.data.nodes.find((n) => n.id === 'brick:fee@v1-10-12-rc1~alpha');
+        const final = withFinal.data.nodes.find((n) => n.id === 'brick:fee@v1-10-12~alpha');
+        assert.equal(prev.isCurrent, false);
+        assert.equal(prev.supersededBy, final.id);
+        assert.equal(prev.retiredAt, '2026-04-01');
+        assert.equal(rc.isCurrent, true);
+        assert.equal(final.isCurrent, true);
+        assert.ok(
+            withFinal.data.edges.some(
+                (e) => e.from === final.id && e.to === prev.id && e.type === 'SUPERSEDES'
+            )
+        );
+    }
+
+    // #4: 64-char hex digest 8-char and 12-char prefix aliases still work identically in both Mode 1 and Mode 2
+    const LONG_OLD = 'a'.repeat(64);
+    const LONG_NEW = `123456789abc${'f'.repeat(52)}`;
+    for (const prefixLen of [8, 12]) {
+        const prefixRef = `brick:fee@${LONG_NEW.slice(0, prefixLen)}`;
+        const m1 = compileExchangeSnapshotToHydraGraph({
+            nodes: [
+                {
+                    id: `brick:fee@${LONG_OLD}~alpha`,
+                    kind: 'brick',
+                    orgId: 'alpha',
+                    validFrom: '2026-01-01',
+                    supersededBy: prefixRef,
+                },
+                {
+                    id: `brick:fee@${LONG_NEW}~alpha`,
+                    kind: 'brick',
+                    orgId: 'alpha',
+                    validFrom: '2026-06-01',
+                },
+                {
+                    id: `brick:fee@${LONG_NEW}~beta`,
+                    kind: 'brick',
+                    orgId: 'beta',
+                    validFrom: '2026-06-01',
+                },
+            ],
+            edges: [],
+        });
+        assert.equal(m1.ok, true);
+        const m1Old = m1.data.nodes.find((n) => n.id === `brick:fee@${LONG_OLD}~alpha`);
+        const m1AlphaNew = m1.data.nodes.find((n) => n.id === `brick:fee@${LONG_NEW}~alpha`);
+        const m1BetaNew = m1.data.nodes.find((n) => n.id === `brick:fee@${LONG_NEW}~beta`);
+        assert.equal(m1Old.isCurrent, false);
+        assert.equal(m1Old.supersededBy, m1AlphaNew.id);
+        assert.equal(m1BetaNew.isCurrent, true);
+
+        const m2 = compileExchangeSnapshotToHydraGraph({
+            bricks: [
+                {
+                    brickId: 'fee',
+                    sourceHash: LONG_OLD,
+                    orgId: 'alpha',
+                    supersededBy: prefixRef,
+                    ontology: { validFrom: '2026-01-01', stacks: ['node-esm'] },
+                },
+                {
+                    brickId: 'fee',
+                    sourceHash: LONG_NEW,
+                    orgId: 'alpha',
+                    ontology: { validFrom: '2026-06-01', stacks: ['node-esm'] },
+                },
+                {
+                    brickId: 'fee',
+                    sourceHash: LONG_NEW,
+                    orgId: 'beta',
+                    ontology: { validFrom: '2026-06-01', stacks: ['node-esm'] },
+                },
+            ],
+        });
+        assert.equal(m2.ok, true);
+        const m2Old = m2.data.nodes.find((n) => n.id === `brick:fee@${LONG_OLD}`);
+        const m2AlphaNew = m2.data.nodes.find((n) => n.id === `brick:fee@${LONG_NEW}~alpha`);
+        const m2BetaNew = m2.data.nodes.find((n) => n.id === `brick:fee@${LONG_NEW}~beta`);
+        assert.ok(m2Old && m2AlphaNew && m2BetaNew);
+        assert.equal(m2Old.isCurrent, false);
+        assert.equal(m2Old.supersededBy, m2AlphaNew.id);
+        assert.equal(m2BetaNew.isCurrent, true);
+    }
+});

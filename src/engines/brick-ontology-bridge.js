@@ -51,6 +51,7 @@ const ONTOLOGY_NODE_KINDS = new Set([
     'org',
 ]);
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
+const HEX_DIGEST_RE = /^[0-9a-f]+$/i;
 
 const CANONICAL_STACK_META = Object.freeze({
     'node-esm': Object.freeze({
@@ -1034,6 +1035,7 @@ export function compileExchangeSnapshotToHydraGraph(
                 registerBrickAlias(created.id, created.id);
                 registerOrgBrickAlias(orgKeyForAlias, created.id, created.id);
                 if (parsedBrick?.brickId && parsedBrick.hash) {
+                    const isHexDigestHash = HEX_DIGEST_RE.test(parsedBrick.hash);
                     if (HEX_64_RE.test(parsedBrick.hash)) {
                         registerBrickAlias(parsedBrick.hash, created.id);
                         registerOrgBrickAlias(orgKeyForAlias, parsedBrick.hash, created.id);
@@ -1044,12 +1046,12 @@ export function compileExchangeSnapshotToHydraGraph(
                     registerBrickAlias(baseShort, created.id);
                     registerOrgBrickAlias(orgKeyForAlias, baseWithPrefix, created.id);
                     registerOrgBrickAlias(orgKeyForAlias, baseShort, created.id);
-                    if (parsedBrick.hash.length > 12) {
+                    if (isHexDigestHash && parsedBrick.hash.length > 12) {
                         const baseShort12 = `${parsedBrick.brickId}@${parsedBrick.hash.slice(0, 12)}`;
                         registerBrickAlias(baseShort12, created.id);
                         registerOrgBrickAlias(orgKeyForAlias, baseShort12, created.id);
                     }
-                    if (parsedBrick.hash.length > 8) {
+                    if (isHexDigestHash && parsedBrick.hash.length > 8) {
                         const baseShort8 = `${parsedBrick.brickId}@${parsedBrick.hash.slice(0, 8)}`;
                         registerBrickAlias(baseShort8, created.id);
                         registerOrgBrickAlias(orgKeyForAlias, baseShort8, created.id);
@@ -1428,6 +1430,7 @@ export function compileExchangeSnapshotToHydraGraph(
         registerOrgBrickAlias(orgKeyForAlias, canonicalBrickNodeId, brickNode.id);
         registerOrgBrickAlias(orgKeyForAlias, baseBrickNodeId, brickNode.id);
         registerOrgBrickAlias(orgKeyForAlias, `${brickId}@${resolvedHash}`, brickNode.id);
+        const isHexDigestHash = HEX_DIGEST_RE.test(resolvedHash);
         if (HEX_64_RE.test(resolvedHash)) {
             registerOrgBrickAlias(orgKeyForAlias, resolvedHash, brickNode.id);
             if (!hasCrossOrgCollision) {
@@ -1437,13 +1440,13 @@ export function compileExchangeSnapshotToHydraGraph(
         if (!hasCrossOrgCollision) {
             registerBrickAlias(`${brickId}@${resolvedHash}`, brickNode.id);
         }
-        if (resolvedHash.length > 12) {
+        if (isHexDigestHash && resolvedHash.length > 12) {
             registerOrgBrickAlias(orgKeyForAlias, `${brickId}@${resolvedHash.slice(0, 12)}`, brickNode.id);
             if (!hasCrossOrgCollision) {
                 registerBrickAlias(`${brickId}@${resolvedHash.slice(0, 12)}`, brickNode.id);
             }
         }
-        if (resolvedHash.length > 8) {
+        if (isHexDigestHash && resolvedHash.length > 8) {
             registerOrgBrickAlias(orgKeyForAlias, `${brickId}@${resolvedHash.slice(0, 8)}`, brickNode.id);
             if (!hasCrossOrgCollision) {
                 registerBrickAlias(`${brickId}@${resolvedHash.slice(0, 8)}`, brickNode.id);
