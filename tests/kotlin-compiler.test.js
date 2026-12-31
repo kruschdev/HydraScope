@@ -1325,3 +1325,109 @@ test('Carbon Integration Delta10 regressions: linear scrubber, top-level val sco
     ]);
     assert.deepEqual(meta.nodes, []);
 });
+
+test('R01 Lens 1 repo-compiler regressions: env/ADR collisions, whitespace paths, scrubber, data cache, Rust, Kotlin, Ruby', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hs-r01-rc-'));
+    try {
+        // 1. Env template ID collision: two services starting with PORT=80 must both remain and resolve ONE/TWO.
+        fs.mkdirSync(path.join(tmp, 'svc-a'), { recursive: true });
+        fs.mkdirSync(path.join(tmp, 'svc-b'), { recursive: true });
+        fs.writeFileSync(path.join(tmp, 'svc-a', '.env.example'), 'PORT=80\nONE=true\n');
+        fs.writeFileSync(path.join(tmp, 'svc-b', '.env.example'), 'PORT=80\nTWO=true\n');
+        fs.writeFileSync(path.join(tmp, 'svc-a', 'index.js'), 'export const a = process.env.ONE;\n');
+        fs.writeFileSync(path.join(tmp, 'svc-b', 'index.js'), 'export const b = process.env.TWO;\n');
+
+        // 2. Cross-project ADR collision & scoped retirement.
+        fs.mkdirSync(path.join(tmp, 'one'), { recursive: true });
+        fs.mkdirSync(path.join(tmp, 'two'), { recursive: true });
+        fs.writeFileSync(path.join(tmp, 'one', 'ADR-001.md'), '# ADR-001 One\nValid-From: 2026-01-01\n');
+        fs.writeFileSync(path.join(tmp, 'two', 'ADR-001.md'), '# ADR-001 Two\nValid-From: 2026-01-01\n');
+        fs.writeFileSync(path.join(tmp, 'two', 'ADR-002.md'), '# ADR-002 Two\nSupersedes: ADR-001\nValid-From: 2026-02-01\n');
+
+        // 3. Distinct leading/trailing whitespace filenames.
+        fs.writeFileSync(path.join(tmp, ' x.js'), 'export const spaced = 1;\n');
+        fs.writeFileSync(path.join(tmp, 'x.js'), 'export const plain = 2;\n');
+
+        // 4. Bearer/Basic straddling byte 512 must be redacted.
+        const pad = 'a'.repeat(506);
+        const secretBearer = 'superSecretToken123456';
+        const secretBasic = 'dXNlcjpwYXNzd29yZDEyMzQ=';
+        fs.writeFileSync(
+            path.join(tmp, 'auth.js'),
+            `// ${pad} Bearer ${secretBearer}\n// ${pad} Basic ${secretBasic}\nexport const authOk = true;\n`
+        );
+
+        // 5. Rust lifetimes vs char literals & nested module resolution.
+        fs.mkdirSync(path.join(tmp, 'rust', 'src', 'net'), { recursive: true });
+        fs.writeFileSync(
+            path.join(tmp, 'rust', 'src', 'lib.rs'),
+            "pub fn borrow<'a>(x: &'a str, c: char) -> &'a str { let _ = 'z'; let _ = '\\n'; x }\npub mod net;\n"
+        );
+        fs.writeFileSync(path.join(tmp, 'rust', 'src', 'net.rs'), 'pub mod io;\npub fn connect() {}\n');
+        fs.writeFileSync(path.join(tmp, 'rust', 'src', 'net', 'io.rs'), 'pub fn read() {}\n');
+        fs.writeFileSync(path.join(tmp, 'rust', 'src', 'io.rs'), 'pub fn wrong() {}\n');
+
+        // 6. Ruby string literal decoy must not emit require_relative edge.
+        fs.mkdirSync(path.join(tmp, 'ruby'), { recursive: true });
+        fs.writeFileSync(
+            path.join(tmp, 'ruby', 'app.rb'),
+            'puts "require_relative \'./ghost\'"\nrequire_relative "./real"\n'
+        );
+        fs.writeFileSync(path.join(tmp, 'ruby', 'ghost.rb'), 'class Ghost; end\n');
+        fs.writeFileSync(path.join(tmp, 'ruby', 'real.rb'), 'class Real; end\n');
+
+        const compiled = compileDirectoryToGraph(tmp, { maxFiles: 100 });
+        assert.equal(compiled.ok, true);
+        const g = compiled.data;
+
+        // Verify env templates both survive and connect.
+        const envNodes = g.nodes.filter((n) => n.kind === 'env');
+        assert.equal(envNodes.length, 2, 'Both env templates must survive collision');
+        const envA = envNodes.find((n) => n.path === 'svc-a/.env.example');
+        const envB = envNodes.find((n) => n.path === 'svc-b/.env.example');
+        assert.ok(envA && envB && envA.id !== envB.id);
+        assert.ok(g.edges.some((e) => e.from === 'file:svc-a/index.js' && e.to === envA.id && e.type === 'READS_ENV'));
+        assert.ok(g.edges.some((e) => e.from === 'file:svc-b/index.js' && e.to === envB.id && e.type === 'READS_ENV'));
+
+        // Verify cross-project ADR retirement hits only two/ADR-001.md.
+        const adrOne = g.nodes.find((n) => n.path === 'one/ADR-001.md');
+        const adrTwo = g.nodes.find((n) => n.path === 'two/ADR-001.md');
+        const adrTwoNew = g.nodes.find((n) => n.path === 'two/ADR-002.md');
+        assert.ok(adrOne && adrTwo && adrTwoNew);
+        assert.notEqual(adrOne.id, adrTwo.id);
+        assert.equal(adrOne.isCurrent, true, 'one/ADR-001.md must NOT be retired by two/ADR-002.md');
+        assert.equal(adrTwo.isCurrent, false, 'two/ADR-001.md MUST be retired by two/ADR-002.md');
+        assert.equal(adrTwo.supersededBy, adrTwoNew.id);
+
+        // Verify whitespace filenames remain distinct.
+        assert.ok(g.nodes.some((n) => n.path === ' x.js'));
+        assert.ok(g.nodes.some((n) => n.path === 'x.js'));
+
+        // Verify Bearer/Basic straddling byte 512 are scrubbed.
+        const authNode = g.nodes.find((n) => n.path === 'auth.js');
+        assert.ok(authNode);
+        assert.equal(authNode.content.includes(secretBearer), false);
+        assert.equal(authNode.content.includes(secretBasic), false);
+
+        // Verify Rust lifetime + nested mod io resolution.
+        const rsLib = g.nodes.find((n) => n.path === 'rust/src/lib.rs');
+        assert.ok(rsLib.symbols.includes('borrow'));
+        assert.ok(g.edges.some((e) => e.from === 'file:rust/src/net/io.rs' && e.to === 'file:rust/src/net.rs'));
+        assert.equal(g.edges.some((e) => e.from === 'file:rust/src/io.rs' && e.to === 'file:rust/src/net.rs'), false);
+
+        // Verify Ruby string decoy ignored while real require_relative resolves.
+        assert.ok(g.edges.some((e) => e.from === 'file:ruby/real.rb' && e.to === 'file:ruby/app.rb'));
+        assert.equal(g.edges.some((e) => e.from === 'file:ruby/ghost.rb' && e.to === 'file:ruby/app.rb'), false);
+
+        // 7. Kotlin same-package declarations shadow wildcard imports.
+        const kt = compileArtifactsToGraph([
+            { id: 'samePkg', path: 'src/foo/Target.kt', content: 'package foo\nclass Helper\n' },
+            { id: 'otherPkg', path: 'src/bar/Target.kt', content: 'package bar\nclass Helper\n' },
+            { id: 'caller', path: 'src/foo/Caller.kt', content: 'package foo\nimport bar.*\nval h = Helper()\n' },
+        ]);
+        assert.ok(kt.edges.some((e) => e.from === 'samePkg' && e.to === 'caller'));
+        assert.equal(kt.edges.some((e) => e.from === 'otherPkg' && e.to === 'caller'), false);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});

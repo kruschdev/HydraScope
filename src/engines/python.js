@@ -2,7 +2,7 @@ import path from 'node:path';
 
 // Python's WASM grammar omits stubs and can flatten relative imports. Use the
 // same logical statements in both modes, keeping literal values out of syntax.
-const identifier = value => typeof value === 'string' && /^[A-Za-z_]\w*$/.test(value);
+const identifier = value => typeof value === 'string' && /^[\p{ID_Start}_][\p{ID_Continue}]*$/u.test(value);
 
 const PYTHON_KEYWORDS = new Set([
     'False', 'None', 'True', 'and', 'as', 'assert', 'async', 'await', 'break',
@@ -22,7 +22,7 @@ function isStringPrefix(word) {
 
 function* statements(source) {
     const text = source.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
-    const token = /[A-Za-z_]\w*|(?:==|!=|<=|>=|:=|\+=|-=|\*=|\/=|%=|\|=|&=|\^=)|./y;
+    const token = /[\p{ID_Start}_][\p{ID_Continue}]*|(?:==|!=|<=|>=|:=|\+=|-=|\*=|\/=|%=|\|=|&=|\^=)|./yu;
     let words = [];
     let depth = 0;
     let start = 0;
@@ -797,12 +797,15 @@ export function createPythonResolver(codeByPath, metadata = new Map(), workspace
         if (!dir.parent?.root || dir.parent.init) continue;
         if ((dir.sharedPkg || dir.projectRoot || dir.service || dir.name === 'src') && !dir.init) continue;
         const inSubproject = dir.parent.sharedPkg || (dir.parent.projectRoot && !isTopRoot(dir.parent));
+        const parentSrc = dir.parent.children.get('src');
+        if (inSubproject && parentSrc?.sourceRoot && parentSrc.children.size) continue;
         if (inSubproject && !dir.init && hasExplicitSubpkg(dir.parent)) continue;
         if (dir.name === 'tests' || dir.name === 'test') continue;
         const isExplicitPkgOrChild = Boolean(dir.init || dir.children.size);
         const isSharedModule = Boolean(dir.module && isUnderSharedRoot(dir));
         if (!isExplicitPkgOrChild && !isSharedModule) continue;
-        packages.set(dir.name, packages.has(dir.name) ? null : dir);
+        if (!packages.has(dir.name)) packages.set(dir.name, []);
+        packages.get(dir.name).push(dir);
     }
 
     // A concrete foo.py wins over an implicit foo/ namespace or stub-only foo/__init__.pyi.
@@ -880,14 +883,46 @@ export function createPythonResolver(codeByPath, metadata = new Map(), workspace
             }
             dir = scope;
             if (!dir && !stdlib.has(first)) {
-                const shared = packages.get(first);
-                if (shared && (parts.length > 1 || isUnderSharedRoot(shared) || shared.init || !shared.module)) {
-                    dir = shared.parent;
+                const sharedList = packages.get(first);
+                if (sharedList?.length === 1) {
+                    const shared = sharedList[0];
+                    if (parts.length > 1 || isUnderSharedRoot(shared) || shared.init || !shared.module) {
+                        dir = shared.parent;
+                    }
+                } else if (sharedList?.length > 1 && parts.length > 1) {
+                    const matches = [];
+                    for (const shared of sharedList) {
+                        let cur = shared.parent;
+                        for (const part of parts) cur = child(cur, part);
+                        if (cur && pickNode(cur)) matches.push(cur);
+                    }
+                    return matches.length === 1 ? matches[0] : null;
                 }
             }
         }
         for (const part of parts) dir = child(dir, part);
         return dir;
+    }
+
+    function resolveSharedCandidates(parts, name) {
+        const first = parts[0];
+        if (!first || stdlib.has(first)) return null;
+        const sharedList = packages.get(first);
+        if (!sharedList?.length) return null;
+        const walkPath = name ? [...parts, name] : parts;
+        const matches = [];
+        const seenDirs = new Set();
+        for (const shared of sharedList) {
+            if (!(walkPath.length > 1 || isUnderSharedRoot(shared) || shared.init || !shared.module)) continue;
+            let cur = shared.parent;
+            for (const part of walkPath) cur = child(cur, part);
+            if (!cur || seenDirs.has(cur)) continue;
+            const node = name || parts.length ? pickNode(cur) : (cur.init || null);
+            if (!node) continue;
+            seenDirs.add(cur);
+            matches.push({ dir: cur, node });
+        }
+        return matches.length === 1 ? matches[0].node : null;
     }
 
     // The base of a parenthesized "from" statement is shared by every alias.
@@ -897,9 +932,16 @@ export function createPythonResolver(codeByPath, metadata = new Map(), workspace
         if (!dir) return null;
         if (resolved.get(base)?.dir !== dir) resolved.set(base, { dir, hit: lookup(dir, base) });
         const parent = resolved.get(base).hit;
-        if (!parent) return null;
+        if (!parent) {
+            if (!base.level && base.parts.length) {
+                return resolveSharedCandidates(base.parts, name);
+            }
+            return null;
+        }
         const target = name ? child(parent, name) : parent;
         if (!name && !base.parts.length) return target?.init || null;
-        return pickNode(target);
+        const node = pickNode(target);
+        if (node) return node;
+        return null;
     };
 }

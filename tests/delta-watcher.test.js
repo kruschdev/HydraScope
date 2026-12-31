@@ -13,6 +13,7 @@ import {
     applyFileDeltas,
     diffGraphs,
 } from '../src/engines/delta-compiler.js';
+import { createWorkspaceWatcher } from '../src/engines/workspace-watcher.js';
 import { createHydraOpenCypherClient } from '../src/connectors/hydradb-client.js';
 import {
     buildVectorIndex,
@@ -573,6 +574,174 @@ test('9. Regression: precomputed surrogateId tombstone, non-deadlocking watcher 
         assert.equal(clampedRes.ok, true);
     } finally {
         await runtime.stopWatching();
+        fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+});
+
+test('10. R01 delta/watcher regressions: diff props, replacement eviction, data/ delete, maxFiles backfill, EACCES, whitespace paths, watcher lifecycle', async () => {
+    // 1. diffGraphs detects validFrom, synonyms, and edge reason changes.
+    const baseG = {
+        nodes: [{ id: 'a', kind: 'adr', title: 'A', path: 'a.md', tokens: 1, isCurrent: true, validFrom: '2026-01-01', synonyms: ['foo'], content: 'x', symbols: [] }],
+        edges: [{ from: 'a', to: 'a', type: 'GOVERNS', reason: 'old' }],
+    };
+    const nextG = {
+        nodes: [{ id: 'a', kind: 'adr', title: 'A', path: 'a.md', tokens: 1, isCurrent: true, validFrom: '2026-02-01', synonyms: ['bar'], content: 'x', symbols: [] }],
+        edges: [{ from: 'a', to: 'a', type: 'GOVERNS', reason: 'new' }],
+    };
+    const dProp = diffGraphs(baseG, nextG);
+    assert.equal(dProp.hasChanges, true);
+    assert.equal(dProp.updatedNodes.length, 1);
+    assert.equal(dProp.removedEdges.length, 1);
+    assert.equal(dProp.addedEdges.length, 1);
+
+    const repoDir = makeTempRepo();
+    try {
+        // 2. Leading whitespace filename distinct from plain filename in snapshot + delta.
+        fs.writeFileSync(path.join(repoDir, 'src', ' x.js'), 'export const sp = 1;\n');
+        fs.writeFileSync(path.join(repoDir, 'src', 'x.js'), 'export const pl = 2;\n');
+        // 3. Sole source file in data/ dir.
+        fs.mkdirSync(path.join(repoDir, 'data'), { recursive: true });
+        fs.writeFileSync(path.join(repoDir, 'data', 'only.js'), 'export const onlyData = 1;\n');
+        // 4. Extra file beyond maxFiles cap.
+        fs.writeFileSync(path.join(repoDir, 'src', 'zzz.js'), 'export const extra = 9;\n');
+
+        const snapRes = createWorkspaceSnapshot(repoDir, { maxFiles: 50 });
+        assert.equal(snapRes.ok, true);
+        const snap = snapRes.data.snapshot;
+        assert.ok(snap.discoveredFilesByRelPath.has('src/ x.js'));
+        assert.ok(snap.discoveredFilesByRelPath.has('src/x.js'));
+
+        // File-to-directory replacement evicts previously tracked node.
+        const helperAbs = path.join(repoDir, 'src', 'helper.js');
+        if (snap.discoveredFilesByRelPath.has('src/helper.js')) {
+            fs.rmSync(helperAbs);
+            fs.mkdirSync(helperAbs);
+            const dirReplace = applyFileDeltas(snap, { changedPaths: ['src/helper.js'] });
+            assert.equal(dirReplace.ok, true);
+            assert.equal(snap.discoveredFilesByRelPath.has('src/helper.js'), false);
+            fs.rmdirSync(helperAbs);
+            fs.writeFileSync(helperAbs, 'export function formatCents(c) { return String(c); }\n');
+        }
+
+        // Deletion of sole source file in data/ evicts stale node.
+        const fullSnapRes = createWorkspaceSnapshot(repoDir, { maxFiles: 50 });
+        assert.equal(fullSnapRes.ok, true);
+        const fullSnap = fullSnapRes.data.snapshot;
+        assert.ok(fullSnap.discoveredFilesByRelPath.has('data/only.js'));
+        fs.rmSync(path.join(repoDir, 'data', 'only.js'));
+        const dataDel = applyFileDeltas(fullSnap, { changedPaths: ['data/only.js'] });
+        assert.equal(dataDel.ok, true);
+        assert.equal(fullSnap.discoveredFilesByRelPath.has('data/only.js'), false);
+
+        // File-to-symlink replacement evicts previously tracked node.
+        const target = path.join(repoDir, 'src', 'x.js');
+        fs.rmSync(path.join(repoDir, 'src', 'fee.js'));
+        fs.symlinkSync(target, path.join(repoDir, 'src', 'fee.js'));
+        const symReplace = applyFileDeltas(fullSnap, { changedPaths: ['src/fee.js'] });
+        assert.equal(symReplace.ok, true);
+        assert.equal(fullSnap.discoveredFilesByRelPath.has('src/fee.js'), false);
+
+        // EACCES during lstatSync must NOT tombstone prior node.
+        const origLstat = fs.lstatSync;
+        fs.lstatSync = (p, opts) => {
+            if (String(p).endsWith(path.join('src', 'x.js'))) {
+                const err = new Error('permission denied');
+                err.code = 'EACCES';
+                throw err;
+            }
+            return origLstat(p, opts);
+        };
+        try {
+            const eaccesRes = applyFileDeltas(fullSnap, { deletedPaths: ['src/x.js'] });
+            assert.equal(eaccesRes.ok, true);
+            assert.equal(fullSnap.discoveredFilesByRelPath.has('src/x.js'), true);
+            assert.ok(eaccesRes.data.rejectedPaths.some((r) => r.reason === 'fs_error' && r.code === 'EACCES'));
+        } finally {
+            fs.lstatSync = origLstat;
+        }
+
+        // Deletion at maxFiles cap triggers full_fallback backfill.
+        const cappedDir = makeTempRepo();
+        try {
+            fs.writeFileSync(path.join(cappedDir, 'src', 'aaa.js'), 'export const a = 1;\n');
+            fs.writeFileSync(path.join(cappedDir, 'src', 'zzz.js'), 'export const z = 2;\n');
+            const capSnapRes = createWorkspaceSnapshot(cappedDir, { maxFiles: 2 });
+            assert.equal(capSnapRes.ok, true);
+            const capSnap = capSnapRes.data.snapshot;
+            assert.equal(capSnap.discoveredFilesByRelPath.size, 2);
+            const firstTracked = [...capSnap.discoveredFilesByRelPath.keys()][0];
+            fs.rmSync(path.join(cappedDir, firstTracked));
+            const backfillRes = applyFileDeltas(capSnap, { deletedPaths: [firstTracked] });
+            assert.equal(backfillRes.ok, true);
+            assert.equal(backfillRes.data.mode, 'full_fallback');
+            assert.equal(backfillRes.data.fallbackReason, 'max_files_backfill');
+            assert.equal(capSnap.discoveredFilesByRelPath.size, 2);
+        } finally {
+            fs.rmSync(cappedDir, { recursive: true, force: true });
+        }
+
+        // Watcher: recursive error cleanly transitions, cancellation during fallback init leaks 0 handles, restart discards stale flushes.
+        const watchDir = makeTempRepo();
+        const origWatch = fs.watch;
+        let emittedErrorWatcher = null;
+        let callCount = 0;
+        fs.watch = (dir, opts, listener) => {
+            callCount += 1;
+            const w = origWatch(dir, opts, listener);
+            if (callCount === 1 && opts?.recursive) emittedErrorWatcher = w;
+            return w;
+        };
+        const deltas = [];
+        const watcher = createWorkspaceWatcher({
+            targetDir: watchDir,
+            debounceMs: 30,
+            onDelta: (payload) => { deltas.push(payload); },
+        });
+        try {
+            const st = watcher.start();
+            assert.equal(st.active, true);
+            if (emittedErrorWatcher) {
+                emittedErrorWatcher.emit('error', new Error('simulated recursive failure'));
+                const afterErr = watcher.getStatus();
+                assert.equal(afterErr.degraded, true);
+                assert.ok(afterErr.lastError?.includes('simulated recursive failure'));
+            }
+            // Cancel and restart rapidly to verify generation guard drops cancelled timers.
+            fs.writeFileSync(path.join(watchDir, 'src', 'fee.js'), 'export const GEN_TEST = 1;\n');
+            watcher.cancel();
+            watcher.start();
+            await new Promise((r) => setTimeout(r, 80));
+            await watcher.stop();
+            assert.equal(watcher.getStatus().active, false);
+        } finally {
+            fs.watch = origWatch;
+            await watcher.stop();
+            fs.rmSync(watchDir, { recursive: true, force: true });
+        }
+
+        // Cancellation inside onError during fallback init must not leave watcher active.
+        const watchDir2 = makeTempRepo();
+        const origWatch2 = fs.watch;
+        fs.watch = () => {
+            const err = new Error('no recursive');
+            err.code = 'ENOSYS';
+            throw err;
+        };
+        let cancelWatcher = null;
+        cancelWatcher = createWorkspaceWatcher({
+            targetDir: watchDir2,
+            onError: () => { cancelWatcher?.cancel(); },
+            onDelta: () => {},
+        });
+        try {
+            const s = cancelWatcher.start();
+            assert.equal(s.active, false);
+        } finally {
+            fs.watch = origWatch2;
+            await cancelWatcher.stop();
+            fs.rmSync(watchDir2, { recursive: true, force: true });
+        }
+    } finally {
         fs.rmSync(repoDir, { recursive: true, force: true });
     }
 });

@@ -43,19 +43,18 @@ function sanitizeSafeLabel(raw) {
 
 function normalizeCandidatePath(resolvedRoot, rawPath) {
     if (typeof rawPath !== 'string') return { ok: false, reason: 'invalid_type', label: 'invalid' };
-    const trimmed = rawPath.trim();
-    if (!trimmed) return { ok: false, reason: 'empty', label: 'empty' };
-    if (trimmed.includes('\0')) return { ok: false, reason: 'nul_byte', label: 'invalid' };
+    if (!rawPath || !rawPath.trim()) return { ok: false, reason: 'empty', label: 'empty' };
+    if (rawPath.includes('\0')) return { ok: false, reason: 'nul_byte', label: 'invalid' };
 
-    const candidateAbs = path.isAbsolute(trimmed)
-        ? path.resolve(trimmed)
-        : path.resolve(resolvedRoot, trimmed);
+    const candidateAbs = path.isAbsolute(rawPath)
+        ? path.resolve(rawPath)
+        : path.resolve(resolvedRoot, rawPath);
 
     if (!isInsideRoot(resolvedRoot, candidateAbs)) {
         return {
             ok: false,
             reason: 'path_outside_workspace',
-            label: sanitizeSafeLabel(path.basename(trimmed)),
+            label: sanitizeSafeLabel(path.basename(rawPath)),
         };
     }
 
@@ -64,11 +63,15 @@ function normalizeCandidatePath(resolvedRoot, rawPath) {
         return {
             ok: false,
             reason: 'path_outside_workspace',
-            label: sanitizeSafeLabel(path.basename(trimmed)),
+            label: sanitizeSafeLabel(path.basename(rawPath)),
         };
     }
 
     return { ok: true, candidateAbs, relPath: relPosix };
+}
+
+function isAbsenceError(err) {
+    return Boolean(err && (err.code === 'ENOENT' || err.code === 'ENOTDIR'));
 }
 
 function hasSymlinkInChain(resolvedRoot, relPath) {
@@ -79,24 +82,38 @@ function hasSymlinkInChain(resolvedRoot, relPath) {
         let st;
         try {
             st = fs.lstatSync(current);
-        } catch {
-            return { exists: false, isSymlink: false, stat: null };
+        } catch (err) {
+            if (isAbsenceError(err)) {
+                return { exists: false, isSymlink: false, stat: null, error: null };
+            }
+            return { exists: false, isSymlink: false, stat: null, error: err };
         }
         if (st.isSymbolicLink()) {
-            return { exists: true, isSymlink: true, stat: st };
+            return { exists: true, isSymlink: true, stat: st, error: null };
         }
     }
     try {
         const finalStat = fs.lstatSync(current);
-        return { exists: true, isSymlink: finalStat.isSymbolicLink(), stat: finalStat };
-    } catch {
-        return { exists: false, isSymlink: false, stat: null };
+        return { exists: true, isSymlink: finalStat.isSymbolicLink(), stat: finalStat, error: null };
+    } catch (err) {
+        if (isAbsenceError(err)) {
+            return { exists: false, isSymlink: false, stat: null, error: null };
+        }
+        return { exists: false, isSymlink: false, stat: null, error: err };
     }
 }
 
 function canonicalSymbols(symbols) {
     if (!Array.isArray(symbols)) return [];
     return [...symbols].map((s) => String(s)).sort();
+}
+
+function arraysEqual(a, b) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) return false;
+    }
+    return true;
 }
 
 function nodesEqual(a, b) {
@@ -107,18 +124,15 @@ function nodesEqual(a, b) {
         a.path !== b.path ||
         a.tokens !== b.tokens ||
         a.isCurrent !== b.isCurrent ||
+        (a.validFrom || null) !== (b.validFrom || null) ||
         (a.retiredAt || null) !== (b.retiredAt || null) ||
         (a.supersededBy || null) !== (b.supersededBy || null) ||
         (a.content || '') !== (b.content || '')
     ) {
         return false;
     }
-    const symA = canonicalSymbols(a.symbols);
-    const symB = canonicalSymbols(b.symbols);
-    if (symA.length !== symB.length) return false;
-    for (let i = 0; i < symA.length; i++) {
-        if (symA[i] !== symB[i]) return false;
-    }
+    if (!arraysEqual(canonicalSymbols(a.symbols), canonicalSymbols(b.symbols))) return false;
+    if (!arraysEqual(canonicalSymbols(a.synonyms), canonicalSymbols(b.synonyms))) return false;
     return true;
 }
 
@@ -172,7 +186,13 @@ export function diffGraphs(prevGraph, nextGraph) {
     const addedEdges = [];
     const removedEdges = [];
     for (const [k, edge] of nextEdges.entries()) {
-        if (!prevEdges.has(k)) addedEdges.push(edge);
+        const prevEdge = prevEdges.get(k);
+        if (!prevEdge) {
+            addedEdges.push(edge);
+        } else if ((prevEdge.reason || '') !== (edge.reason || '')) {
+            removedEdges.push(prevEdge);
+            addedEdges.push(edge);
+        }
     }
     for (const [k, edge] of prevEdges.entries()) {
         if (!nextEdges.has(k)) removedEdges.push(edge);
@@ -318,6 +338,7 @@ export function createWorkspaceSnapshot(
 
     const discoveredFilesByRelPath = new Map();
     const sha256ByRelPath = new Map();
+    const dataDirCache = new Map();
 
     const walkDirectory = (currentAbsDir) => {
         if (discoveredFilesByRelPath.size >= boundedMaxFiles) return;
@@ -341,7 +362,7 @@ export function createWorkspaceSnapshot(
                 if (
                     SKIPPED_DIRS.has(name) ||
                     name.startsWith('.') ||
-                    (name === 'data' && shouldSkipDataDirectory(fullPath, relDirPath))
+                    (name === 'data' && shouldSkipDataDirectory(fullPath, relDirPath, dataDirCache))
                 ) {
                     continue;
                 }
@@ -352,7 +373,7 @@ export function createWorkspaceSnapshot(
             if (!entry.isFile()) continue;
 
             const relPath = path.relative(resolvedRoot, fullPath).split(path.sep).join('/');
-            const cls = classifyWorkspaceFile(relPath, { resolvedRoot });
+            const cls = classifyWorkspaceFile(relPath, { resolvedRoot, dataDirCache });
             if (!cls.supported) continue;
 
             let fileStat;
@@ -456,6 +477,18 @@ export function applyFileDeltas(
     const rejectedPaths = [];
     const validChanged = new Set();
     const validDeleted = new Set();
+    const wasAtMaxFiles = snapshot.discoveredFilesByRelPath.size >= snapshot.maxFiles;
+    const evictedTrackedPaths = [];
+    const dataDirCache = new Map();
+
+    const evictTracked = (relPath) => {
+        if (snapshot.discoveredFilesByRelPath.delete(relPath)) {
+            snapshot.sha256ByRelPath.delete(relPath);
+            evictedTrackedPaths.push(relPath);
+            return true;
+        }
+        return false;
+    };
 
     for (const raw of Array.isArray(deletedPaths) ? deletedPaths : []) {
         const norm = normalizeCandidatePath(resolvedRoot, raw);
@@ -464,7 +497,16 @@ export function applyFileDeltas(
             continue;
         }
         const chain = hasSymlinkInChain(resolvedRoot, norm.relPath);
+        if (chain.error) {
+            rejectedPaths.push({
+                path: sanitizeSafeLabel(norm.relPath),
+                reason: 'fs_error',
+                code: chain.error.code || 'FS_ERROR',
+            });
+            continue;
+        }
         if (chain.isSymlink) {
+            evictTracked(norm.relPath);
             rejectedPaths.push({ path: sanitizeSafeLabel(norm.relPath), reason: 'symlink_rejected' });
             continue;
         }
@@ -478,7 +520,16 @@ export function applyFileDeltas(
             continue;
         }
         const chain = hasSymlinkInChain(resolvedRoot, norm.relPath);
+        if (chain.error) {
+            rejectedPaths.push({
+                path: sanitizeSafeLabel(norm.relPath),
+                reason: 'fs_error',
+                code: chain.error.code || 'FS_ERROR',
+            });
+            continue;
+        }
         if (chain.isSymlink) {
+            evictTracked(norm.relPath);
             rejectedPaths.push({ path: sanitizeSafeLabel(norm.relPath), reason: 'symlink_rejected' });
             continue;
         }
@@ -486,10 +537,19 @@ export function applyFileDeltas(
             try {
                 const realEntry = fs.realpathSync(norm.candidateAbs);
                 if (!isInsideRoot(resolvedRoot, realEntry)) {
+                    evictTracked(norm.relPath);
                     rejectedPaths.push({ path: sanitizeSafeLabel(norm.relPath), reason: 'symlink_escape' });
                     continue;
                 }
-            } catch {
+            } catch (err) {
+                if (!isAbsenceError(err)) {
+                    rejectedPaths.push({
+                        path: sanitizeSafeLabel(norm.relPath),
+                        reason: 'fs_error',
+                        code: err?.code || 'FS_ERROR',
+                    });
+                    continue;
+                }
                 // Disappeared concurrently; fall through to deletion handling below.
             }
         }
@@ -497,12 +557,7 @@ export function applyFileDeltas(
         validDeleted.delete(norm.relPath);
     }
 
-    const uniqueValidPaths = new Set([...validChanged, ...validDeleted]);
-    const triggersMetadataFallback = [...uniqueValidPaths].some((rel) => isCompilerMetadataFile(rel));
-    const triggersBatchFallback = uniqueValidPaths.size > effectiveBatchLimit;
-
-    if (triggersMetadataFallback || triggersBatchFallback) {
-        const fallbackReason = triggersMetadataFallback ? 'metadata_changed' : 'batch_limit_exceeded';
+    const runFullFallback = (fallbackReason) => {
         const rebuilt = createWorkspaceSnapshot(resolvedRoot, {
             maxFiles: snapshot.maxFiles,
             workspaceName: snapshot.workspaceName,
@@ -530,15 +585,23 @@ export function applyFileDeltas(
                 graph: snapshot.graph,
                 diff,
                 changedFiles: [...validChanged].sort(),
-                deletedFiles: [...validDeleted].sort(),
+                deletedFiles: [...new Set([...validDeleted, ...evictedTrackedPaths])].sort(),
                 rejectedPaths,
                 snapshot,
             }
         );
+    };
+
+    const uniqueValidPaths = new Set([...validChanged, ...validDeleted]);
+    const triggersMetadataFallback = [...uniqueValidPaths].some((rel) => isCompilerMetadataFile(rel));
+    const triggersBatchFallback = uniqueValidPaths.size > effectiveBatchLimit;
+
+    if (triggersMetadataFallback || triggersBatchFallback) {
+        return runFullFallback(triggersMetadataFallback ? 'metadata_changed' : 'batch_limit_exceeded');
     }
 
     const appliedChanged = [];
-    const appliedDeleted = [];
+    const appliedDeleted = [...evictedTrackedPaths];
 
     for (const relPath of [...validDeleted].sort()) {
         if (snapshot.discoveredFilesByRelPath.delete(relPath)) {
@@ -548,12 +611,22 @@ export function applyFileDeltas(
     }
 
     for (const relPath of [...validChanged].sort()) {
-        const cls = classifyWorkspaceFile(relPath, { resolvedRoot });
-        if (!cls.supported) continue;
-
+        const cls = classifyWorkspaceFile(relPath, { resolvedRoot, dataDirCache });
         const absPath = path.join(resolvedRoot, relPath);
         const chain = hasSymlinkInChain(resolvedRoot, relPath);
+        if (chain.error) {
+            rejectedPaths.push({
+                path: sanitizeSafeLabel(relPath),
+                reason: 'fs_error',
+                code: chain.error.code || 'FS_ERROR',
+            });
+            continue;
+        }
         if (chain.isSymlink) {
+            if (snapshot.discoveredFilesByRelPath.delete(relPath)) {
+                snapshot.sha256ByRelPath.delete(relPath);
+                appliedDeleted.push(relPath);
+            }
             rejectedPaths.push({ path: sanitizeSafeLabel(relPath), reason: 'symlink_rejected' });
             continue;
         }
@@ -564,19 +637,38 @@ export function applyFileDeltas(
             }
             continue;
         }
-        if (!chain.stat || !chain.stat.isFile()) continue;
-
-        let realEntry;
-        try {
-            realEntry = fs.realpathSync(absPath);
-        } catch {
+        if (!chain.stat || !chain.stat.isFile()) {
             if (snapshot.discoveredFilesByRelPath.delete(relPath)) {
                 snapshot.sha256ByRelPath.delete(relPath);
                 appliedDeleted.push(relPath);
             }
             continue;
         }
+        if (!cls.supported) continue;
+
+        let realEntry;
+        try {
+            realEntry = fs.realpathSync(absPath);
+        } catch (err) {
+            if (isAbsenceError(err)) {
+                if (snapshot.discoveredFilesByRelPath.delete(relPath)) {
+                    snapshot.sha256ByRelPath.delete(relPath);
+                    appliedDeleted.push(relPath);
+                }
+            } else {
+                rejectedPaths.push({
+                    path: sanitizeSafeLabel(relPath),
+                    reason: 'fs_error',
+                    code: err?.code || 'FS_ERROR',
+                });
+            }
+            continue;
+        }
         if (!isInsideRoot(resolvedRoot, realEntry)) {
+            if (snapshot.discoveredFilesByRelPath.delete(relPath)) {
+                snapshot.sha256ByRelPath.delete(relPath);
+                appliedDeleted.push(relPath);
+            }
             rejectedPaths.push({ path: sanitizeSafeLabel(relPath), reason: 'symlink_escape' });
             continue;
         }
@@ -592,7 +684,12 @@ export function applyFileDeltas(
         let buf;
         try {
             buf = fs.readFileSync(realEntry);
-        } catch {
+        } catch (err) {
+            rejectedPaths.push({
+                path: sanitizeSafeLabel(relPath),
+                reason: 'fs_error',
+                code: err?.code || 'FS_ERROR',
+            });
             continue;
         }
         if (buf.includes(0)) {
@@ -623,6 +720,10 @@ export function applyFileDeltas(
         });
         snapshot.sha256ByRelPath.set(cls.relPath, digest);
         appliedChanged.push(cls.relPath);
+    }
+
+    if (wasAtMaxFiles && appliedDeleted.length > 0) {
+        return runFullFallback('max_files_backfill');
     }
 
     if (appliedChanged.length === 0 && appliedDeleted.length === 0) {

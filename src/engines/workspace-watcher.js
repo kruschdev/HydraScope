@@ -39,20 +39,37 @@ function shouldWatchDirectoryName(name, absDirPath = null, relDirPath = '') {
     return true;
 }
 
-function isRelevantRelPath(relPath, resolvedRoot = null) {
+function isAbsenceError(err) {
+    return Boolean(err && (err.code === 'ENOENT' || err.code === 'ENOTDIR'));
+}
+
+function isRelevantRelPath(relPath, resolvedRoot = null, { allowEmptyDataDir = false } = {}) {
     if (!relPath) return false;
-    const normalized = String(relPath).replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '').trim();
+    const normalized = String(relPath).replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
     if (!normalized) return false;
     const segments = normalized.split('/').filter(Boolean);
     if (segments.length === 0 || segments.some((seg) => seg === '..' || seg === '.')) return false;
     const dirSegments = segments.slice(0, -1);
     let dirPrefix = '';
+    let hasDataSegment = false;
     for (const seg of dirSegments) {
         dirPrefix = dirPrefix ? `${dirPrefix}/${seg}` : seg;
+        if (seg === 'data') {
+            hasDataSegment = true;
+            if (allowEmptyDataDir) continue;
+        }
         const absSeg = resolvedRoot ? path.join(resolvedRoot, dirPrefix) : null;
         if (!shouldWatchDirectoryName(seg, absSeg, dirPrefix)) return false;
     }
-    return /\.html(?:\.hydrascope-manifest\.json)?$/i.test(normalized) || isCompilerMetadataFile(normalized) || classifyWorkspaceFile(normalized, resolvedRoot ? { resolvedRoot } : {}).supported;
+    if (/\.html(?:\.hydrascope-manifest\.json)?$/i.test(normalized) || isCompilerMetadataFile(normalized)) {
+        return true;
+    }
+    if (hasDataSegment && allowEmptyDataDir) {
+        // Check extension/skip rules without live data/ emptiness check.
+        const synth = segments.map((s) => (s === 'data' ? '__data__' : s)).join('/');
+        return classifyWorkspaceFile(synth).supported;
+    }
+    return classifyWorkspaceFile(normalized, resolvedRoot ? { resolvedRoot } : {}).supported;
 }
 
 /**
@@ -93,9 +110,12 @@ export function createWorkspaceWatcher({
     let active = false;
     let degraded = false;
     let cancelled = false;
+    let generation = 0;
     let watchers = [];
     const watchedDirs = new Set();
+    const watchedDirMeta = new Map();
     const pendingPaths = new Set();
+    const trackedDataPaths = new Set();
     let debounceTimer = null;
     let flushChain = Promise.resolve();
     let eventsProcessed = 0;
@@ -120,8 +140,64 @@ export function createWorkspaceWatcher({
         }
     }
 
+    function scheduleFlush(gen = generation) {
+        if (pendingPaths.size > effectiveBatchLimit * 4) {
+            // Bounded memory guard during massive bursts; flush immediately.
+            clearDebounceTimer();
+            void flushNow(gen);
+            return;
+        }
+        clearDebounceTimer();
+        debounceTimer = setTimeout(() => {
+            debounceTimer = null;
+            if (cancelled || !active || gen !== generation) return;
+            void flushNow(gen);
+        }, effectiveDebounceMs);
+        if (typeof debounceTimer.unref === 'function') {
+            debounceTimer.unref();
+        }
+    }
+
+    function enqueueTreeFiles(absDir, depth = 0, gen = generation) {
+        if (cancelled || !active || gen !== generation || depth > MAX_WATCH_TREE_DEPTH) return;
+        let entries;
+        try {
+            entries = fs.readdirSync(absDir, { withFileTypes: true });
+        } catch {
+            return;
+        }
+        for (const entry of entries) {
+            if (cancelled || !active || gen !== generation) return;
+            if (entry.isSymbolicLink()) continue;
+            const childAbs = path.join(absDir, entry.name);
+            const childRel = path.relative(resolvedRoot, childAbs).split(path.sep).join('/');
+            if (entry.isDirectory()) {
+                if (!shouldWatchDirectoryName(entry.name, childAbs, childRel) && !trackedHtmlInput(childRel, true)) {
+                    continue;
+                }
+                enqueueTreeFiles(childAbs, depth + 1, gen);
+            } else if (entry.isFile()) {
+                if (isRelevantRelPath(childRel, resolvedRoot) || trackedHtmlInput(childRel)) {
+                    if (childRel.includes('data/')) trackedDataPaths.add(childRel);
+                    pendingPaths.add(childRel);
+                }
+            }
+        }
+    }
+
+    function detachSubtree(absRoot) {
+        const prefix = absRoot.endsWith(path.sep) ? absRoot : absRoot + path.sep;
+        for (const dir of watchedDirs) {
+            if (dir === absRoot || dir.startsWith(prefix)) {
+                const meta = watchedDirMeta.get(dir);
+                detachWatcher(dir, meta?.watcher);
+            }
+        }
+    }
+
     function handleWatchEvent(_eventType, rawFilename, baseAbsDir = resolvedRoot) {
-        if (!active || !rawFilename) return;
+        if (!active || cancelled || !rawFilename) return;
+        const gen = generation;
         const relFromBase = String(rawFilename);
         const absCandidate = path.resolve(baseAbsDir, relFromBase);
         if (!isInsideRoot(resolvedRoot, absCandidate)) {
@@ -130,67 +206,95 @@ export function createWorkspaceWatcher({
         const relPath = path.relative(resolvedRoot, absCandidate).split(path.sep).join('/');
         if (!relPath) return;
 
-        // When using per-directory non-recursive fallback, pick up newly created subdirectories.
-        if (degraded && !watchedDirs.has(absCandidate)) {
+        // When using per-directory non-recursive fallback, track newly created or replaced subdirectories.
+        if (degraded) {
             try {
                 const st = fs.lstatSync(absCandidate);
                 if (st.isDirectory() && !st.isSymbolicLink()) {
-                    const segs = relPath.split('/');
-                    let dirPrefix = '';
-                    let watchable = true;
-                    for (const seg of segs) {
-                        dirPrefix = dirPrefix ? `${dirPrefix}/${seg}` : seg;
-                        if (!shouldWatchDirectoryName(seg, path.join(resolvedRoot, dirPrefix), dirPrefix)) {
-                            watchable = false;
-                            break;
+                    const prevMeta = watchedDirMeta.get(absCandidate);
+                    const replaced = prevMeta && (prevMeta.ino !== st.ino || prevMeta.dev !== st.dev);
+                    if (replaced) {
+                        detachSubtree(absCandidate);
+                    }
+                    if (!watchedDirs.has(absCandidate) || replaced) {
+                        const segs = relPath.split('/');
+                        let dirPrefix = '';
+                        let watchable = true;
+                        for (const seg of segs) {
+                            dirPrefix = dirPrefix ? `${dirPrefix}/${seg}` : seg;
+                            if (!shouldWatchDirectoryName(seg, path.join(resolvedRoot, dirPrefix), dirPrefix)) {
+                                watchable = false;
+                                break;
+                            }
                         }
+                        if (watchable || trackedHtmlInput(relPath, true)) {
+                            attachFallbackWatchTree(absCandidate, segs.length, gen);
+                            enqueueTreeFiles(absCandidate, segs.length, gen);
+                            if (pendingPaths.size > 0) scheduleFlush(gen);
+                        }
+                        return;
                     }
-                    if (watchable || trackedHtmlInput(relPath, true)) {
-                        attachFallbackWatchTree(absCandidate, segs.length);
-                    }
-                    return;
+                } else if (watchedDirs.has(absCandidate)) {
+                    detachSubtree(absCandidate);
                 }
-            } catch {
+            } catch (err) {
+                if (isAbsenceError(err) && watchedDirs.has(absCandidate)) {
+                    detachSubtree(absCandidate);
+                }
                 // File may have been deleted; let it flow through normal classification.
             }
         }
 
-        if (!isRelevantRelPath(relPath, resolvedRoot) && !trackedHtmlInput(relPath)) return;
+        const isKnownDataPath = trackedDataPaths.has(relPath);
+        let isRelevant = isRelevantRelPath(relPath, resolvedRoot) || trackedHtmlInput(relPath);
+        if (!isRelevant && (isKnownDataPath || /(?:^|\/)data\//.test(relPath))) {
+            let absent = false;
+            try {
+                fs.lstatSync(absCandidate);
+            } catch (err) {
+                absent = isAbsenceError(err);
+            }
+            if ((absent || isKnownDataPath) && isRelevantRelPath(relPath, resolvedRoot, { allowEmptyDataDir: true })) {
+                isRelevant = true;
+            }
+        }
+        if (!isRelevant) return;
 
+        if (/(?:^|\/)data\//.test(relPath)) trackedDataPaths.add(relPath);
         pendingPaths.add(relPath);
-        if (pendingPaths.size > effectiveBatchLimit * 4) {
-            // Bounded memory guard during massive bursts; flush immediately.
-            clearDebounceTimer();
-            void flushNow();
-            return;
-        }
-        clearDebounceTimer();
-        debounceTimer = setTimeout(() => {
-            debounceTimer = null;
-            void flushNow();
-        }, effectiveDebounceMs);
-        if (typeof debounceTimer.unref === 'function') {
-            debounceTimer.unref();
-        }
+        scheduleFlush(gen);
     }
 
     function detachWatcher(absDir, watcher) {
         watchedDirs.delete(absDir);
-        watchers = watchers.filter((w) => w !== watcher);
-        try {
-            watcher.close();
-        } catch {
-            // Ignore close errors during detach.
+        watchedDirMeta.delete(absDir);
+        if (watcher) {
+            watchers = watchers.filter((w) => w !== watcher);
+            try {
+                watcher.close();
+            } catch {
+                // Ignore close errors during detach.
+            }
         }
     }
 
-    function attachDirWatcher(absDir) {
+    function attachDirWatcher(absDir, gen = generation) {
+        if (cancelled || !active || gen !== generation) return;
         if (watchedDirs.has(absDir)) return;
         if (watchers.length >= MAX_FALLBACK_WATCHERS) {
             degraded = true;
             reportError(new Error(`Exceeded fallback watcher limit (${MAX_FALLBACK_WATCHERS})`));
             return;
         }
+        let dirStat = null;
+        try {
+            dirStat = fs.lstatSync(absDir);
+            if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return;
+        } catch (err) {
+            if (!isAbsenceError(err)) reportError(err);
+            return;
+        }
+        if (cancelled || !active || gen !== generation) return;
         try {
             const w = fs.watch(absDir, { persistent: false }, (eventType, filename) => {
                 handleWatchEvent(eventType, filename, absDir);
@@ -199,7 +303,12 @@ export function createWorkspaceWatcher({
                 detachWatcher(absDir, w);
                 reportError(err);
             });
+            if (cancelled || !active || gen !== generation) {
+                try { w.close(); } catch { /* ignore */ }
+                return;
+            }
             watchedDirs.add(absDir);
+            watchedDirMeta.set(absDir, { watcher: w, dev: dirStat.dev, ino: dirStat.ino });
             watchers.push(w);
         } catch (err) {
             degraded = true;
@@ -207,12 +316,14 @@ export function createWorkspaceWatcher({
         }
     }
 
-    function attachFallbackWatchTree(absDir, depth = 0) {
+    function attachFallbackWatchTree(absDir, depth = 0, gen = generation) {
+        if (cancelled || !active || gen !== generation) return;
         if (depth > MAX_WATCH_TREE_DEPTH || watchers.length >= MAX_FALLBACK_WATCHERS) {
             degraded = true;
             return;
         }
-        attachDirWatcher(absDir);
+        attachDirWatcher(absDir, gen);
+        if (cancelled || !active || gen !== generation) return;
         let entries;
         try {
             entries = fs.readdirSync(absDir, { withFileTypes: true });
@@ -220,12 +331,13 @@ export function createWorkspaceWatcher({
             return;
         }
         for (const entry of entries) {
+            if (cancelled || !active || gen !== generation) return;
             if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
             const childAbs = path.join(absDir, entry.name);
             const childRel = path.relative(resolvedRoot, childAbs).split(path.sep).join('/');
             if (!shouldWatchDirectoryName(entry.name, childAbs, childRel) &&
                 !trackedHtmlInput(childRel, true)) continue;
-            attachFallbackWatchTree(childAbs, depth + 1);
+            attachFallbackWatchTree(childAbs, depth + 1, gen);
         }
     }
 
@@ -237,19 +349,32 @@ export function createWorkspaceWatcher({
             let st;
             try {
                 st = fs.lstatSync(absPath);
-            } catch {
+            } catch (err) {
+                if (isAbsenceError(err)) {
+                    trackedDataPaths.delete(relPath);
+                    deletedPaths.push(relPath);
+                } else {
+                    reportError(err);
+                }
+                continue;
+            }
+            if (st.isSymbolicLink() || st.isDirectory() || !st.isFile()) {
+                trackedDataPaths.delete(relPath);
                 deletedPaths.push(relPath);
                 continue;
             }
-            if (st.isSymbolicLink() || st.isDirectory()) continue;
-            if (!st.isFile()) continue;
             try {
                 const realEntry = fs.realpathSync(absPath);
                 if (!isInsideRoot(resolvedRoot, realEntry)) {
                     continue;
                 }
-            } catch {
-                deletedPaths.push(relPath);
+            } catch (err) {
+                if (isAbsenceError(err)) {
+                    trackedDataPaths.delete(relPath);
+                    deletedPaths.push(relPath);
+                } else {
+                    reportError(err);
+                }
                 continue;
             }
             changedPaths.push(relPath);
@@ -257,19 +382,19 @@ export function createWorkspaceWatcher({
         return { changedPaths, deletedPaths };
     }
 
-    function flushNow() {
+    function flushNow(gen = generation) {
         clearDebounceTimer();
-        if (pendingPaths.size === 0) {
+        if (pendingPaths.size === 0 || cancelled || !active || gen !== generation) {
             return flushChain;
         }
         const batch = [...pendingPaths].sort();
         pendingPaths.clear();
 
         const next = flushChain.then(async () => {
-            if (cancelled || !active) return;
+            if (cancelled || !active || gen !== generation) return;
             const { changedPaths, deletedPaths } = classifyPending(batch);
             if (changedPaths.length === 0 && deletedPaths.length === 0) return;
-            if (cancelled || !active) return;
+            if (cancelled || !active || gen !== generation) return;
             eventsProcessed += 1;
             lastFlushAt = new Date().toISOString();
             if (typeof onDelta === 'function') {
@@ -284,12 +409,20 @@ export function createWorkspaceWatcher({
 
     function start() {
         if (active) return getStatus();
+        generation += 1;
+        const gen = generation;
         active = true;
         cancelled = false;
         degraded = false;
         lastError = null;
 
         try {
+            let rootStatNow = null;
+            try {
+                rootStatNow = fs.lstatSync(resolvedRoot);
+            } catch {
+                rootStatNow = null;
+            }
             const rootWatcher = fs.watch(
                 resolvedRoot,
                 { recursive: true, persistent: false },
@@ -298,27 +431,49 @@ export function createWorkspaceWatcher({
                 }
             );
             rootWatcher.on('error', (err) => {
+                if (gen !== generation || cancelled || !active) return;
                 detachWatcher(resolvedRoot, rootWatcher);
+                degraded = true;
                 reportError(err);
+                if (gen !== generation || cancelled || !active) return;
+                attachFallbackWatchTree(resolvedRoot, 0, gen);
+                if (watchers.length === 0 && gen === generation && !cancelled) {
+                    active = false;
+                }
             });
+            if (cancelled || !active || gen !== generation) {
+                try { rootWatcher.close(); } catch { /* ignore */ }
+                return getStatus();
+            }
             watchers.push(rootWatcher);
             watchedDirs.add(resolvedRoot);
+            if (rootStatNow) {
+                watchedDirMeta.set(resolvedRoot, { watcher: rootWatcher, dev: rootStatNow.dev, ino: rootStatNow.ino });
+            }
         } catch (err) {
             degraded = true;
             reportError(err);
-            attachFallbackWatchTree(resolvedRoot, 0);
+            if (cancelled || !active || gen !== generation) {
+                return getStatus();
+            }
+            attachFallbackWatchTree(resolvedRoot, 0, gen);
+            if (watchers.length === 0 && gen === generation && !cancelled) {
+                active = false;
+            }
         }
 
         return getStatus();
     }
 
     function cancel() {
+        generation += 1;
         active = false;
         cancelled = true;
         clearDebounceTimer();
         const toClose = watchers;
         watchers = [];
         watchedDirs.clear();
+        watchedDirMeta.clear();
         for (const w of toClose) {
             try {
                 w.close();

@@ -36,7 +36,7 @@ const ASI_NEXT_CONTINUES = new Set([
     '.', '?', '??', ':', '=', ',', '=>', '*', '%', '&', '|', '^', '==', '!=', '<<',
     'as', 'satisfies', 'extends', 'implements', 'in', 'instanceof', '>',
 ]);
-const ASI_EXPR_NEXT_CONTINUES = new Set(['+', '-', '/', '<', '(', '[', 'template-start']);
+const ASI_EXPR_NEXT_CONTINUES = new Set(['+', '-', '/', '<', '(', '[', 'template-start', 'template-value']);
 function continuesAcrossNewline(prevTok, nextTok, inOpenGeneric = false, canContinueExpr = false, prevIsPrefixBang = false) {
     if (ASI_PREV_CONTINUES.has(prevTok) || ASI_NEXT_CONTINUES.has(nextTok)) return true;
     if (prevTok === '!' && prevIsPrefixBang) return true;
@@ -514,8 +514,10 @@ function runJsxAndGenericScanner(src, initialMode, initialStart, initialMeta = n
         exprPrevWord = caller.exprPrevWord;
     };
     const probeNestedJsxInExpr = (j, nestedTag, hasCloseAfter, validTag, backTo) => {
-        const hasGtAfter = j < (cache?.noGtFrom ?? Infinity) && src.indexOf('>', j) >= 0;
-        if (!hasGtAfter && cache) cache.noGtFrom = Math.min(cache.noGtFrom, j);
+        if (cache && cache.lastGtPos === undefined) {
+            cache.lastGtPos = src.lastIndexOf('>');
+        }
+        const hasGtAfter = cache ? j <= cache.lastGtPos : src.indexOf('>', j) >= 0;
         if (!hasGtAfter) {
             setExprWord('<');
             i = backTo + 1;
@@ -1695,7 +1697,7 @@ function indexJsxCloseTags(src, tagEndCache = new Map()) {
             continue;
         }
         if (c === '>') {
-            const allowRegex = angleRegexStack.pop() ?? false;
+            const allowRegex = angleRegexStack.length > 0 ? angleRegexStack.pop() : true;
             setWord('>', Boolean(allowRegex));
             i++;
             continue;
@@ -1801,6 +1803,9 @@ function tokenize(src, jsxEnabled = true) {
     const tagEndCache = new Map();
     let i = 0;
     let template = false;
+    let templateStart = -1;
+    let templateInterpolated = false;
+    let templateBuf = '';
     let pendingNewline = false;
     let canStartRegex = true;
     let jsxGenericDepth = 0;
@@ -1951,16 +1956,37 @@ function tokenize(src, jsxEnabled = true) {
     while (i < src.length) {
         const c = src[i++];
         if (template) {
-            if (c === '\\') i++;
-            else if (c === '$' && src[i] === '{') {
+            if (c === '\\') {
+                if (!templateInterpolated && i < src.length) {
+                    const esc = src[i];
+                    templateBuf += esc === 'n' ? '\n' : esc === 'r' ? '\r' : esc === 't' ? '\t' : esc;
+                }
+                i++;
+            } else if (c === '$' && src[i] === '{') {
                 i++;
                 template = false;
+                if (!templateInterpolated) {
+                    pushWord('template-start', false);
+                }
+                templateInterpolated = true;
+                templateStart = -1;
+                templateBuf = '';
                 stack.push({ start: words.length, interpolation: true, exprObject: false, angleDepth: angleRegexStack.length, savedTypeHeader: pendingTypeHeader, savedInClassHeritage: inClassHeritage, savedHeritageOuterCount: heritageOuterCount });
                 clearTypeHeader();
                 pushWord('{', true);
             } else if (c === '`') {
                 template = false;
-                pushWord('template-end', false);
+                if (!templateInterpolated && templateStart >= 0) {
+                    literals.set(words.length, templateBuf);
+                    pushWord('template-value', false);
+                } else {
+                    pushWord('template-end', false);
+                }
+                templateStart = -1;
+                templateInterpolated = false;
+                templateBuf = '';
+            } else if (!templateInterpolated) {
+                templateBuf += c;
             }
             continue;
         }
@@ -2084,7 +2110,9 @@ function tokenize(src, jsxEnabled = true) {
         }
         if (c === '`') {
             template = true;
-            pushWord('template-start', false);
+            templateStart = i;
+            templateInterpolated = false;
+            templateBuf = '';
             continue;
         }
         if (c === '"' || c === "'") {
@@ -2145,7 +2173,7 @@ function tokenize(src, jsxEnabled = true) {
             continue;
         }
         if (c === '>') {
-            const allowRegex = angleRegexStack.pop() ?? false;
+            const allowRegex = angleRegexStack.length > 0 ? angleRegexStack.pop() : true;
             pushWord('>', Boolean(allowRegex));
             continue;
         }
@@ -2206,6 +2234,11 @@ function tokenize(src, jsxEnabled = true) {
             angleRegexStack.length = Math.min(angleRegexStack.length, open.angleDepth ?? 0);
             ends.set(open.start, words.length);
             template = !!open.interpolation;
+            if (template) {
+                templateInterpolated = true;
+                templateStart = -1;
+                templateBuf = '';
+            }
             jsx = open.resume || '';
             jsxGenericDepth = open.jsxGenericDepth || 0;
             jsxPrevSlash = false;
@@ -2259,10 +2292,17 @@ function members(words, ends, start, visit, skipGenericFn = null) {
     }
 }
 
+const importKindsByResult = new WeakMap();
+
+export function getImportKinds(analysis) {
+    return analysis && typeof analysis === 'object' ? (importKindsByResult.get(analysis) || null) : null;
+}
+
 export function scanTypeScript(content, _tsData, options = {}) {
     const jsxEnabled = options?.jsxEnabled !== false;
     const { words: w, newlineBefore: nl, prefixBangAt, literals, ends } = tokenize(content, jsxEnabled);
     const imports = new Set();
+    const importKinds = new Map();
     const symbols = new Set();
     const env = new Set();
     const symbol = (name, allowReserved = false) => {
@@ -2273,9 +2313,17 @@ export function scanTypeScript(content, _tsData, options = {}) {
     const variable = (name, vite = false) => {
         if (name && /^[A-Z][A-Z0-9_]{1,80}$/.test(name) && !(vite && viteBuiltins.has(name))) env.add(name);
     };
-    const literal = j => {
+    const literal = (j, kind = 'import') => {
         const value = literals.get(j);
-        if (value) imports.add(value);
+        if (value) {
+            imports.add(value);
+            let kinds = importKinds.get(value);
+            if (!kinds) {
+                kinds = new Set();
+                importKinds.set(value, kinds);
+            }
+            kinds.add(kind);
+        }
     };
     const firstArgument = j => w[j] === '(' && (w[j + 2] === ')' || w[j + 2] === ',')
         ? literals.get(j + 1) : undefined;
@@ -2334,7 +2382,7 @@ export function scanTypeScript(content, _tsData, options = {}) {
                 if (t === '<<') {
                     const nx = w[k + 1] || '';
                     if (nx === 'const' || nx === 'in' || nx === 'out' || nx === '{' || nx === '[' || nx === '(' ||
-                        nx === 'literal-value' || nx === 'template-start' || nx === '|' || nx === '&' ||
+                        nx === 'literal-value' || nx === 'template-start' || nx === 'template-value' || nx === '|' || nx === '&' ||
                         /^[\w$]+$/.test(nx) || (nx === '-' && /^\d/.test(w[k + 2] || ''))) {
                         openAngles.push({ idx: k, isOuter: false, allowDefaultEq: true, hasExtends: false, hasQuestion: false, sawEq: false });
                     }
@@ -2418,7 +2466,7 @@ export function scanTypeScript(content, _tsData, options = {}) {
                 const next = w[j + 1] || '';
                 const canStartGeneric = next === '>' || next === 'const' || next === 'in' || next === 'out' ||
                     next === '{' || next === '[' || next === '(' || next === 'literal-value' ||
-                    next === 'template-start' || next === '|' || next === '&' ||
+                    next === 'template-start' || next === 'template-value' || next === '|' || next === '&' ||
                     /^[\w$]+$/.test(next) || (next === '-' && /^\d/.test(w[j + 2] || ''));
                 if (inType || (inInitializer && canStartGeneric)) {
                     const skipped = skipGeneric(j);
@@ -2506,13 +2554,20 @@ export function scanTypeScript(content, _tsData, options = {}) {
             if (w[j] === 'from') literal(j + 1);
         }
         let call;
-        if (word === 'import' || word === 'require') call = i + 1;
+        let callKind = 'import';
+        if (word === 'import' || word === 'require') {
+            call = i + 1;
+            callKind = word === 'require' ? 'require' : 'import';
+        }
         if (w[i + 1] === '.' && (
             (word === 'require' && w[i + 2] === 'resolve') ||
             (word === 'vi' && (w[i + 2] === 'mock' || w[i + 2] === 'importActual')) ||
             (word === 'jest' && w[i + 2] === 'mock')
-        )) call = i + 3;
-        if (call && firstArgument(call)) literal(call + 1);
+        )) {
+            call = i + 3;
+            callKind = (word === 'require' || word === 'jest') ? 'require' : 'import';
+        }
+        if (call && firstArgument(call)) literal(call + 1, callKind);
 
         const vite = word === 'import' && w[i + 1] === '.' && w[i + 2] === 'meta';
         if (vite || word === 'process' || word === 'Deno') {
@@ -2520,11 +2575,22 @@ export function scanTypeScript(content, _tsData, options = {}) {
             if (w[j] !== '.' || w[j + 1] !== 'env') continue;
             if (word === 'Deno') {
                 if (w[j + 2] === '.' && w[j + 3] === 'get') variable(firstArgument(j + 4));
-            } else if (w[j + 2] === '.') variable(w[j + 3], vite);
-            else if (w[j + 2] === '[' && w[j + 4] === ']') variable(literals.get(j + 3), vite);
+            } else if (w[j + 2] === '.') {
+                const afterIdx = j + 4;
+                const isDirectAssign = w[afterIdx] === '=';
+                const isDeleteTarget = w[i - 1] === 'delete' && w[afterIdx] !== '.' && w[afterIdx] !== '[' && w[afterIdx] !== '?.';
+                if (!isDirectAssign && !isDeleteTarget) variable(w[j + 3], vite);
+            } else if (w[j + 2] === '[' && w[j + 4] === ']') {
+                const afterIdx = j + 5;
+                const isDirectAssign = w[afterIdx] === '=';
+                const isDeleteTarget = w[i - 1] === 'delete' && w[afterIdx] !== '.' && w[afterIdx] !== '[' && w[afterIdx] !== '?.';
+                if (!isDirectAssign && !isDeleteTarget) variable(literals.get(j + 3), vite);
+            }
         } else if (word === 'envOr' || word === 'envInt' || word === 'envBool') {
             variable(firstArgument(i + 1));
         }
     }
-    return { symbols: [...symbols], imports: [...imports], env: [...env] };
+    const result = { symbols: [...symbols], imports: [...imports], env: [...env] };
+    importKindsByResult.set(result, importKinds);
+    return result;
 }

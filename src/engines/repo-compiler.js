@@ -6,7 +6,7 @@
  */
 
 import fs from 'node:fs';
-import { scanTypeScript } from './typescript.js';
+import { scanTypeScript, getImportKinds } from './typescript.js';
 import { createTypeScriptResolver } from './typescript-resolution.js';
 import { scanPython, createPythonResolver } from './python.js';
 import path from 'node:path';
@@ -198,11 +198,19 @@ const DATA_BUILD_MANIFESTS = new Set([
     'tsconfig.json',
 ]);
 
-export function shouldSkipDataDirectory(absDirPath, relDirPath = '') {
+export function shouldSkipDataDirectory(absDirPath, relDirPath = '', cache = null) {
     const posixRel = String(relDirPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
     if (posixRel && KOTLIN_SOURCE_ROOT_RE.test(posixRel)) {
         return false;
     }
+    const cacheKey = cache ? `${absDirPath}\0${posixRel}` : '';
+    if (cache && cache.has(cacheKey)) {
+        return cache.get(cacheKey);
+    }
+    const record = (result) => {
+        if (cache) cache.set(cacheKey, result);
+        return result;
+    };
     let scanned = 0;
     const queue = [{ dir: absDirPath, depth: 0 }];
     while (queue.length > 0 && scanned < 200) {
@@ -220,11 +228,11 @@ export function shouldSkipDataDirectory(absDirPath, relDirPath = '') {
             if (entry.isSymbolicLink()) continue;
             if (entry.isFile()) {
                 if (DATA_BUILD_MANIFESTS.has(entry.name)) {
-                    return false;
+                    return record(false);
                 }
                 const ext = path.extname(entry.name.toLowerCase());
                 if (SOURCE_CODE_EXTENSIONS.has(ext)) {
-                    return false;
+                    return record(false);
                 }
             } else if (
                 entry.isDirectory() &&
@@ -235,7 +243,7 @@ export function shouldSkipDataDirectory(absDirPath, relDirPath = '') {
                 const childAbs = path.join(dir, entry.name);
                 const childRel = path.posix.join(posixRel, path.relative(absDirPath, childAbs).split(path.sep).join('/'));
                 if (KOTLIN_SOURCE_ROOT_RE.test(`${childRel}/`)) {
-                    return false;
+                    return record(false);
                 }
                 const nextItem = { dir: childAbs, depth: depth + 1 };
                 if (entry.name === 'src' || entry.name === 'main' || entry.name === 'kotlin' || entry.name === 'java') {
@@ -246,7 +254,7 @@ export function shouldSkipDataDirectory(absDirPath, relDirPath = '') {
             }
         }
     }
-    return true;
+    return record(true);
 }
 
 /**
@@ -1028,35 +1036,27 @@ const MAYBE_SENSITIVE_LINE_RE = /@|localhost|::1|f[cd][0-9a-f]{1,2}:|fe80:|127\.
 const LINEAR_EMAIL_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b/g;
 const BOUNDED_IPV6_URL_RE = /https?:\/\/\[(?:::1|(?:f[cd][0-9a-f]{0,2}|fe80):[^\][\s'"]{0,120})\](?::\d{1,5})?(?:\/[^\s"'<>)\]]*)?/gi;
 const BOUNDED_IPV6_HOST_RE = /\[(?:::1|(?:f[cd][0-9a-f]{0,2}|fe80):[^\][\s'"]{0,120})\](?::\d{1,5})?/gi;
+const LINEAR_AUTH_RE = /(?<![A-Za-z0-9])(Bearer|Basic)[ \t]+[A-Za-z0-9._~+/=-]{6,}/gi;
 const MULTILINE_AUTH_RE = /(?<![A-Za-z0-9])(Bearer|Basic)[ \t]*\r?\n[ \t]+[A-Za-z0-9._~+/=-]{6,}/gi;
 const LINEAR_IPV4_HOST_RE = /(?<![A-Za-z0-9])(?:127(?:\.\d{1,3}){3}|0\.0\.0\.0|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2})(?::\d{1,5})?(?![A-Za-z0-9])/g;
 
 function scrubLineBounded(line) {
     if (line.length < 5 || !MAYBE_SENSITIVE_LINE_RE.test(line)) return line;
     let cur = line;
+    if (/bearer|basic/i.test(cur)) {
+        cur = cur.replace(LINEAR_AUTH_RE, '$1 [REDACTED_TOKEN]');
+    }
     if (cur.includes('@')) {
         cur = cur.replace(LINEAR_EMAIL_RE, '[REDACTED_EMAIL]');
     }
+    let maskedBracket = false;
     if (cur.includes('[')) {
         cur = cur
             .replace(BOUNDED_IPV6_URL_RE, '[REDACTED_INTERNAL_URL]')
             .replace(BOUNDED_IPV6_HOST_RE, '[REDACTED_INTERNAL_HOST]');
         if (cur.length > 512) {
-            cur = cur
-                .replace(LINEAR_IPV4_HOST_RE, '[REDACTED_INTERNAL_HOST]')
-                .replace(/\[(?=(?:f[cd][0-9a-f]{0,2}|fe80):)/gi, '__HS_LBRK__');
-            const parts = [];
-            let pos = 0;
-            while (pos < cur.length) {
-                let end = Math.min(cur.length, pos + 512);
-                if (end < cur.length) {
-                    const maxEnd = Math.min(cur.length, pos + 4096);
-                    while (end < maxEnd && !/[\s,;'"<>()]/.test(cur[end])) end += 1;
-                }
-                parts.push(scrubSensitiveText(cur.slice(pos, end)));
-                pos = end;
-            }
-            return parts.join('').replaceAll('__HS_LBRK__', '[');
+            cur = cur.replace(/\[(?=(?:f[cd][0-9a-f]{0,2}|fe80):)/gi, '__HS_LBRK__');
+            maskedBracket = true;
         }
     }
     if (cur.length <= 512) {
@@ -1074,7 +1074,8 @@ function scrubLineBounded(line) {
         parts.push(scrubSensitiveText(cur.slice(pos, end)));
         pos = end;
     }
-    return parts.join('');
+    const joined = parts.join('');
+    return maskedBracket ? joined.replaceAll('__HS_LBRK__', '[') : joined;
 }
 
 function sanitizeMetadataText(raw) {
@@ -1106,8 +1107,7 @@ function normalizeRelPath(rawPath) {
     return sanitizeMetadataText(rawPath)
         .replace(/\\/g, '/')
         .replace(/^\.\//, '')
-        .replace(/^\/+/, '')
-        .trim();
+        .replace(/^\/+/, '');
 }
 
 /**
@@ -1213,6 +1213,39 @@ function stripPolyglotComments(src, ext, blankStrings = false) {
         }
         if (isHashComment && ch === '#' && !(ext === '.php' && next === '[')) {
             while (i < len && text[i] !== '\n') { out.push(' '); i += 1; }
+            continue;
+        }
+        if (ch === "'" && ext === '.rs') {
+            let endIdx = -1;
+            if (i + 2 < len && text[i + 1] !== '\\' && text[i + 1] !== '\n' && text[i + 2] === "'") {
+                endIdx = i + 2;
+            } else if (i + 3 < len && text[i + 1] === '\\') {
+                const esc = text[i + 2];
+                if ((esc === 'n' || esc === 'r' || esc === 't' || esc === '\\' || esc === "'" || esc === '"' || esc === '0') && text[i + 3] === "'") {
+                    endIdx = i + 3;
+                } else if (esc === 'x' && i + 5 < len && /^[0-9a-fA-F]{2}$/.test(text.slice(i + 3, i + 5)) && text[i + 5] === "'") {
+                    endIdx = i + 5;
+                } else if (esc === 'u' && text[i + 3] === '{') {
+                    const closeBrace = text.indexOf('}', i + 4);
+                    if (closeBrace > i + 4 && closeBrace <= i + 10 && /^[0-9a-fA-F_]{1,6}$/.test(text.slice(i + 4, closeBrace)) && text[closeBrace + 1] === "'") {
+                        endIdx = closeBrace + 1;
+                    }
+                }
+            }
+            if (endIdx > i) {
+                out.push("'");
+                if (blankStrings) {
+                    for (let k = i + 1; k < endIdx; k++) out.push(text[k] === '\n' ? '\n' : ' ');
+                } else {
+                    out.push(text.slice(i + 1, endIdx));
+                }
+                out.push("'");
+                i = endIdx + 1;
+                continue;
+            }
+            // Rust lifetime ('a, 'static, '_): emit tick without entering string state.
+            out.push(ch);
+            i += 1;
             continue;
         }
         if (ch === '"' || ch === "'") {
@@ -1394,9 +1427,26 @@ function extractRelativeImports(content, filePath = '', tsData = undefined, stri
     }
 
     if (ext === '.rb') {
-        const cleanedRb = stripPolyglotCommentsKeepingStrings(src, ext);
-        for (const m of cleanedRb.matchAll(/\brequire_relative[ \t]*(?:\([ \t]*)?['"]([^'"\r\n]+)['"]/g)) {
-            specifiers.push(`rbrel:${m[1]}`);
+        const cleanedRb = stripPolyglotCommentsAndStrings(src, ext);
+        const rawRb = stripPolyglotCommentsKeepingStrings(src, ext);
+        const reqRe = /(?<!\.)\brequire_relative[ \t]*(?:\([ \t]*)?(['"])/g;
+        let m;
+        while ((m = reqRe.exec(cleanedRb)) !== null) {
+            const q = m[1];
+            const start = m.index + m[0].length;
+            let end = start;
+            while (end < rawRb.length && rawRb[end] !== '\n') {
+                if (rawRb[end] === '\\' && end + 1 < rawRb.length) {
+                    end += 2;
+                    continue;
+                }
+                if (rawRb[end] === q) break;
+                end += 1;
+            }
+            if (end > start && end < rawRb.length && rawRb[end] === q) {
+                const target = rawRb.slice(start, end);
+                if (target) specifiers.push(`rbrel:${target}`);
+            }
         }
         return uniqueStrings(specifiers);
     }
@@ -1655,11 +1705,15 @@ function resolveImportedCodeNode(importerPath, specifier, codeByPath, nodeByPath
     if (cleanSpec.startsWith('rsmod:')) {
         const modName = cleanSpec.slice(6).trim();
         if (!modName) return null;
+        const fileName = path.posix.basename(importerPath || '');
+        const lowerFile = fileName.toLowerCase();
+        const isDirRootFile = lowerFile === 'lib.rs' || lowerFile === 'main.rs' || lowerFile === 'mod.rs';
+        const modRoot = isDirRootFile
+            ? baseDir
+            : path.posix.join(baseDir, path.posix.basename(fileName, path.posix.extname(fileName)));
         const rsCandidates = [
-            path.posix.normalize(path.posix.join(baseDir, `${modName}.rs`)),
-            path.posix.normalize(path.posix.join(baseDir, modName, 'mod.rs')),
-            `src/${modName}.rs`,
-            `src/${modName}/mod.rs`,
+            path.posix.normalize(path.posix.join(modRoot, `${modName}.rs`)),
+            path.posix.normalize(path.posix.join(modRoot, modName, 'mod.rs')),
         ];
         for (const candidate of rsCandidates) {
             const hit = codeByPath.get(candidate);
@@ -1732,17 +1786,17 @@ function compileGraph(artifacts, workspaceName, metadata, workspacePrefix) {
     for (const raw of rawList) {
         if (!raw || typeof raw !== 'object') continue;
         const rawSourcePath = raw.path
-            ? String(raw.path).trim().replace(/\\/g, '/').replace(/^[a-z][a-z0-9_+-]+:/i, '')
-            : String(raw.id || '').trim().replace(/\\/g, '/').replace(/^[a-z][a-z0-9_+-]+:/i, '');
-        if (METADATA_NAME.test(path.posix.basename(rawSourcePath))) {
+            ? String(raw.path).replace(/\\/g, '/').replace(/^[a-z][a-z0-9_+-]+:/i, '')
+            : String(raw.id || '').replace(/\\/g, '/').replace(/^[a-z][a-z0-9_+-]+:/i, '');
+        if (METADATA_NAME.test(path.posix.basename(rawSourcePath.trim()))) {
             if (!path.posix.isAbsolute(rawSourcePath) && !rawSourcePath.split('/').includes('..')) {
                 metadata.set(path.posix.normalize(rawSourcePath), String(raw.rawContent ?? raw.content ?? ''));
             }
             continue;
         }
         if (!raw.id) continue;
-        const id = String(raw.id).trim();
-        if (!id || nodeById.has(id)) continue;
+        const id = String(raw.id);
+        if (!id.trim() || nodeById.has(id)) continue;
 
         const kind = String(raw.kind || 'code').trim();
         const relPath = normalizeRelPath(raw.path || id);
@@ -1785,7 +1839,7 @@ function compileGraph(artifacts, workspaceName, metadata, workspacePrefix) {
         const node = {
             id,
             kind,
-            title: String(raw.title || relPath || id).trim(),
+            title: raw.title && raw.title !== relPath && raw.title !== id ? String(raw.title).trim() : String(raw.title || relPath || id),
             path: relPath,
             symbols,
             synonyms,
@@ -1985,6 +2039,11 @@ function compileGraph(artifacts, workspaceName, metadata, workspacePrefix) {
 
                 const ktMeta = kotlinMetaByNodeId.get(node.id);
                 const ownTopLevelSet = new Set(ktMeta?.ownTopLevelSymbols || []);
+                const samePkgIdx = ktMeta?.pkg && !ktMeta.isScript ? getKtPkgIndex(ktMeta.pkg) : null;
+                const isShadowedBySamePkg = (ident) => {
+                    const list = samePkgIdx?.get(ident);
+                    return Boolean(list && list.some((e) => e.node.id !== node.id));
+                };
 
                 for (const spec of relImports) {
                     if (!spec.startsWith('kt:')) continue;
@@ -2028,6 +2087,7 @@ function compileGraph(artifacts, workspaceName, metadata, workspacePrefix) {
                         const pkgIdx = getKtPkgIndex(targetPkg);
                         for (const ident of idents) {
                             if (ownTopLevelSet.has(ident) || explicitImportNames.has(ident)) continue;
+                            if (targetPkg !== ktMeta?.pkg && isShadowedBySamePkg(ident)) continue;
                             const candidates = pkgIdx.get(ident);
                             if (!candidates) continue;
                             for (const { node: dep } of candidates) {
@@ -2098,18 +2158,35 @@ function compileGraph(artifacts, workspaceName, metadata, workspacePrefix) {
                     }
                 }
             } else {
+                const importKinds = !meta.python && meta.analysis ? getImportKinds(meta.analysis) : null;
                 for (const spec of relImports) {
-                    const dependencyNode = meta.analysis
-                        ? (meta.python ? resolvePython : resolveScript)(node.path, spec)
-                        : resolveImportedCodeNode(node.path, spec, codeByPath, nodeByPath);
-                    if (dependencyNode) {
-                        // File `node` imports `dependencyNode`, so mutating `dependencyNode` impacts caller `node`.
-                        addEdge(
-                            dependencyNode.id,
-                            node.id,
-                            'IMPACTS',
-                            `${node.path} imports ${dependencyNode.path}`
-                        );
+                    if (meta.analysis && !meta.python) {
+                        const kinds = importKinds?.get(spec);
+                        const kindList = kinds && kinds.size > 0 ? [...kinds] : ['import'];
+                        for (const kind of kindList) {
+                            const dependencyNode = resolveScript(node.path, spec, kind);
+                            if (dependencyNode) {
+                                addEdge(
+                                    dependencyNode.id,
+                                    node.id,
+                                    'IMPACTS',
+                                    `${node.path} imports ${dependencyNode.path}`
+                                );
+                            }
+                        }
+                    } else {
+                        const dependencyNode = meta.analysis
+                            ? resolvePython(node.path, spec)
+                            : resolveImportedCodeNode(node.path, spec, codeByPath, nodeByPath);
+                        if (dependencyNode) {
+                            // File `node` imports `dependencyNode`, so mutating `dependencyNode` impacts caller `node`.
+                            addEdge(
+                                dependencyNode.id,
+                                node.id,
+                                'IMPACTS',
+                                `${node.path} imports ${dependencyNode.path}`
+                            );
+                        }
                     }
                 }
             }
@@ -2502,6 +2579,7 @@ export function compileDirectoryToGraph(
         }
     }
     const workspacePrefix = readWorkspaceScope(resolvedRoot, budget, boundary);
+    const dataDirCache = new Map();
 
     const walkDirectory = (currentAbsDir) => {
         const needFiles = discoveredFiles.length < boundedMaxFiles;
@@ -2533,7 +2611,7 @@ export function compileDirectoryToGraph(
                 if (
                     SKIPPED_DIRS.has(name) ||
                     name.startsWith('.') ||
-                    (name === 'data' && shouldSkipDataDirectory(fullPath, relDirPath))
+                    (name === 'data' && shouldSkipDataDirectory(fullPath, relDirPath, dataDirCache))
                 ) {
                     continue;
                 }
@@ -2608,8 +2686,8 @@ export function compileDirectoryToGraph(
  * @returns {boolean}
  */
 export function isCompilerMetadataFile(relPath) {
-    const clean = String(relPath ?? '').replace(/\\/g, '/').trim();
-    if (!clean) return false;
+    const clean = String(relPath ?? '').replace(/\\/g, '/');
+    if (!clean.trim()) return false;
     const base = path.posix.basename(clean);
     return METADATA_NAME.test(base);
 }
@@ -2622,14 +2700,14 @@ export function isCompilerMetadataFile(relPath) {
  * @param {unknown} rawRelPath - Candidate workspace-relative path
  * @param {object} [options={}]
  * @param {string} [options.resolvedRoot] - Optional resolved workspace root for inspecting `data/` dirs
+ * @param {Map<string, boolean>} [options.dataDirCache] - Optional per-batch cache for `shouldSkipDataDirectory`
  * @returns {{ supported: boolean, isCode: boolean, isMarkdown: boolean, isEnvTemplate: boolean, relPath: string }}
  */
-export function classifyWorkspaceFile(rawRelPath, { resolvedRoot } = {}) {
+export function classifyWorkspaceFile(rawRelPath, { resolvedRoot, dataDirCache = null } = {}) {
     const relPath = String(rawRelPath ?? '')
         .replace(/\\/g, '/')
         .replace(/^\.\//, '')
-        .replace(/^\/+/, '')
-        .trim();
+        .replace(/^\/+/, '');
     const empty = { supported: false, isCode: false, isMarkdown: false, isEnvTemplate: false, relPath };
     if (!relPath) return empty;
 
@@ -2646,7 +2724,7 @@ export function classifyWorkspaceFile(rawRelPath, { resolvedRoot } = {}) {
         }
         if (seg === 'data') {
             if (resolvedRoot) {
-                if (shouldSkipDataDirectory(path.join(resolvedRoot, dirPrefix), dirPrefix)) {
+                if (shouldSkipDataDirectory(path.join(resolvedRoot, dirPrefix), dirPrefix, dataDirCache)) {
                     return empty;
                 }
             } else if (!KOTLIN_SOURCE_ROOT_RE.test(`${dirPrefix}/`)) {
@@ -2707,6 +2785,7 @@ export function collectWorkspaceCompilerMetadata(
         }
     }
     const workspacePrefix = readWorkspaceScope(resolvedRoot, budget, boundary);
+    const dataDirCache = new Map();
 
     const walkMetadata = (currentAbsDir) => {
         if (budget.files >= MAX_METADATA_FILES || budget.bytes >= MAX_METADATA_BYTES) return;
@@ -2728,7 +2807,7 @@ export function collectWorkspaceCompilerMetadata(
             if (
                 SKIPPED_DIRS.has(name) ||
                 name.startsWith('.') ||
-                (name === 'data' && shouldSkipDataDirectory(fullPath, relDirPath))
+                (name === 'data' && shouldSkipDataDirectory(fullPath, relDirPath, dataDirCache))
             ) {
                 continue;
             }
@@ -2765,7 +2844,57 @@ export function compileDiscoveredFilesToGraph(
     const stagedArtifacts = [];
     const deferredMarkdownLinks = [];
     const knownCodeRelPaths = new Set();
-    const envKeyPrimaryNode = new Map();
+    const envKeyToNodes = new Map();
+    const mdCodeToNodes = new Map();
+
+    const commonDirPrefixDepth = (aRel, bRel) => {
+        const dirA = path.posix.dirname(String(aRel || ''));
+        const dirB = path.posix.dirname(String(bRel || ''));
+        if (dirA === '.' || dirB === '.') return dirA === dirB ? 1 : 0;
+        const segA = dirA.split('/');
+        const segB = dirB.split('/');
+        let common = 0;
+        const limit = Math.min(segA.length, segB.length);
+        while (common < limit && segA[common] === segB[common]) common += 1;
+        return common;
+    };
+    const pickNearestCandidate = (originRelPath, candidates) => {
+        if (!Array.isArray(candidates) || candidates.length === 0) return null;
+        if (candidates.length === 1) return candidates[0].id;
+        let bestDepth = -1;
+        let best = null;
+        let tied = false;
+        for (const cand of candidates) {
+            const depth = commonDirPrefixDepth(originRelPath, cand.relPath);
+            if (depth > bestDepth) {
+                bestDepth = depth;
+                best = cand;
+                tied = false;
+            } else if (depth === bestDepth) {
+                tied = true;
+            }
+        }
+        if (tied || bestDepth <= 0 || !best) return null;
+        return best.id;
+    };
+
+    const envMetaByItem = new Map();
+    const envIdCounts = new Map();
+    const mdMetaByItem = new Map();
+    const mdIdCounts = new Map();
+    for (const item of safeFiles) {
+        if (item.isEnvTemplate) {
+            const sanitizedEnv = sanitizeEnvTemplateContent(item.text);
+            const definedKeys = extractDefinedEnvKeys(sanitizedEnv);
+            const baseId = definedKeys.length > 0 ? `env:${definedKeys[0]}` : `env:${item.relPath}`;
+            envMetaByItem.set(item, { sanitizedEnv, definedKeys, baseId });
+            envIdCounts.set(baseId, (envIdCounts.get(baseId) || 0) + 1);
+        } else if (item.isMarkdown) {
+            const mdMeta = parseMarkdownArtifactMeta(item.text, item.relPath);
+            mdMetaByItem.set(item, mdMeta);
+            mdIdCounts.set(mdMeta.id, (mdIdCounts.get(mdMeta.id) || 0) + 1);
+        }
+    }
 
     for (const item of safeFiles) {
         if (item.isCode) {
@@ -2787,13 +2916,11 @@ export function compileDiscoveredFilesToGraph(
                 content: sanitizeMetadataText(item.text),
             });
         } else if (item.isEnvTemplate) {
-            const sanitizedEnv = sanitizeEnvTemplateContent(item.text);
-            const definedKeys = extractDefinedEnvKeys(sanitizedEnv);
-            const primaryId = definedKeys.length > 0 ? `env:${definedKeys[0]}` : `env:${item.relPath}`;
+            const { sanitizedEnv, definedKeys, baseId } = envMetaByItem.get(item);
+            const primaryId = (envIdCounts.get(baseId) || 0) > 1 ? `env:${item.relPath}` : baseId;
             for (const key of definedKeys) {
-                if (!envKeyPrimaryNode.has(key)) {
-                    envKeyPrimaryNode.set(key, primaryId);
-                }
+                if (!envKeyToNodes.has(key)) envKeyToNodes.set(key, []);
+                envKeyToNodes.get(key).push({ relPath: item.relPath, id: primaryId });
             }
             stagedArtifacts.push({
                 id: primaryId,
@@ -2812,9 +2939,16 @@ export function compileDiscoveredFilesToGraph(
                 content: sanitizedEnv,
             });
         } else if (item.isMarkdown) {
-            const mdMeta = parseMarkdownArtifactMeta(item.text, item.relPath);
+            const mdMeta = mdMetaByItem.get(item);
+            const isColliding = (mdIdCounts.get(mdMeta.id) || 0) > 1;
+            const prefix = mdMeta.id.includes(':') ? mdMeta.id.slice(0, mdMeta.id.indexOf(':')) : 'doc';
+            const resolvedId = isColliding ? `${prefix}:${item.relPath}` : mdMeta.id;
+            if (mdMeta.id !== `doc:${item.relPath}`) {
+                if (!mdCodeToNodes.has(mdMeta.id)) mdCodeToNodes.set(mdMeta.id, []);
+                mdCodeToNodes.get(mdMeta.id).push({ relPath: item.relPath, id: resolvedId });
+            }
             const artifact = {
-                id: mdMeta.id,
+                id: resolvedId,
                 kind: mdMeta.kind,
                 title: sanitizeMetadataText(mdMeta.title),
                 path: item.relPath,
@@ -2822,7 +2956,7 @@ export function compileDiscoveredFilesToGraph(
                 synonyms: [],
                 validFrom: mdMeta.validFrom,
                 retiredAt: mdMeta.retiredAt,
-                supersedesId: mdMeta.supersedesRef,
+                supersedesId: null,
                 governsIds: [],
                 touchesIds: [],
                 tunedInIds: [],
@@ -2831,19 +2965,29 @@ export function compileDiscoveredFilesToGraph(
                 content: sanitizeMetadataText(item.text),
             };
             stagedArtifacts.push(artifact);
-            deferredMarkdownLinks.push({ artifact, mdMeta });
+            deferredMarkdownLinks.push({ artifact, mdMeta, relPath: item.relPath });
         }
     }
 
-    const resolveDocReferenceToId = (rawRef) => {
+    const resolveDocReferenceToId = (rawRef, originRelPath) => {
         const ref = String(rawRef || '').trim();
         if (!ref) return null;
-        if (ref.startsWith('file:') || ref.startsWith('env:') || ref.startsWith('adr:') || ref.startsWith('inv:') || ref.startsWith('inc:') || ref.startsWith('pr:')) {
+        if (ref.startsWith('adr:') || ref.startsWith('inv:') || ref.startsWith('inc:') || ref.startsWith('pr:')) {
+            if (mdCodeToNodes.has(ref)) {
+                return pickNearestCandidate(originRelPath, mdCodeToNodes.get(ref));
+            }
+            return ref;
+        }
+        if (ref.startsWith('file:') || ref.startsWith('env:')) {
             return ref;
         }
         const envKeyHit = /\b([A-Z][A-Z0-9_]{2,80})\b/.exec(ref);
-        if (envKeyHit && envKeyPrimaryNode.has(envKeyHit[1])) {
-            return envKeyPrimaryNode.get(envKeyHit[1]);
+        if (envKeyHit && envKeyToNodes.has(envKeyHit[1])) {
+            return pickNearestCandidate(originRelPath, envKeyToNodes.get(envKeyHit[1]));
+        }
+        const exactPath = ref.replace(/^\.\//, '');
+        if (knownCodeRelPaths.has(exactPath)) {
+            return `file:${exactPath}`;
         }
         const pathCandidate = ref.split(/\s+/)[0].replace(/^\.\//, '');
         if (knownCodeRelPaths.has(pathCandidate)) {
@@ -2852,10 +2996,13 @@ export function compileDiscoveredFilesToGraph(
         return null;
     };
 
-    for (const { artifact, mdMeta } of deferredMarkdownLinks) {
-        artifact.governsIds = uniqueStrings(mdMeta.rawGoverns.map(resolveDocReferenceToId).filter(Boolean));
-        artifact.touchesIds = uniqueStrings(mdMeta.rawTouches.map(resolveDocReferenceToId).filter(Boolean));
-        artifact.tunedInIds = uniqueStrings(mdMeta.rawTunedIn.map(resolveDocReferenceToId).filter(Boolean));
+    for (const { artifact, mdMeta, relPath } of deferredMarkdownLinks) {
+        if (mdMeta.supersedesRef) {
+            artifact.supersedesId = resolveDocReferenceToId(mdMeta.supersedesRef, relPath);
+        }
+        artifact.governsIds = uniqueStrings(mdMeta.rawGoverns.map((r) => resolveDocReferenceToId(r, relPath)).filter(Boolean));
+        artifact.touchesIds = uniqueStrings(mdMeta.rawTouches.map((r) => resolveDocReferenceToId(r, relPath)).filter(Boolean));
+        artifact.tunedInIds = uniqueStrings(mdMeta.rawTunedIn.map((r) => resolveDocReferenceToId(r, relPath)).filter(Boolean));
     }
 
     return compileGraph(stagedArtifacts, workspaceName, metadata, workspacePrefix);

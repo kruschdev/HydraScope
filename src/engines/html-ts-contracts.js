@@ -2,10 +2,21 @@ import { scrubSensitiveStrings } from '../utils/scrubber.js';
 
 // Keep literals out of the token stream. Jump to escapes and delimiters instead
 // of backtracking through (potentially multi-megabyte) embedded model strings.
+const REGEX_PREFIX_KEYWORDS = new Set([
+    'return', 'throw', 'case', 'default', 'typeof', 'void', 'delete',
+    'in', 'instanceof', 'new', 'yield', 'await', 'of', 'else', 'do',
+    'const', 'let', 'var'
+]);
+const canStartRegex = (prev) => !prev || /^[([{,;:?=!&|^~+\-*%<>]$/.test(prev) ||
+    prev === '=>' || prev === '&&' || prev === '||' || prev === '??' || prev === '+=' ||
+    prev === '==' || prev === '===' || prev === '!=' || prev === '!==' ||
+    prev === '<=' || prev === '>=' || prev === '<<' || prev === '>>' ||
+    REGEX_PREFIX_KEYWORDS.has(prev);
+
 function tokenize(src) {
     const t = [], pair = [], scope = [], literals = new Map(), stack = [];
     const end = { '(': ')', '[': ']', '{': '}' };
-    const atom = /\s+|[\w$]+|\.\.\.|\?\.|===?|!==?|=>|\+=|&&|\|\||\?\?|./gy;
+    const atom = /\s+|[\w$]+|\.\.\.|\?\.|===?|!==?|<=|>=|<<|>>|\+\+|--|=>|\+=|&&|\|\||\?\?|./gy;
     const stops = { '"': /["\\\r\n]/g, "'": /['\\\r\n]/g, '\x60': /[\x60\\]|\$\{/g, '/': /[/\\[\]\r\n]/g };
     let offset = 0, block = -1;
     function push(word) {
@@ -63,7 +74,7 @@ function tokenize(src) {
         } else if (word === '/' && src[offset] === '*') {
             const close = src.indexOf('*/', offset + 1);
             offset = close < 0 ? src.length : close + 2;
-        } else if (word === '/' && (!t.length || /^(?:[=(,:;!{[]|return|=>|&&|\|\|)$/.test(t.at(-1)))) {
+        } else if (word === '/' && canStartRegex(t.at(-1))) {
             literal('/');
         } else if (word === '"' || word === "'" || word === '\x60') {
             literal(word);
@@ -91,7 +102,66 @@ function scan(src, relPath, c, unguarded) {
     const at = i => t[i] === '"' ? literals.get(i) : undefined;
     const next = i => pair[i] > i ? pair[i] + 1 : i + 1;
     const declarations = new Map(), functions = new Map(), fnStarts = new Map(), windows = new Set(['window', 'self', 'globalThis']);
-    const aliases = new Map(), elements = new Map(), nodes = new Set(), sources = new Map();
+    const aliases = new Map(), elements = new Map(), nodes = new Set();
+    const scopedElements = new Map(); // varName -> Map<scopeId, string>
+    const scopedSources = new Map(); // varName -> Map<scopeId, string|null>
+    const scopedDeclared = new Map(); // varName -> Set<scopeId>
+    const conciseParamSpans = []; // { name, start, end }
+    const markDeclared = (name, scopeId) => {
+        if (!identifier(name)) return;
+        let set = scopedDeclared.get(name);
+        if (!set) {
+            set = new Set();
+            scopedDeclared.set(name, set);
+        }
+        set.add(scopeId);
+    };
+    const setScoped = (map, name, scopeId, value) => {
+        if (!identifier(name)) return;
+        let byScope = map.get(name);
+        if (!byScope) {
+            byScope = new Map();
+            map.set(name, byScope);
+        }
+        byScope.set(scopeId, value);
+    };
+    const getScoped = (map, name, atIdx) => {
+        if (!identifier(name)) return undefined;
+        for (const span of conciseParamSpans) {
+            if (span.name === name && atIdx >= span.start && atIdx < span.end) {
+                return undefined;
+            }
+        }
+        const byScope = map.get(name);
+        const decls = scopedDeclared.get(name);
+        let cur = scope[atIdx];
+        for (let guard = 0; guard < 512; guard++) {
+            if (byScope?.has(cur)) return byScope.get(cur) ?? undefined;
+            if (decls?.has(cur)) return undefined;
+            if (cur === -1 || cur === undefined) break;
+            cur = scope[cur];
+        }
+        return undefined;
+    };
+    const registerParamBindings = (openParen, targetScope, conciseEnd = -1) => {
+        if (t[openParen] !== '(' || !pair[openParen]) return;
+        const close = pair[openParen];
+        for (let k = openParen + 1; k < close; k++) {
+            const tok = t[k];
+            if (tok === ':') {
+                while (k < close && t[k] !== ',') k = next(k);
+                continue;
+            }
+            if (tok === '=') {
+                while (k < close && t[k] !== ',') k = next(k);
+                continue;
+            }
+            if (identifier(tok) && t[k + 1] !== ':' && !isDot(t[k - 1])) {
+                if (targetScope >= 0) markDeclared(tok, targetScope);
+                else if (conciseEnd > openParen) conciseParamSpans.push({ name: tok, start: close + 1, end: conciseEnd });
+            }
+        }
+    };
     const senders = new Map(), receivers = new Set();
     const read = (container, key = '') => c.reads.push({ container, key, relPath });
 
@@ -183,11 +253,51 @@ function scan(src, relPath, c, unguarded) {
         }
     }
 
+    // Split top-level comma-separated CSS selectors (ignoring commas inside [...] and (...)).
+    function splitSelectorList(sel) {
+        const parts = [];
+        let start = 0;
+        let bracket = 0;
+        let paren = 0;
+        let quote = '';
+        for (let idx = 0; idx < sel.length; idx++) {
+            const ch = sel[idx];
+            if (quote) {
+                if (ch === '\\') idx++;
+                else if (ch === quote) quote = '';
+                continue;
+            }
+            if (ch === '"' || ch === "'") { quote = ch; continue; }
+            if (ch === '[') bracket++;
+            else if (ch === ']' && bracket > 0) bracket--;
+            else if (ch === '(') paren++;
+            else if (ch === ')' && paren > 0) paren--;
+            else if (ch === ',' && bracket === 0 && paren === 0) {
+                const part = sel.slice(start, idx).trim();
+                if (part) parts.push(part);
+                start = idx + 1;
+            }
+        }
+        const tail = sel.slice(start).trim();
+        if (tail) parts.push(tail);
+        return parts;
+    }
+
     // Index declarations before visiting uses so named listeners and function
     // declarations are visible even if declared after their registration.
     for (let i = 0; i < t.length; i++) {
         const name = t[i];
         if (name === 'const' || name === 'var' || name === 'let') {
+            const declScope = scope[i];
+            if (identifier(t[i + 1])) {
+                markDeclared(t[i + 1], declScope);
+            } else if (t[i + 1] === '{' || t[i + 1] === '[') {
+                for (let dk = i + 2; dk < (pair[i + 1] ?? i + 2); dk++) {
+                    if (identifier(t[dk]) && t[dk + 1] !== ':' && !isDot(t[dk - 1])) {
+                        markDeclared(t[dk], declScope);
+                    }
+                }
+            }
             let eq = next(i + 1);
             if (t[eq] === ':') {
                 for (let n = 0; n < 80 && t[eq] && !['=', ';'].includes(t[eq]); n++) eq = next(eq);
@@ -201,9 +311,34 @@ function scan(src, relPath, c, unguarded) {
                 }
             }
         }
-        if (name === 'function' && identifier(t[i + 1])) {
-            const fn = body(i);
-            if (fn >= 0) { functions.set(t[i + 1], fn); fnStarts.set(t[i + 1], i); }
+        if (name === 'function') {
+            if (identifier(t[i + 1])) {
+                markDeclared(t[i + 1], scope[i]);
+                const fn = body(i);
+                if (fn >= 0) { functions.set(t[i + 1], fn); fnStarts.set(t[i + 1], i); }
+                const pOpen = t[i + 2] === '(' ? i + 2 : (t[i + 2] === '<' ? next(i + 2) : -1);
+                if (pOpen >= 0 && t[pOpen] === '(' && fn >= 0 && t[fn] === '{') {
+                    registerParamBindings(pOpen, fn);
+                }
+            } else if (t[i + 1] === '(') {
+                const fn = body(i);
+                if (fn >= 0 && t[fn] === '{') registerParamBindings(i + 1, fn);
+            }
+        }
+        if (name === '=>' && i > 0) {
+            const isBlockArrow = t[i + 1] === '{' && Boolean(pair[i + 1]);
+            const targetScope = isBlockArrow ? i + 1 : -1;
+            let arrowEnd = -1;
+            if (!isBlockArrow) {
+                arrowEnd = i + 1;
+                while (arrowEnd < t.length && ![';', ',', ')', ']', '}'].includes(t[arrowEnd])) arrowEnd = next(arrowEnd);
+            }
+            if (t[i - 1] === ')' && pair[i - 1] !== undefined) {
+                registerParamBindings(pair[i - 1], targetScope, arrowEnd);
+            } else if (identifier(t[i - 1])) {
+                if (targetScope >= 0) markDeclared(t[i - 1], targetScope);
+                else if (arrowEnd > i) conciseParamSpans.push({ name: t[i - 1], start: i + 1, end: arrowEnd });
+            }
         }
         if (t[i + 1] === ':' && t[i + 2] === 'Window') windows.add(name);
         if ((name === 'innerHTML' || name === 'outerHTML' || name === 'setAttribute') && isDot(t[i - 1])) {
@@ -221,21 +356,26 @@ function scan(src, relPath, c, unguarded) {
             c.creates.push('tag-' + value);
             continue;
         }
+        const isQueryAll = name === 'querySelectorAll';
+        const selectorBranches = byId ? [value] : splitSelectorList(value);
+        const isMultiBranch = selectorBranches.length > 1;
         const names = byId ? ['#' + value] :
             [...(value.replace(/\[[^\]]*\]/g, '').match(/[#.][\w-]+/g) || []), ...dataSelectors(value)];
         const after = pair[open] + 1;
-        const required = t[after] === '!' || t[after] === '.' ||
-            (t[after] === 'as' && /^HTML\w+/.test(t[after + 1]) && t[after + 2] !== '|');
+        const required = !isQueryAll && !isMultiBranch && (
+            t[after] === '!' || t[after] === '.' ||
+            (t[after] === 'as' && /^HTML\w+/.test(t[after + 1]) && t[after + 2] !== '|')
+        );
         for (const key of names) c.bindings.push({ name: key, required, relPath });
         if (names[0]?.startsWith('#')) {
             elements.set(pair[open], names[0].slice(1));
-            if (variable) elements.set(variable, names[0].slice(1));
+            if (variable) setScoped(scopedElements, variable, scope[i], names[0].slice(1));
         }
     }
     function frameAt(i) {
         if (t[i] === '!') i--;
         if (t[i] === ')' && !elements.has(i)) i -= t[i - 2] === 'as' ? 3 : 1;
-        return elements.get(i) ?? elements.get(t[i]) ?? (identifier(t[i]) ? t[i] : undefined);
+        return elements.get(i) ?? getScoped(scopedElements, t[i], i) ?? (identifier(t[i]) ? t[i] : undefined);
     }
     function wrapper(fn) {
         let guard;
@@ -246,7 +386,7 @@ function scan(src, relPath, c, unguarded) {
             }
             if (t[j] === 'postMessage' && t[j - 2] === 'contentWindow') {
                 const name = t[j - 4];
-                return { iframeId: elements.get(name), guarded: guard === name || hasGuard(j, name) };
+                return { iframeId: getScoped(scopedElements, name, j - 4), guarded: guard === name || hasGuard(j, name) };
             }
         }
     }
@@ -455,7 +595,7 @@ function scan(src, relPath, c, unguarded) {
                 if (t[field] !== '...') read(container, at(field) ?? t[field]);
             }
         } else if (identifier(t[variable])) {
-            sources.set(t[variable], container);
+            setScoped(scopedSources, t[variable], scope[variable], container);
         }
     }
 
@@ -470,15 +610,16 @@ function scan(src, relPath, c, unguarded) {
             for (let j = i + 4; j < Math.min(close, i + 40); j++) {
                 if (t[j] !== 'textContent' || !isDot(t[j - 1])) continue;
                 const index = t[j - 2] === '!' ? j - 3 : j - 2;
-                const container = elements.get(index) ?? elements.get(t[index]);
+                const container = elements.get(index) ?? getScoped(scopedElements, t[index], index);
                 if (!container) break;
                 if (!hasGuard(i, t[index])) read(container);
                 payload(i, close + 1, container);
                 break;
             }
         }
-        if (sources.has(name) && !isDot(t[i - 1]) && t[i + 1] !== '=') {
-            payload(i, i + 1, sources.get(name));
+        const scopedContainer = !isDot(t[i - 1]) && t[i + 1] !== '=' ? getScoped(scopedSources, name, i) : undefined;
+        if (scopedContainer && !(t[i + 1] === ':' && t[i - 1] !== '?')) {
+            payload(i, i + 1, scopedContainer);
         }
         if (name === '__citrusViewer' && globalAt(i)) {
             if (t[i + 1] === '=') expose(i + 2);
@@ -533,18 +674,24 @@ function scan(src, relPath, c, unguarded) {
                 if (stop > start && identifier(t[stop]) && !isDot(t[stop - 1]) && !['+', '?', ':'].includes(t[stop - 1])) break;
                 stop = next(stop);
             }
-            for (let j = start; j < stop; j++) {
-                if (t[j] !== 'chunk"') { markup(literals.get(j)); continue; }
-                // Keep the static parts of a template tag together. Holes never supply a literal ID.
-                const pieces = [];
-                let k = j;
-                while (k < stop && t[k] === 'chunk"' && pair[k + 1] > k) {
+            const ranges = [[start, stop]];
+            while (ranges.length) {
+                const [rStart, rEnd] = ranges.pop();
+                for (let j = rStart; j < rEnd; j++) {
+                    if (t[j] !== 'chunk"') { markup(literals.get(j)); continue; }
+                    // Keep the static parts of a template tag together. Holes never supply a literal ID.
+                    // Also scan `${...}` interpolation ranges so nested templates inside map callbacks emit CREATES_DOM.
+                    const pieces = [];
+                    let k = j;
+                    while (k < rEnd && t[k] === 'chunk"' && pair[k + 1] > k) {
+                        pieces.push(literals.get(k));
+                        ranges.push([k + 2, pair[k + 1]]);
+                        k = pair[k + 1] + 1;
+                    }
                     pieces.push(literals.get(k));
-                    k = pair[k + 1] + 1;
+                    markup(pieces.join('~'));
+                    if (k > j) j = k;
                 }
-                pieces.push(literals.get(k));
-                markup(pieces.join('~'));
-                if (k > j) j = k;
             }
         }
         if (name === 'insertAdjacentHTML' && t[i + 3] === ',') markup(literals.get(resolve(i + 4)));

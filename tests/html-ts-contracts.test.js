@@ -258,3 +258,59 @@ test('P1-3: create preserves empty data-* values and >256-char values up to 4096
     assert.ok(c.creates.includes('data-huge'));
     assert.ok(!c.creates.includes('data-huge=' + hugeVal));
 });
+
+test('R01 html-ts-contracts regressions: scoped iframe/payload aliases, template ${} DOM, regex prefix, querySelectorAll & comma selectors', () => {
+    // 1. Function-local iframe aliases do not overwrite each other.
+    const cFrames = scan(`
+        function a() {
+            const f = document.getElementById('one');
+            f.contentWindow.postMessage({ cmd: 'goOne' }, '*');
+        }
+        function b() {
+            const f = document.getElementById('two');
+            f.contentWindow.postMessage({ cmd: 'goTwo' }, '*');
+        }
+    `);
+    assert.deepEqual(cFrames.targetedSends, [
+        { cmd: 'goOne', iframeId: 'one' },
+        { cmd: 'goTwo', iframeId: 'two' },
+    ]);
+
+    // 2. Payload aliases stay lexically scoped and honor parameter shadowing.
+    const cPayload = scan(`
+        function a() {
+            const data = window.__EXAMPLE_DATA__;
+            return data.realKey;
+        }
+        function b(data) {
+            return data.elsewhere;
+        }
+    `);
+    const readKeys = cPayload.reads.map((r) => r.container + '.' + r.key);
+    assert.ok(readKeys.includes('__EXAMPLE_DATA__.realKey'));
+    assert.ok(!readKeys.includes('__EXAMPLE_DATA__.elsewhere'));
+
+    // 3. innerHTML scans nested template literals inside ${...} interpolations.
+    const cTpl = scan('el.innerHTML = `<ul>${items.map(x => `<li id="row-item">${x}</li>`).join("")}</ul>`;');
+    assert.ok(cTpl.creates.includes('#row-item'));
+
+    // 4. Expanded regex prefix heuristic keeps quote-bearing regexes from swallowing DOM bindings.
+    const cRegex = scan(`
+        const rx = cond ? /"/ : /'/;
+        const r2 = typeof /"/;
+        const r3 = a + /'/;
+        document.getElementById('after-regex')!.focus();
+    `);
+    assert.deepEqual(cRegex.bindings.map((b) => b.name), ['#after-regex']);
+
+    // 5. querySelectorAll and comma-separated selectors are not hard required.
+    const cSel = scan(`
+        document.querySelectorAll('#list-item').forEach(() => {});
+        document.querySelector('#ok, #missing')!.focus();
+        document.querySelector('#solo')!.focus();
+    `);
+    assert.equal(cSel.bindings.find((b) => b.name === '#list-item')?.required, false);
+    assert.equal(cSel.bindings.find((b) => b.name === '#ok')?.required, false);
+    assert.equal(cSel.bindings.find((b) => b.name === '#missing')?.required, false);
+    assert.equal(cSel.bindings.find((b) => b.name === '#solo')?.required, true);
+});

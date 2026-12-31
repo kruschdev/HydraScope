@@ -1049,3 +1049,65 @@ test('Carbon TS Delta10 regressions: closed-frame DoS, template regex, class gen
         { symbols: ['UserService', 'PlainService'], imports: [], env: [] }
     );
 });
+
+test('R01 TS regressions: conditional exports, dot-dir ., #imports bare pkg, > regex, static template imports, env writes, nested JSX linear', () => {
+    // 1. Conditional package exports honor require() vs import.
+    const cond = compile({
+        'packages/lib/package.json': JSON.stringify({
+            name: '@acme/lib',
+            exports: { '.': { import: './src/esm.ts', require: './src/cjs.ts' } },
+        }),
+        'packages/lib/src/esm.ts': 'export const esm = 1;',
+        'packages/lib/src/cjs.ts': 'export const cjs = 1;',
+        'app/a.ts': "import '@acme/lib';",
+        'app/b.cjs': "require('@acme/lib');",
+    });
+    assert.deepEqual(dependencies(cond, 'app/a.ts'), ['packages/lib/src/esm.ts']);
+    assert.deepEqual(dependencies(cond, 'app/b.cjs'), ['packages/lib/src/cjs.ts']);
+
+    // 2. Dot-directory import '.' resolves to src/index.ts, not sibling src.ts.
+    const dotDir = compile({
+        'src.ts': 'export const wrong = true;',
+        'src/index.ts': 'export const right = true;',
+        'src/app.ts': "import '.';",
+    });
+    assert.deepEqual(dependencies(dotDir, 'src/app.ts'), ['src/index.ts']);
+
+    // 3. Package #imports targets another indexed workspace package.
+    const hashPkg = compile({
+        'packages/log/package.json': JSON.stringify({ name: '@acme/log', exports: { '.': './src/index.ts' } }),
+        'packages/log/src/index.ts': 'export const log = () => {};',
+        'packages/app/package.json': JSON.stringify({ name: '@acme/app', imports: { '#log': '@acme/log' } }),
+        'packages/app/src/main.ts': "import '#log';",
+    });
+    assert.deepEqual(dependencies(hashPkg, 'packages/app/src/main.ts'), ['packages/log/src/index.ts']);
+
+    // 4. Relational '>' before regex literal must not start a comment or desync.
+    assert.deepEqual(
+        scanTypeScript("const i = limit > /[/*]/.exec(s).index; import './real.js'; export const READY=true;"),
+        { symbols: ['READY'], imports: ['./real.js'], env: [] }
+    );
+
+    // 5. Static interpolation-free template literals in import()/require() recorded; interpolated rejected.
+    assert.deepEqual(
+        scanTypeScript("import(`./lazy.js`); require(`./util`); import(`./dyn-${x}.js`);"),
+        { symbols: [], imports: ['./lazy.js', './util'], env: [] }
+    );
+
+    // 6. Direct env writes and delete targets excluded; compound ops and reads kept.
+    assert.deepEqual(
+        scanTypeScript(
+            "process.env.MODE = 'live'; process.env['BRACKET_W'] = 'x'; delete process.env.TEST; delete process.env['DEL_B']; " +
+            "process.env.COMP += 'y'; process.env.COAL ??= 'z'; const eq = process.env.EQ === '1'; const r = process.env.READ;"
+        ).env,
+        ['COMP', 'COAL', 'EQ', 'READ']
+    );
+
+    // 7. Deeply nested JSX stays linear at depth 1000/2000/4000.
+    for (const depth of [1000, 2000, 4000]) {
+        const src = '<X a={'.repeat(depth) + '1' + '}/>'.repeat(depth);
+        const t0 = performance.now();
+        scanTypeScript(src, null, { jsxEnabled: true });
+        assert.ok(performance.now() - t0 < 1000, `Nested JSX depth ${depth} too slow`);
+    }
+});
