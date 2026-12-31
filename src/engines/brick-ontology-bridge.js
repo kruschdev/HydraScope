@@ -981,6 +981,22 @@ export function compileExchangeSnapshotToHydraGraph(
                 parsedBrick?.brickId ||
                 (kind === 'moe_profile' ? normalizeMoeSlug(rawId) : normalizeEntitySlug(rawId, kind));
 
+            const explicitNodeOrgRaw =
+                rawNode.orgId ??
+                rawNode.org ??
+                rawNode.ontology?.orgId ??
+                rawNode.lineage?.orgId ??
+                rawNode.publisher?.orgId;
+            const explicitNodeOrgSlug =
+                typeof explicitNodeOrgRaw === 'string' && explicitNodeOrgRaw.trim()
+                    ? normalizeEntitySlug(explicitNodeOrgRaw, 'org').toLowerCase()
+                    : '';
+            const fallbackNodeOrgFromSuffix =
+                parsedBrick?.orgSuffix && parsedBrick.orgSuffix !== 'unowned'
+                    ? parsedBrick.orgSuffix
+                    : '';
+            const resolvedNodeOrgSlug = explicitNodeOrgSlug || fallbackNodeOrgFromSuffix;
+
             const created = upsertNode({
                 id: rawId,
                 kind,
@@ -1002,12 +1018,7 @@ export function compileExchangeSnapshotToHydraGraph(
                           ? !parsedPort.namespaced
                           : undefined,
                 portNamespace: rawNode.portNamespace || parsedPort?.namespace || undefined,
-                orgId:
-                    rawNode.orgId ??
-                    rawNode.org ??
-                    rawNode.ontology?.orgId ??
-                    rawNode.lineage?.orgId ??
-                    rawNode.publisher?.orgId,
+                orgId: resolvedNodeOrgSlug || undefined,
                 validFrom: rawNode.validFrom ?? rawNode.ontology?.validFrom ?? rawNode.createdAt,
                 retiredAt: rawNode.retiredAt ?? rawNode.ontology?.retiredAt,
                 isCurrent: rawNode.isCurrent,
@@ -1029,13 +1040,20 @@ export function compileExchangeSnapshotToHydraGraph(
                     }
                     const baseWithPrefix = `brick:${parsedBrick.brickId}@${parsedBrick.hash}`;
                     const baseShort = `${parsedBrick.brickId}@${parsedBrick.hash}`;
-                    const baseShort12 = `${parsedBrick.brickId}@${parsedBrick.hash.slice(0, 12)}`;
                     registerBrickAlias(baseWithPrefix, created.id);
                     registerBrickAlias(baseShort, created.id);
-                    registerBrickAlias(baseShort12, created.id);
                     registerOrgBrickAlias(orgKeyForAlias, baseWithPrefix, created.id);
                     registerOrgBrickAlias(orgKeyForAlias, baseShort, created.id);
-                    registerOrgBrickAlias(orgKeyForAlias, baseShort12, created.id);
+                    if (parsedBrick.hash.length > 12) {
+                        const baseShort12 = `${parsedBrick.brickId}@${parsedBrick.hash.slice(0, 12)}`;
+                        registerBrickAlias(baseShort12, created.id);
+                        registerOrgBrickAlias(orgKeyForAlias, baseShort12, created.id);
+                    }
+                    if (parsedBrick.hash.length > 8) {
+                        const baseShort8 = `${parsedBrick.brickId}@${parsedBrick.hash.slice(0, 8)}`;
+                        registerBrickAlias(baseShort8, created.id);
+                        registerOrgBrickAlias(orgKeyForAlias, baseShort8, created.id);
+                    }
                 }
                 const supRaw = rawNode.supersedes ?? rawNode.ontology?.supersedes;
                 const supList = Array.isArray(supRaw) ? supRaw : supRaw ? [supRaw] : [];
@@ -1145,6 +1163,31 @@ export function compileExchangeSnapshotToHydraGraph(
     // Pre-scan base `brickId@hash` keys across orgs so colliding cross-org definitions get order-independent org-scoped IDs.
     /** @type {Map<string, Set<string>>} */
     const orgsByBaseBrickKey = new Map();
+    const resolveRawBrickOrg = (rawBrick, ont, isSealedBrick, parsedFromId) => {
+        const brickOrgRaw = isSealedBrick
+            ? (rawBrick.lineage?.orgId ??
+              rawBrick.blueprint?.orgId ??
+              ont.orgId ??
+              rawBrick.orgId ??
+              rawBrick.org ??
+              rawBrick.publisher?.orgId ??
+              null)
+            : (rawBrick.orgId ??
+              rawBrick.org ??
+              ont.orgId ??
+              rawBrick.lineage?.orgId ??
+              rawBrick.publisher?.orgId ??
+              rawBrick.blueprint?.orgId ??
+              null);
+        const explicitOrg =
+            typeof brickOrgRaw === 'string' && brickOrgRaw.trim()
+                ? normalizeEntitySlug(brickOrgRaw, 'org').toLowerCase()
+                : '';
+        if (explicitOrg) return explicitOrg;
+        return parsedFromId?.orgSuffix && parsedFromId.orgSuffix !== 'unowned'
+            ? parsedFromId.orgSuffix
+            : '';
+    };
     const resolveRawBrickIdentity = (rawEntry) => {
         if (!isPlainObject(rawEntry)) return null;
         const rawBrick = isPlainObject(rawEntry.bundle)
@@ -1165,7 +1208,7 @@ export function compileExchangeSnapshotToHydraGraph(
         const parsedFromId =
             typeof rawBrick.id === 'string'
                 ? parseBrickLogicalId(scrubSensitiveText(rawBrick.id))
-                : { brickId: '', hash: '' };
+                : { brickId: '', hash: '', orgSuffix: '' };
         const rawBrickIdent = scrubSensitiveText(
             String(
                 rawBrick.brickId ||
@@ -1181,25 +1224,7 @@ export function compileExchangeSnapshotToHydraGraph(
         if (!brickId || FORBIDDEN_OBJECT_KEYS.has(brickId)) return null;
         const isSealedBrick =
             rawBrick.format === 'krusch-sealed-brick/v1' || isPlainObject(rawBrick.blueprint);
-        const brickOrgRaw = isSealedBrick
-            ? (rawBrick.lineage?.orgId ??
-              rawBrick.blueprint?.orgId ??
-              ont.orgId ??
-              rawBrick.orgId ??
-              rawBrick.org ??
-              rawBrick.publisher?.orgId ??
-              null)
-            : (rawBrick.orgId ??
-              rawBrick.org ??
-              ont.orgId ??
-              rawBrick.lineage?.orgId ??
-              rawBrick.publisher?.orgId ??
-              rawBrick.blueprint?.orgId ??
-              null);
-        const cleanOrg =
-            typeof brickOrgRaw === 'string' && brickOrgRaw.trim()
-                ? normalizeEntitySlug(brickOrgRaw, 'org').toLowerCase()
-                : '';
+        const cleanOrg = resolveRawBrickOrg(rawBrick, ont, isSealedBrick, parsedFromId);
         const explicitHash = sanitizeBrickHashToken(
             rawBrick.lineage?.sourceHash ||
                 rawBrick.sourceHash ||
@@ -1292,7 +1317,7 @@ export function compileExchangeSnapshotToHydraGraph(
         const parsedFromId =
             typeof rawBrick.id === 'string'
                 ? parseBrickLogicalId(scrubSensitiveText(rawBrick.id))
-                : { brickId: '', hash: '' };
+                : { brickId: '', hash: '', orgSuffix: '' };
         const rawBrickIdent = scrubSensitiveText(
             String(
                 rawBrick.brickId ||
@@ -1309,21 +1334,7 @@ export function compileExchangeSnapshotToHydraGraph(
 
         const isSealedBrick =
             rawBrick.format === 'krusch-sealed-brick/v1' || isPlainObject(rawBrick.blueprint);
-        const brickOrgRaw = isSealedBrick
-            ? (rawBrick.lineage?.orgId ??
-              rawBrick.blueprint?.orgId ??
-              ont.orgId ??
-              rawBrick.orgId ??
-              rawBrick.org ??
-              rawBrick.publisher?.orgId ??
-              null)
-            : (rawBrick.orgId ??
-              rawBrick.org ??
-              ont.orgId ??
-              rawBrick.lineage?.orgId ??
-              rawBrick.publisher?.orgId ??
-              rawBrick.blueprint?.orgId ??
-              null);
+        const cleanBrickOrg = resolveRawBrickOrg(rawBrick, ont, isSealedBrick, parsedFromId);
 
         const explicitHash = sanitizeBrickHashToken(
             rawBrick.lineage?.sourceHash ||
@@ -1345,10 +1356,6 @@ export function compileExchangeSnapshotToHydraGraph(
             });
 
         const baseBrickNodeId = `brick:${brickId}@${resolvedHash}`;
-        const cleanBrickOrg =
-            typeof brickOrgRaw === 'string' && brickOrgRaw.trim()
-                ? normalizeEntitySlug(brickOrgRaw, 'org').toLowerCase()
-                : '';
         const orgCollisionSet = orgsByBaseBrickKey.get(baseBrickNodeId);
         const hasCrossOrgCollision = Boolean(orgCollisionSet && orgCollisionSet.size > 1);
         const canonicalBrickNodeId = hasCrossOrgCollision
@@ -1408,7 +1415,7 @@ export function compileExchangeSnapshotToHydraGraph(
             symbols: uniqueSafeStrings([brickId, ...capabilities]),
             synonyms: uniqueSafeStrings(rawBrick.synonyms || []),
             brickId,
-            orgId: brickOrgRaw,
+            orgId: cleanBrickOrg || null,
             validFrom,
             retiredAt,
             isCurrent: rawBrick.isCurrent,
@@ -1642,11 +1649,14 @@ export function compileExchangeSnapshotToHydraGraph(
         }
 
         olderNode.supersededBy = newerNode.id;
-        if (!olderNode.retiredAt && newerNode.validFrom) {
-            olderNode.retiredAt =
+        if (newerNode.validFrom) {
+            const clampedReplacementDate =
                 olderNode.validFrom && newerNode.validFrom < olderNode.validFrom
                     ? olderNode.validFrom
                     : newerNode.validFrom;
+            if (!olderNode.retiredAt || clampedReplacementDate < olderNode.retiredAt) {
+                olderNode.retiredAt = clampedReplacementDate;
+            }
         }
         if (!olderNode.retiredAt || olderNode.retiredAt <= todayUtc) {
             olderNode.isCurrent = false;
@@ -2225,15 +2235,15 @@ export async function syncAndQueryBrickOntology({
         if (isOntologyNodeActiveAt(node, cleanAsOf, nodeById)) {
             activeBrickNodes.push(node);
         } else {
-            const isRetiredAtHorizon = cleanAsOf
-                ? Boolean(node.retiredAt && cleanAsOf >= node.retiredAt) ||
-                  (node.isCurrent === false &&
-                      !node.retiredAt &&
-                      (!node.validFrom || node.validFrom <= cleanAsOf)) ||
-                  (node.isCurrent === false &&
-                      Boolean(node.retiredAt && node.retiredAt > todayUtc) &&
-                      cleanAsOf >= todayUtc)
-                : node.isCurrent === false || Boolean(node.retiredAt && node.retiredAt <= todayUtc);
+            const horizon = cleanAsOf || todayUtc;
+            const isRetiredAtHorizon =
+                Boolean(node.retiredAt && horizon >= node.retiredAt) ||
+                (node.isCurrent === false &&
+                    !node.retiredAt &&
+                    (!node.validFrom || node.validFrom <= horizon)) ||
+                (node.isCurrent === false &&
+                    Boolean(node.retiredAt && node.retiredAt > todayUtc) &&
+                    horizon >= todayUtc);
             if (isRetiredAtHorizon) {
                 let directSupersededBy = node.supersededBy || null;
                 if (!directSupersededBy) {

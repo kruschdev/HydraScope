@@ -2249,3 +2249,336 @@ test('R04 regression: future retiredAt/validFrom parity, unowned colliding super
     assert.equal(hash8AlphaOld.supersededBy, 'brick:short@abcd1234~alpha');
     assert.equal(hash8BetaNew.isCurrent, true);
 });
+
+test('R05 regression: suffix-only org isolation (Mode 1 & 2), earlier replacement retirement clamp, retiredLineage parity, and Mode 1 8-char prefix', async () => {
+    const todayUtc = new Date().toISOString().slice(0, 10);
+
+    // #1a: Mode 1 suffix-only IDs MUST NOT allow cross-org supersession when orgId is omitted
+    const suffixCrossOrg = compileExchangeSnapshotToHydraGraph({
+        nodes: [
+            {
+                id: 'brick:fee@v1~alpha',
+                kind: 'brick',
+                validFrom: '2026-01-01',
+                isCurrent: true,
+                supersededBy: 'brick:fee@v2',
+            },
+            {
+                id: 'brick:fee@v2~beta',
+                kind: 'brick',
+                validFrom: '2026-06-01',
+                isCurrent: true,
+            },
+            {
+                id: 'brick:short@aaaa1111~alpha',
+                kind: 'brick',
+                validFrom: '2026-01-01',
+                isCurrent: true,
+                supersededBy: 'brick:short@abcd1234',
+            },
+            {
+                id: 'brick:short@abcd1234~beta',
+                kind: 'brick',
+                validFrom: '2026-06-01',
+                isCurrent: true,
+            },
+        ],
+        edges: [],
+    });
+    assert.equal(suffixCrossOrg.ok, true);
+    const crossAlphaV1 = suffixCrossOrg.data.nodes.find((n) => n.id === 'brick:fee@v1~alpha');
+    const crossBetaV2 = suffixCrossOrg.data.nodes.find((n) => n.id === 'brick:fee@v2~beta');
+    assert.equal(crossAlphaV1.orgId, 'alpha');
+    assert.equal(crossBetaV2.orgId, 'beta');
+    assert.equal(crossAlphaV1.isCurrent, true);
+    assert.equal(crossAlphaV1.supersededBy, null);
+    assert.equal(crossBetaV2.isCurrent, true);
+    assert.equal(
+        suffixCrossOrg.data.edges.some((e) => e.type === 'SUPERSEDES' && e.to === 'brick:fee@v1~alpha'),
+        false
+    );
+    const crossShortAlpha = suffixCrossOrg.data.nodes.find((n) => n.id === 'brick:short@aaaa1111~alpha');
+    assert.equal(crossShortAlpha.orgId, 'alpha');
+    assert.equal(crossShortAlpha.isCurrent, true);
+    assert.equal(crossShortAlpha.supersededBy, null);
+
+    // #1b: Mode 1 suffix-only same-org supersession succeeds without explicit orgId (and ~unowned stays unowned)
+    const suffixSameOrg = compileExchangeSnapshotToHydraGraph({
+        nodes: [
+            {
+                id: 'brick:fee@v1~alpha',
+                kind: 'brick',
+                validFrom: '2026-01-01',
+                isCurrent: true,
+                supersededBy: 'brick:fee@v2',
+            },
+            {
+                id: 'brick:fee@v2~alpha',
+                kind: 'brick',
+                validFrom: '2026-06-01',
+                isCurrent: true,
+            },
+            {
+                id: 'brick:fee@v2~beta',
+                kind: 'brick',
+                validFrom: '2026-06-01',
+                isCurrent: true,
+            },
+            {
+                id: 'brick:short@aaaa1111~alpha',
+                kind: 'brick',
+                validFrom: '2026-01-01',
+                isCurrent: true,
+                supersededBy: 'brick:short@abcd1234',
+            },
+            {
+                id: 'brick:short@abcd1234~alpha',
+                kind: 'brick',
+                validFrom: '2026-06-01',
+                isCurrent: true,
+            },
+            {
+                id: 'brick:short@abcd1234~beta',
+                kind: 'brick',
+                validFrom: '2026-06-01',
+                isCurrent: true,
+            },
+            {
+                id: 'brick:rt@v1',
+                kind: 'brick',
+                validFrom: '2026-01-01',
+                isCurrent: true,
+                supersededBy: 'brick:rt@v2~unowned',
+            },
+            {
+                id: 'brick:rt@v2~unowned',
+                kind: 'brick',
+                validFrom: '2026-06-01',
+                isCurrent: true,
+            },
+            {
+                id: 'brick:rt@v2~beta',
+                kind: 'brick',
+                validFrom: '2026-06-01',
+                isCurrent: true,
+            },
+        ],
+        edges: [],
+    });
+    assert.equal(suffixSameOrg.ok, true);
+    assert.equal(suffixSameOrg.data.nodes.find((n) => n.id === 'brick:fee@v1~alpha').isCurrent, false);
+    assert.equal(suffixSameOrg.data.nodes.find((n) => n.id === 'brick:fee@v1~alpha').supersededBy, 'brick:fee@v2~alpha');
+    assert.equal(suffixSameOrg.data.nodes.find((n) => n.id === 'brick:fee@v2~beta').isCurrent, true);
+    assert.equal(suffixSameOrg.data.nodes.find((n) => n.id === 'brick:short@aaaa1111~alpha').supersededBy, 'brick:short@abcd1234~alpha');
+    assert.equal(suffixSameOrg.data.nodes.find((n) => n.id === 'brick:short@abcd1234~beta').isCurrent, true);
+    assert.equal(suffixSameOrg.data.nodes.find((n) => n.id === 'brick:rt@v1').supersededBy, 'brick:rt@v2~unowned');
+    assert.equal(suffixSameOrg.data.nodes.find((n) => n.id === 'brick:rt@v2~unowned').orgId, undefined);
+    assert.equal(suffixSameOrg.data.nodes.find((n) => n.id === 'brick:rt@v2~beta').isCurrent, true);
+
+    // #2: Mode 2 raw bricks with suffix-only IDs preserve distinct vertices, titles, orgIds, and stack edges
+    const rawSuffixCollision = compileExchangeSnapshotToHydraGraph({
+        bricks: [
+            {
+                id: 'brick:fee@v2~alpha',
+                title: 'Alpha Fee Kit',
+                ontology: { stacks: ['node-esm'], validFrom: '2026-06-01' },
+            },
+            {
+                id: 'brick:fee@v2~beta',
+                title: 'Beta Fee Kit',
+                ontology: { stacks: ['python-fastapi'], validFrom: '2026-06-01' },
+            },
+            {
+                id: 'brick:fee@v2~alpha',
+                orgId: 'gamma',
+                title: 'Gamma Override Fee Kit',
+                ontology: { stacks: ['cloudflare-edge'], validFrom: '2026-06-01' },
+            },
+        ],
+    });
+    assert.equal(rawSuffixCollision.ok, true);
+    const rawAlpha = rawSuffixCollision.data.nodes.find((n) => n.id === 'brick:fee@v2~alpha');
+    const rawBeta = rawSuffixCollision.data.nodes.find((n) => n.id === 'brick:fee@v2~beta');
+    const rawGamma = rawSuffixCollision.data.nodes.find((n) => n.id === 'brick:fee@v2~gamma');
+    assert.ok(rawAlpha && rawBeta && rawGamma);
+    assert.equal(rawAlpha.title, 'Alpha Fee Kit');
+    assert.equal(rawAlpha.orgId, 'alpha');
+    assert.equal(rawBeta.title, 'Beta Fee Kit');
+    assert.equal(rawBeta.orgId, 'beta');
+    assert.equal(rawGamma.title, 'Gamma Override Fee Kit');
+    assert.equal(rawGamma.orgId, 'gamma');
+    assert.deepEqual(
+        rawSuffixCollision.data.edges
+            .filter((e) => e.from === 'brick:fee@v2~alpha' && e.type === 'TARGETS_STACK')
+            .map((e) => e.to),
+        ['stack:node-esm']
+    );
+    assert.deepEqual(
+        rawSuffixCollision.data.edges
+            .filter((e) => e.from === 'brick:fee@v2~beta' && e.type === 'TARGETS_STACK')
+            .map((e) => e.to),
+        ['stack:python-fastapi']
+    );
+    assert.deepEqual(
+        rawSuffixCollision.data.edges
+            .filter((e) => e.from === 'brick:fee@v2~gamma' && e.type === 'TARGETS_STACK')
+            .map((e) => e.to),
+        ['stack:cloudflare-edge']
+    );
+
+    // #3: Effective replacement retires predecessor with a later scheduled retiredAt (and preserves emergency revocation & window validity)
+    const earlierSupersedeSnap = {
+        nodes: [
+            {
+                id: 'brick:fee@v1',
+                kind: 'brick',
+                validFrom: '2026-01-01',
+                retiredAt: '2099-09-01',
+                isCurrent: true,
+            },
+            {
+                id: 'brick:fee@v2',
+                kind: 'brick',
+                validFrom: '2026-06-01',
+                isCurrent: true,
+                ontology: { supersedes: ['brick:fee@v1'] },
+            },
+            {
+                id: 'brick:emerg-later@v1',
+                kind: 'brick',
+                validFrom: '2026-01-01',
+                retiredAt: '2099-09-01',
+                isCurrent: false,
+            },
+            {
+                id: 'brick:emerg-later@v2',
+                kind: 'brick',
+                validFrom: '2099-12-01',
+                isCurrent: true,
+                ontology: { supersedes: ['brick:emerg-later@v1'] },
+            },
+            {
+                id: 'brick:emerg-earlier@v1',
+                kind: 'brick',
+                validFrom: '2026-01-01',
+                retiredAt: '2099-09-01',
+                isCurrent: false,
+            },
+            {
+                id: 'brick:emerg-earlier@v2',
+                kind: 'brick',
+                validFrom: '2099-03-01',
+                isCurrent: true,
+                ontology: { supersedes: ['brick:emerg-earlier@v1'] },
+            },
+            {
+                id: 'brick:clamp@v1',
+                kind: 'brick',
+                validFrom: '2026-06-01',
+                retiredAt: '2099-09-01',
+                isCurrent: true,
+            },
+            {
+                id: 'brick:clamp@v2',
+                kind: 'brick',
+                validFrom: '2026-03-01',
+                isCurrent: true,
+                ontology: { supersedes: ['brick:clamp@v1'] },
+            },
+        ],
+        edges: [],
+    };
+    const earlierCompiled = compileExchangeSnapshotToHydraGraph(earlierSupersedeSnap);
+    assert.equal(earlierCompiled.ok, true);
+    const feeV1 = earlierCompiled.data.nodes.find((n) => n.id === 'brick:fee@v1');
+    const emergLaterV1 = earlierCompiled.data.nodes.find((n) => n.id === 'brick:emerg-later@v1');
+    const emergEarlierV1 = earlierCompiled.data.nodes.find((n) => n.id === 'brick:emerg-earlier@v1');
+    const clampV1 = earlierCompiled.data.nodes.find((n) => n.id === 'brick:clamp@v1');
+    assert.equal(feeV1.retiredAt, '2026-06-01');
+    assert.equal(feeV1.isCurrent, false);
+    assert.equal(emergLaterV1.retiredAt, '2099-09-01');
+    assert.equal(emergLaterV1.isCurrent, false);
+    assert.equal(emergEarlierV1.retiredAt, '2099-03-01');
+    assert.equal(emergEarlierV1.isCurrent, false);
+    assert.equal(clampV1.retiredAt, '2026-06-01');
+    assert.equal(clampV1.isCurrent, false);
+
+    const feeOnlySnap = {
+        nodes: earlierSupersedeSnap.nodes.filter((n) => n.id.startsWith('brick:fee@')),
+        edges: [],
+    };
+    const feeNoAsOf = await syncAndQueryBrickOntology({ snapshot: feeOnlySnap });
+    const feeToday = await syncAndQueryBrickOntology({ snapshot: feeOnlySnap, asOf: todayUtc });
+    const feeBefore = await syncAndQueryBrickOntology({ snapshot: feeOnlySnap, asOf: '2026-05-31' });
+    const fee2099 = await syncAndQueryBrickOntology({ snapshot: feeOnlySnap, asOf: '2099-09-01' });
+    assert.deepEqual(feeNoAsOf.data.oneHopMatches.map((m) => m.id), ['brick:fee@v2']);
+    assert.deepEqual(feeNoAsOf.data.retiredLineage.map((r) => r.id), ['brick:fee@v1']);
+    assert.deepEqual(feeToday.data.oneHopMatches.map((m) => m.id), ['brick:fee@v2']);
+    assert.deepEqual(feeToday.data.retiredLineage.map((r) => r.id), ['brick:fee@v1']);
+    assert.deepEqual(feeBefore.data.oneHopMatches.map((m) => m.id), ['brick:fee@v1']);
+    assert.equal(feeBefore.data.retiredLineage.length, 0);
+    assert.deepEqual(fee2099.data.oneHopMatches.map((m) => m.id), ['brick:fee@v2']);
+    assert.deepEqual(fee2099.data.retiredLineage.map((r) => r.id), ['brick:fee@v1']);
+
+    // #4a: retiredLineage parity between omitted asOf and explicit asOf: todayUtc for future validFrom + retiredAt: null + isCurrent: false
+    const futureRevokedSnap = {
+        nodes: [
+            {
+                id: 'brick:future-revoked@v1',
+                kind: 'brick',
+                validFrom: '2099-01-01',
+                retiredAt: null,
+                isCurrent: false,
+            },
+        ],
+        edges: [],
+    };
+    const frNoAsOf = await syncAndQueryBrickOntology({ snapshot: futureRevokedSnap });
+    const frToday = await syncAndQueryBrickOntology({ snapshot: futureRevokedSnap, asOf: todayUtc });
+    const fr2099 = await syncAndQueryBrickOntology({ snapshot: futureRevokedSnap, asOf: '2099-09-01' });
+    assert.deepEqual(frNoAsOf.data.oneHopMatches, []);
+    assert.deepEqual(frNoAsOf.data.retiredLineage, []);
+    assert.deepEqual(frToday.data.oneHopMatches, []);
+    assert.deepEqual(frToday.data.retiredLineage, []);
+    assert.deepEqual(fr2099.data.retiredLineage.map((r) => r.id), ['brick:future-revoked@v1']);
+
+    // #4b: Mode 1 registers 8-char hash prefix aliases for longer 64-char hashes, matching Mode 2
+    const LONG_HASH_NEW = `123456789abc${'f'.repeat(52)}`;
+    const LONG_HASH_OLD = 'a'.repeat(64);
+    const mode1Prefix8 = compileExchangeSnapshotToHydraGraph({
+        nodes: [
+            {
+                id: `brick:fee@${LONG_HASH_OLD}~alpha`,
+                kind: 'brick',
+                validFrom: '2026-01-01',
+                isCurrent: true,
+                supersededBy: 'brick:fee@12345678',
+            },
+            {
+                id: `brick:fee@${LONG_HASH_NEW}~alpha`,
+                kind: 'brick',
+                validFrom: '2026-06-01',
+                isCurrent: true,
+            },
+            {
+                id: `brick:fee@${LONG_HASH_NEW}~beta`,
+                kind: 'brick',
+                validFrom: '2026-06-01',
+                isCurrent: true,
+            },
+        ],
+        edges: [],
+    });
+    assert.equal(mode1Prefix8.ok, true);
+    const p8AlphaOld = mode1Prefix8.data.nodes.find((n) => n.id === `brick:fee@${LONG_HASH_OLD}~alpha`);
+    const p8AlphaNew = mode1Prefix8.data.nodes.find((n) => n.id === `brick:fee@${LONG_HASH_NEW}~alpha`);
+    const p8BetaNew = mode1Prefix8.data.nodes.find((n) => n.id === `brick:fee@${LONG_HASH_NEW}~beta`);
+    assert.equal(p8AlphaOld.isCurrent, false);
+    assert.equal(p8AlphaOld.supersededBy, p8AlphaNew.id);
+    assert.equal(p8BetaNew.isCurrent, true);
+    assert.ok(
+        mode1Prefix8.data.edges.some(
+            (e) => e.from === p8AlphaNew.id && e.to === p8AlphaOld.id && e.type === 'SUPERSEDES'
+        )
+    );
+});
