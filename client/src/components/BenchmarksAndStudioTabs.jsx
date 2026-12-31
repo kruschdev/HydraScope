@@ -785,7 +785,7 @@ export function StudioTab({
             )}
 
             <div>
-              <button type="submit" className="hs-btn hs-btn-primary" disabled={supersedeLoading}>
+              <button type="submit" className="hs-btn hs-btn-primary" disabled={supersedeLoading || ingestLoading}>
                 {supersedeLoading ? 'Saving...' : 'Publish & retire old rule'}
               </button>
             </div>

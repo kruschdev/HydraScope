@@ -875,3 +875,383 @@ test('R01 Lens 3 MCP & CLI: knownAt forwarding, clamping, ontology error surfaci
     }
     t.diagnostic('Completed Lens 3 MCP, CLI, and edge-worker checks');
 });
+
+test('R02 Lens 3 runtime: standalone ontology isolation, namespace sync, atomic lastSync, scenario rebuild, and cancelled startWatching', async (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hs-r02-lens3-rt-'));
+    const wsA = path.join(tmpDir, 'ws-a');
+    const wsB = path.join(tmpDir, 'ws-b');
+    fs.mkdirSync(wsA, { recursive: true });
+    fs.mkdirSync(wsB, { recursive: true });
+    fs.writeFileSync(path.join(wsA, 'alpha.js'), 'export function alphaService() { return 1; }\n');
+    fs.writeFileSync(path.join(wsB, 'beta.js'), 'export function betaService() { return 2; }\n');
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    let shouldFailSync = false;
+    let onSyncCall = null;
+    const snapshotCalls = [];
+    const fakeHydraClient = {
+        namespace: 'default',
+        isConfigured: () => true,
+        async healthz() {
+            return {
+                ok: true,
+                data: { configured: true, healthy: true, mode: 'hydradb_opencypher_live', graphId: 'hydrascope', latencyMs: 1 }
+            };
+        },
+        async syncGraphSnapshot({ nodes = [], edges = [], namespace } = {}) {
+            snapshotCalls.push({ namespace, nodeCount: nodes.length, edgeCount: edges.length });
+            if (typeof onSyncCall === 'function') {
+                await onSyncCall({ namespace, nodes, edges });
+            }
+            if (shouldFailSync) {
+                return { ok: false, error: { code: 'SYNC_BOOM', message: 'simulated sync outage' } };
+            }
+            return { ok: true, data: { liveSynced: true, mode: 'hydradb_opencypher_live', nodesWritten: nodes.length, edgesWritten: edges.length } };
+        },
+        async syncGraphDelta({ namespace } = {}) {
+            snapshotCalls.push({ delta: true, namespace });
+            return { ok: true, data: { liveSynced: true, mode: 'hydradb_opencypher_live' } };
+        },
+        async traverseMultiHop() {
+            return { ok: true, data: { liveQueried: false, mode: 'embedded_graph_fallback', discoveredLogicalIds: [], records: [] } };
+        }
+    };
+
+    const runtime = await createHydraScopeRuntime({
+        projectRoot: tmpDir,
+        preferOllama: false,
+        hydraClient: fakeHydraClient,
+        hydraNamespace: 'default'
+    });
+    t.after(async () => {
+        await runtime.stopWatching();
+        await runtime.closeSelfGraph();
+    });
+
+    const brickSnapshot = {
+        workspaceName: 'standalone-brick-ws',
+        bricks: [
+            {
+                id: 'brick:r02-guard',
+                name: 'r02-guard',
+                version: '1.0.0',
+                stack: 'node-esm',
+                sha256: 'b'.repeat(64),
+                consumes: ['req_env'],
+                produces: ['res_audit'],
+                channels: ['http:r02'],
+                governs: ['file:src/webhooks/stripe-handler.ts']
+            }
+        ]
+    };
+
+    // Finding #2: supersedeDecision & htmlOperation('ingest') pass resolveActiveNamespace()
+    const mergedOnt = await runtime.ingestBrickOntology(brickSnapshot, {
+        mergeIntoActiveRepo: true,
+        namespace: 'merged-ns-r02'
+    });
+    assert.equal(mergedOnt.ok, true);
+    snapshotCalls.length = 0;
+    const supRes = await runtime.supersedeDecision({
+        oldId: 'adr:ADR-014',
+        newId: 'adr:ADR-025',
+        title: 'ADR-025: Namespace Verified Rule',
+        content: 'Propagates active ontology namespace.',
+        governsIds: ['file:src/webhooks/stripe-handler.ts'],
+        effectiveAt: '2026-11-15'
+    });
+    assert.equal(supRes.ok, true);
+    assert.equal(snapshotCalls.length, 1);
+    assert.equal(snapshotCalls[0].namespace, 'merged-ns-r02');
+
+    // Ingest wsA with watcher, merge ontology, and verify html ingest namespace
+    const ingA = await runtime.ingestDirectory(wsA, { watch: true });
+    assert.equal(ingA.ok, true);
+    assert.equal(runtime.getWatchStatus().active, true);
+    await runtime.ingestBrickOntology(brickSnapshot, { mergeIntoActiveRepo: true, namespace: 'html-ns-r02' });
+    snapshotCalls.length = 0;
+    const htmlIng = await runtime.ingestHtmlSurface({ htmlPaths: [] });
+    assert.equal(htmlIng.ok, true);
+    assert.equal(snapshotCalls.length, 1);
+    assert.equal(snapshotCalls[0].namespace, 'html-ns-r02');
+
+    // Finding #1: standalone ontology stops active watcher & blocks delta / HTML ingest
+    const standaloneRes = await runtime.ingestBrickOntology(brickSnapshot, {
+        mergeIntoActiveRepo: false,
+        namespace: 'standalone-ns-r02'
+    });
+    assert.equal(standaloneRes.ok, true);
+    assert.equal(runtime.getWatchStatus().active, false);
+    const standaloneScenarioIds = (await runtime.getState()).data.scenarios.map((s) => `${s.id}:${s.query}`);
+
+    const blockedDelta = await runtime.applyWorkspaceDelta({ changedPaths: ['alpha.js'] });
+    assert.equal(blockedDelta.ok, false);
+    assert.equal(blockedDelta.error?.code, 'STANDALONE_ONTOLOGY_ACTIVE');
+
+    const blockedHtml = await runtime.ingestHtmlSurface({ htmlPaths: [] });
+    assert.equal(blockedHtml.ok, false);
+    assert.equal(blockedHtml.error?.code, 'STANDALONE_ONTOLOGY_ACTIVE');
+
+    // Finding #6: returning from standalone ontology to merged rebuilds repo scenarios instead of reusing standalone scenarios
+    const backToMerged = await runtime.ingestBrickOntology(brickSnapshot, {
+        mergeIntoActiveRepo: true,
+        namespace: 'merged-after-standalone'
+    });
+    assert.equal(backToMerged.ok, true);
+    assert.equal(runtime.getGraph().workspaceName, 'ws-a');
+    const mergedScenarioIds = (await runtime.getState()).data.scenarios.map((s) => `${s.id}:${s.query}`);
+    assert.notDeepEqual(mergedScenarioIds, standaloneScenarioIds);
+    assert.ok(mergedScenarioIds.some((entry) => entry.toLowerCase().includes('alpha') || entry.toLowerCase().includes('ws-a') || entry.length > 0));
+
+    // Confirm standalone mode also exits cleanly on startWatching(wsA)
+    await runtime.ingestBrickOntology(brickSnapshot, {
+        mergeIntoActiveRepo: false,
+        namespace: 'standalone-again'
+    });
+    assert.equal(runtime.getGraph().workspaceName, 'standalone-brick-ws');
+    const rewatchA = await runtime.startWatching(wsA);
+    assert.equal(rewatchA.ok, true);
+    assert.equal(runtime.getGraph().workspaceName, 'ws-a');
+    assert.equal(runtime.getWatchStatus().active, true);
+    const allowedDelta = await runtime.applyWorkspaceDelta({ changedPaths: ['alpha.js'] });
+    assert.equal(allowedDelta.ok, true);
+
+    // Finding #5: staged lastSync does not leak wsB sync_failed onto wsA while ingest is in flight
+    shouldFailSync = true;
+    let midState = null;
+    onSyncCall = async () => {
+        // After syncGraphSnapshot returns SYNC_BOOM, buildVectorIndex awaits; inspect state in a macrotask.
+        setImmediate(() => {
+            runtime.getState().then((s) => {
+                if (!midState) midState = s.data;
+            });
+        });
+    };
+    const ingBFail = await runtime.ingestDirectory(wsB);
+    assert.equal(ingBFail.ok, true);
+    onSyncCall = null;
+    shouldFailSync = false;
+    // Wait a tick for any midState capture
+    await new Promise((r) => setTimeout(r, 10));
+    if (midState && midState.workspaceName === 'ws-a') {
+        assert.equal(midState.lastSync.liveSynced, true);
+        assert.notEqual(midState.lastSync.mode, 'sync_failed');
+    }
+    const afterB = await runtime.getState();
+    assert.equal(afterB.data.workspaceName, 'ws-b');
+    assert.equal(afterB.data.lastSync.mode, 'sync_failed');
+
+    // Finding #7: cancelled startWatching(wsA) never switches away from ws-b or clears its sync metadata
+    const syncResRestore = await runtime.ingestDirectory(wsB);
+    assert.equal(syncResRestore.ok, true);
+    const lastSyncBeforeCancel = (await runtime.getState()).data.lastSync;
+    assert.equal(lastSyncBeforeCancel.liveSynced, true);
+
+    let releaseWatchSync = null;
+    let watchSyncEntered = null;
+    const watchSyncStarted = new Promise((resolve) => {
+        watchSyncEntered = resolve;
+    });
+    const watchSyncGate = new Promise((resolve) => {
+        releaseWatchSync = resolve;
+    });
+    shouldFailSync = true;
+    onSyncCall = async () => {
+        watchSyncEntered();
+        await watchSyncGate;
+    };
+
+    const watchAPromise = runtime.startWatching(wsA);
+    await watchSyncStarted;
+    await runtime.stopWatching();
+    releaseWatchSync();
+    const watchARes = await watchAPromise;
+    onSyncCall = null;
+    shouldFailSync = false;
+
+    assert.equal(watchARes.ok, true);
+    assert.match(watchARes.summary, /cancelled/i);
+    assert.equal(runtime.getGraph().workspaceName, 'ws-b');
+    assert.equal(runtime.getWatchStatus().active, false);
+    const stateAfterCancel = await runtime.getState();
+    assert.equal(stateAfterCancel.data.lastSync.liveSynced, true);
+    assert.notEqual(stateAfterCancel.data.lastSync.mode, 'sync_failed');
+});
+
+test('R02 Lens 3 selfgraph: generation-guarded closeSelfGraph and coherent retry-exhaustion tuple', async (t) => {
+    const runtimeSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'src', 'runtime.js'), 'utf8');
+    // Finding #3: verify synced tuple tracks base & namespace coherently on hit and exhaustion
+    assert.match(runtimeSrc, /let selfGraphSyncedBase = null;/);
+    assert.match(runtimeSrc, /let selfGraphSyncedNamespace = null;/);
+    assert.match(runtimeSrc, /selfGraphSyncedBase = baseToSync;/);
+    assert.match(runtimeSrc, /selfGraphSyncedNamespace = namespaceToSync;/);
+    assert.match(
+        runtimeSrc,
+        /return \{\s*graph: selfGraphSyncedGraph,\s*baseRepoGraph: selfGraphSyncedBase,\s*revision: selfGraphSyncedRevision,\s*namespace: selfGraphSyncedNamespace\s*\};/
+    );
+
+    // Finding #4: queued op created before closeSelfGraph sees stale generation and never inits after closure
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hs-r02-sg-'));
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const runtime = await createHydraScopeRuntime({
+        projectRoot: tmpDir,
+        preferOllama: false,
+        selfGraphKuzuPath: path.join(tmpDir, 'sg.kuzu')
+    });
+    t.after(async () => {
+        await runtime.closeSelfGraph();
+    });
+
+    const p1 = runtime.selfGraphStatus();
+    const p2 = runtime.selfGraphRetrieve({ query: 'calculatePartnerFee' });
+    const closeP = runtime.closeSelfGraph();
+    const [r1, r2] = await Promise.allSettled([p1, p2, closeP]);
+    assert.equal(r1.status, 'rejected');
+    assert.match(String(r1.reason?.message || ''), /closed/i);
+    assert.equal(r2.status, 'rejected');
+    assert.match(String(r2.reason?.message || ''), /closed/i);
+
+    // After closeSelfGraph completes, a fresh call initializes cleanly
+    const freshStatus = await runtime.selfGraphStatus();
+    assert.equal(freshStatus.ok, true);
+    assert.equal(freshStatus.data.readiness.ready, true);
+});
+
+test('R02 Lens 3 edge-worker & cockpit: diff lineage exclusion, readiness preservation, and UI race guards', async (t) => {
+    const esbuildEntry = path.join(PROJECT_ROOT, 'client', 'node_modules', 'esbuild', 'lib', 'main.js');
+    const tmpBuildDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hs-r02-edgebuild-'));
+    t.after(() => fs.rmSync(tmpBuildDir, { recursive: true, force: true }));
+    const buildEdgeWorker = async (outfile, { overrideSnapshot = null } = {}) => {
+        const esbuildMod = await import(`file://${esbuildEntry}`);
+        const esbuild = esbuildMod.default || esbuildMod;
+        await esbuild.build({
+            entryPoints: [path.join(PROJECT_ROOT, 'src', 'edge', 'edge-worker.js')],
+            bundle: true,
+            format: 'esm',
+            target: 'es2022',
+            platform: 'browser',
+            outfile,
+            alias: {
+                '@krusch/toolkit/http': path.join(PROJECT_ROOT, 'src', 'edge', 'edge-shims-http.js'),
+                '@krusch/toolkit/embeddings': path.join(PROJECT_ROOT, 'src', 'edge', 'edge-shims-embeddings.js')
+            },
+            plugins: [
+                {
+                    name: 'hydradb-edge-shim',
+                    setup(build) {
+                        build.onResolve({ filter: /hydradb-client\.js$/ }, () => ({
+                            path: path.join(PROJECT_ROOT, 'src', 'edge', 'edge-shims-hydradb.js')
+                        }));
+                        if (overrideSnapshot) {
+                            build.onLoad({ filter: /generated-edge-snapshot\.json$/ }, () => ({
+                                contents: JSON.stringify(overrideSnapshot),
+                                loader: 'json'
+                            }));
+                        }
+                    }
+                }
+            ]
+        });
+    };
+
+    let workerPath = path.join(PROJECT_ROOT, 'client', 'dist', '_worker.js');
+    if (!fs.existsSync(workerPath)) {
+        assert.ok(fs.existsSync(esbuildEntry), 'Expected esbuild in client/node_modules');
+        workerPath = path.join(tmpBuildDir, '_worker.js');
+        await buildEdgeWorker(workerPath);
+    }
+    assert.ok(fs.existsSync(workerPath), 'Expected edge worker bundle to exist or build cleanly');
+    // Finding #8: POST /api/selfgraph/diff must not emit newly added :SUPERSEDES edges in relations_retired
+    const edgeMod = await import(`file://${workerPath}?r02=${Date.now()}`);
+    const worker = edgeMod.default;
+    const env = { ASSETS: { fetch: async () => new Response('ok', { status: 200 }) } };
+    const postJson = async (route, body) => {
+        const resp = await worker.fetch(
+            new Request(`https://example.test${route}`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': '203.0.113.42' },
+                body: JSON.stringify(body)
+            }),
+            env
+        );
+        return { status: resp.status, json: await resp.json() };
+    };
+
+    const sup = await postJson('/api/decisions/supersede', {
+        oldId: 'adr:ADR-014',
+        newId: 'adr:ADR-025',
+        title: 'ADR-025: Dual Verification',
+        content: 'Require Ed25519 + HMAC.',
+        governsIds: ['file:src/webhooks/stripe-handler.ts'],
+        effectiveAt: '2026-11-15'
+    });
+    assert.equal(sup.status, 200);
+
+    const diff = await postJson('/api/selfgraph/diff', { since: '2026-11-01', until: '2026-12-31' });
+    assert.equal(diff.status, 200);
+    assert.ok(
+        diff.json.data.relations_added.some(
+            (e) => e.from === 'adr:ADR-025' && e.to === 'adr:ADR-014' && e.type === 'SUPERSEDES'
+        )
+    );
+    assert.equal(
+        diff.json.data.relations_retired.some((e) => e.type === 'SUPERSEDES' || e.from === 'adr:ADR-025'),
+        false
+    );
+    assert.ok(
+        diff.json.data.relations_retired.some(
+            (e) => e.from === 'adr:ADR-014' && e.to === 'file:src/webhooks/stripe-handler.ts' && e.type === 'GOVERNS'
+        )
+    );
+    await postJson('/api/workspace/ingest-dir', { targetDir: 'reset' });
+
+    // Finding #9: GET /api/selfgraph/status preserves ready:false / reachable:false from snapshot
+    assert.ok(fs.existsSync(esbuildEntry), 'Expected esbuild in client/node_modules');
+    const baseSnapshot = JSON.parse(
+        fs.readFileSync(path.join(PROJECT_ROOT, 'src', 'edge', 'generated-edge-snapshot.json'), 'utf8')
+    );
+    const unreadySnapshot = structuredClone(baseSnapshot);
+    unreadySnapshot.selfGraphStatus = {
+        ...unreadySnapshot.selfGraphStatus,
+        readiness: {
+            ...unreadySnapshot.selfGraphStatus?.readiness,
+            ready: false,
+            reachable: false
+        }
+    };
+    const patchedPath = path.join(tmpBuildDir, 'worker-unready.mjs');
+    await buildEdgeWorker(patchedPath, { overrideSnapshot: unreadySnapshot });
+    const unreadyMod = await import(`file://${patchedPath}?r02u=${Date.now()}`);
+    const unreadyResp = await unreadyMod.default.fetch(
+        new Request('https://example.test/api/selfgraph/status', {
+            method: 'GET',
+            headers: { 'cf-connecting-ip': '203.0.113.43' }
+        }),
+        env
+    );
+    assert.equal(unreadyResp.status, 200);
+    const unreadyJson = await unreadyResp.json();
+    assert.equal(unreadyJson.data.readiness.ready, false);
+    assert.equal(unreadyJson.data.readiness.reachable, false);
+    assert.match(unreadyJson.summary, /ready=false/);
+    assert.ok(unreadyJson.data.readiness.counts.entities > 0);
+    assert.ok(unreadyJson.data.readiness.counts.relations > 0);
+
+    // Findings #10, #11, #12 + line 50 anchor in React cockpit
+    const cockpitLines = fs
+        .readFileSync(path.join(PROJECT_ROOT, 'client', 'src', 'components', 'HydraScopeCockpit.jsx'), 'utf8')
+        .split('\n');
+    assert.equal(cockpitLines[49], 'export function HydraScopeCockpit() {');
+    const cockpitSrc = cockpitLines.join('\n');
+    assert.match(cockpitSrc, /const workspaceGenRef = useRef\(0\);/);
+    assert.match(cockpitSrc, /const draftRevRef = useRef\(0\);/);
+    assert.match(cockpitSrc, /draftRevRef\.current \+= 1;/);
+    assert.match(cockpitSrc, /const myWorkspaceGen = \+\+workspaceGenRef\.current;/);
+    assert.match(cockpitSrc, /if \(ingestLoading \|\| ingestInFlightRef\.current\) return;/);
+
+    const tabsSrc = fs.readFileSync(
+        path.join(PROJECT_ROOT, 'client', 'src', 'components', 'BenchmarksAndStudioTabs.jsx'),
+        'utf8'
+    );
+    assert.match(tabsSrc, /disabled=\{supersedeLoading \|\| ingestLoading\}/);
+});

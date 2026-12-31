@@ -656,8 +656,8 @@ export const router = createEdgeRouter({
                 ...baseStatus,
                 readiness: {
                     ...baseStatus.readiness,
-                    ready: true,
-                    reachable: true,
+                    ready: Boolean(baseStatus.readiness?.ready),
+                    reachable: Boolean(baseStatus.readiness?.reachable),
                     store: baseStatus.readiness?.store || 'HydraDBStore',
                     namespace: baseStatus.readiness?.namespace || 'default',
                     has_schema: baseStatus.readiness?.has_schema ?? true,
@@ -673,7 +673,7 @@ export const router = createEdgeRouter({
             };
             return edgeOkEnvelope(
                 'hydrascope.selfgraph.status',
-                `SelfGraph (${statusPayload.readiness.store}, ns=${statusPayload.readiness.namespace}): ready=true, ${nodeCount} entities, ${edgeCount} relations.`,
+                `SelfGraph (${statusPayload.readiness.store}, ns=${statusPayload.readiness.namespace}): ready=${statusPayload.readiness.ready}, ${nodeCount} entities, ${edgeCount} relations.`,
                 scrubSensitiveStrings(statusPayload)
             );
         },
@@ -827,12 +827,31 @@ export const router = createEdgeRouter({
             });
             const retiredKeys = new Set();
             const relationsRetired = [];
+            for (const e of graphSnap.edges) {
+                const edgeRetTs = parseEdgeIsoBoundMs(e.retiredAt, 'start');
+                if (edgeRetTs === null || edgeRetTs < sinceMs || edgeRetTs > untilMs) continue;
+                const key = `${e.from}|${e.type}|${e.to}`;
+                if (retiredKeys.has(key)) continue;
+                retiredKeys.add(key);
+                relationsRetired.push({
+                    from: e.from,
+                    to: e.to,
+                    type: e.type,
+                    retiredAt: e.retiredAt,
+                    supersededBy: e.supersededBy || null
+                });
+            }
             for (const n of graphSnap.nodes) {
                 const retTs = parseEdgeIsoBoundMs(n.retiredAt, 'start');
                 if (retTs === null || retTs < sinceMs || retTs > untilMs) continue;
                 let matchedEdge = false;
                 for (const e of graphSnap.edges) {
                     if (e.from !== n.id && e.to !== n.id) continue;
+                    // Never emit :SUPERSEDES / :SUPERSEDED_BY lineage edges as retired relations.
+                    if (e.type === 'SUPERSEDES' || e.type === 'SUPERSEDED_BY') continue;
+                    // Skip newer incoming edges created at or after this node's retirement.
+                    const fromTs = parseEdgeIsoBoundMs(e.validFrom || nodeById.get(e.from)?.validFrom, 'start');
+                    if (e.from !== n.id && fromTs !== null && fromTs >= retTs) continue;
                     matchedEdge = true;
                     const key = `${e.from}|${e.type}|${e.to}`;
                     if (retiredKeys.has(key)) continue;

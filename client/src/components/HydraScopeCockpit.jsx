@@ -102,6 +102,9 @@ export function HydraScopeCockpit() {
   const supersedeReqIdRef = useRef(0);
   const ingestAbortRef = useRef(null);
   const ingestReqIdRef = useRef(0);
+  const ingestInFlightRef = useRef(false);
+  const workspaceGenRef = useRef(0);
+  const draftRevRef = useRef(0);
   const userEditedQueryRef = useRef(false);
   const tabButtonRefs = useRef({});
   const initializedRef = useRef(false);
@@ -338,10 +341,13 @@ export function HydraScopeCockpit() {
     []
   );
 
-  const reloadWorkspaceState = useCallback(async (signal) => {
+  const reloadWorkspaceState = useCallback(async (signal, expectedWorkspaceGen) => {
     const raw = await fetchApiJson('/api/state', { signal, timeoutMs: 20000 });
     const data = unwrapPayload(raw);
-    if (!signal?.aborted) {
+    if (
+      !signal?.aborted &&
+      (expectedWorkspaceGen === undefined || expectedWorkspaceGen === workspaceGenRef.current)
+    ) {
       setWorkspaceState(data);
     }
     return data;
@@ -349,11 +355,12 @@ export function HydraScopeCockpit() {
 
   useEffect(() => {
     const controller = new AbortController();
+    const bootWorkspaceGen = workspaceGenRef.current;
 
     async function bootstrap() {
       try {
-        const data = await reloadWorkspaceState(controller.signal);
-        if (controller.signal.aborted || !data) return;
+        const data = await reloadWorkspaceState(controller.signal, bootWorkspaceGen);
+        if (controller.signal.aborted || !data || bootWorkspaceGen !== workspaceGenRef.current) return;
 
         syncDefaultSupersedeTarget(data);
 
@@ -392,7 +399,7 @@ export function HydraScopeCockpit() {
           await Promise.all(bootstrapTasks);
         }
       } catch (err) {
-        if (controller.signal.aborted || err?.name === 'AbortError') return;
+        if (controller.signal.aborted || err?.name === 'AbortError' || bootWorkspaceGen !== workspaceGenRef.current) return;
         setGlobalError(err?.message || 'Unable to load HydraScope workspace.');
       }
     }
@@ -512,6 +519,7 @@ export function HydraScopeCockpit() {
 
   const handleSupersedeSubmit = async (event) => {
     event.preventDefault();
+    if (ingestLoading || ingestInFlightRef.current) return;
     const cleanEff = supersedeForm.effectiveAt.trim() || '2026-11-15';
     if (!isValidIsoDate(cleanEff)) {
       setGlobalError(`Invalid date "${cleanEff}". Use YYYY-MM-DD format.`);
@@ -520,7 +528,9 @@ export function HydraScopeCockpit() {
 
     supersedeAbortRef.current?.abort();
     const reqId = ++supersedeReqIdRef.current;
+    const myWorkspaceGen = workspaceGenRef.current;
     const compareRevBefore = arenaReqIdRef.current;
+    const draftRevBefore = draftRevRef.current;
     const controller = new AbortController();
     supersedeAbortRef.current = controller;
 
@@ -552,8 +562,21 @@ export function HydraScopeCockpit() {
         timeoutMs: 25000
       });
       const resultData = unwrapPayload(raw);
-      const refreshedState = await reloadWorkspaceState(controller.signal);
-      if (controller.signal.aborted || reqId !== supersedeReqIdRef.current) return;
+      if (
+        controller.signal.aborted ||
+        reqId !== supersedeReqIdRef.current ||
+        myWorkspaceGen !== workspaceGenRef.current
+      ) {
+        return;
+      }
+      const refreshedState = await reloadWorkspaceState(controller.signal, myWorkspaceGen);
+      if (
+        controller.signal.aborted ||
+        reqId !== supersedeReqIdRef.current ||
+        myWorkspaceGen !== workspaceGenRef.current
+      ) {
+        return;
+      }
 
       const createdId = resultData?.newNode?.id || submittedNewId;
       const prefix = createdId.includes(':') ? createdId.split(':')[0] : 'adr';
@@ -576,7 +599,11 @@ export function HydraScopeCockpit() {
 
       runLiveBenchmark();
       const latestParams = latestCompareParamsRef.current;
-      if (arenaReqIdRef.current === compareRevBefore && latestParams.query.trim()) {
+      if (
+        arenaReqIdRef.current === compareRevBefore &&
+        draftRevRef.current === draftRevBefore &&
+        latestParams.query.trim()
+      ) {
         runArenaComparison({
           query: latestParams.query,
           asOf: latestParams.asOf,
@@ -587,7 +614,7 @@ export function HydraScopeCockpit() {
       }
     } catch (err) {
       if (controller.signal.aborted || err?.name === 'AbortError') return;
-      if (reqId === supersedeReqIdRef.current) {
+      if (reqId === supersedeReqIdRef.current && myWorkspaceGen === workspaceGenRef.current) {
         setGlobalError(err?.message || 'Failed to publish rule update.');
       }
     } finally {
@@ -640,6 +667,8 @@ export function HydraScopeCockpit() {
     supersedeAbortRef.current?.abort();
     ingestAbortRef.current?.abort();
     const reqId = ++ingestReqIdRef.current;
+    const myWorkspaceGen = ++workspaceGenRef.current;
+    ingestInFlightRef.current = true;
     const controller = new AbortController();
     ingestAbortRef.current = controller;
 
@@ -656,8 +685,14 @@ export function HydraScopeCockpit() {
         timeoutMs: 30000
       });
       const ingestData = unwrapPayload(raw);
-      const refreshed = await reloadWorkspaceState(controller.signal);
-      if (controller.signal.aborted || reqId !== ingestReqIdRef.current) return;
+      const refreshed = await reloadWorkspaceState(controller.signal, myWorkspaceGen);
+      if (
+        controller.signal.aborted ||
+        reqId !== ingestReqIdRef.current ||
+        myWorkspaceGen !== workspaceGenRef.current
+      ) {
+        return;
+      }
 
       syncDefaultSupersedeTarget(refreshed, { resetDraft: true });
       setArenaResult(null);
@@ -703,7 +738,10 @@ export function HydraScopeCockpit() {
         setGlobalError(err?.message || 'Directory compilation failed.');
       }
     } finally {
-      if (reqId === ingestReqIdRef.current) setIngestLoading(false);
+      if (reqId === ingestReqIdRef.current) {
+        ingestInFlightRef.current = false;
+        setIngestLoading(false);
+      }
     }
   };
 
@@ -790,6 +828,7 @@ export function HydraScopeCockpit() {
             setQueryInput={setQueryInput}
             onUserEditQuery={() => {
               userEditedQueryRef.current = true;
+              draftRevRef.current += 1;
               setSelectedScenarioId('');
             }}
             asOfInput={asOfInput}
