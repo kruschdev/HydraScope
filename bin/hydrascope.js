@@ -10,7 +10,7 @@ import { createHydraScopeMcp, loadSealedBricksFromSqlite } from '../src/mcp/hydr
 
 export const cli = defineCli({
     name: 'hydrascope',
-    version: '0.1.0',
+    version: '0.1.3',
     description: 'HydraScope: Structural Context Layer & Proof-Over-Vectors Benchmark on HydraDB',
     commands: {
         'verify-html': {

@@ -1,6 +1,6 @@
 {
   "name": "hydrascope",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "type": "module",
   "description": "HydraScope: Live Agent Context Layer (Skills, 64 MCP Tools, Resolved Entities & Code AST) Built on Self-Hosted HydraDB",
   "author": "kruschdev <kruschdev@users.noreply.github.com>",
@@ -30,6 +30,7 @@
     "INSTALL.md",
     "spec.md",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE",
     "server.json"
   ],

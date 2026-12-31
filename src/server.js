@@ -179,7 +179,7 @@ export async function buildServer({
 
     const server = createApiServer({
         serviceName: config.serviceName,
-        version: '0.1.2',
+        version: '0.1.3',
         corsOrigins: [
             'http://127.0.0.1:4190',
             'http://localhost:4190',
