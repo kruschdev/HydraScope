@@ -22,16 +22,20 @@ export function BenchmarksTab({
   const [showEpochDetails, setShowEpochDetails] = useState(false);
   const [showStressTest, setShowStressTest] = useState(false);
 
+  const hasBench = Boolean(benchResult?.arms);
   const arms = benchResult?.arms || {};
   const stuff = arms.fullStuffing || {};
   const vec = arms.vectorTopK || {};
   const hydraArm = arms.hydraScope || {};
-  const saveVsStuff = hydraArm.tokenSavingsVsStuffingPct ?? hydraArm.tokenReductionVsStuffing ?? 0;
+  const saveVsStuff = hydraArm.tokenSavingsVsStuffingPct ?? hydraArm.tokenReductionVsStuffing ?? null;
+  const hydraPoisonPct = Number(hydraArm.temporalPoisoningPct);
+  const hasHydraPoisonPct = hasBench && Number.isFinite(hydraPoisonPct);
 
+  const hasContinual = Boolean(continualResult?.epochs?.length);
   const cat = continualResult?.catalogSummary || {
-    mcpServers: 8,
-    totalMcpTools: 64,
-    totalPreloadTokens: 12412
+    mcpServers: null,
+    totalMcpTools: null,
+    totalPreloadTokens: null
   };
   const preloadBase = continualResult?.baselines?.preloadAll64 || {};
   const vecBase = continualResult?.baselines?.vectorTopK || {};
@@ -106,14 +110,18 @@ export function BenchmarksTab({
                   <strong>Full Repo Dump</strong>
                   <div className="hs-pane-meta">Paste every file into the prompt</div>
                 </td>
-                <td>{formatPct(stuff.passRatePct ?? 50, 0)}</td>
-                <td>{formatPct(stuff.criticalRecallPct, 0)}</td>
+                <td>{hasBench && stuff.passRatePct !== undefined ? formatPct(stuff.passRatePct, 0) : '—'}</td>
+                <td>{hasBench && stuff.criticalRecallPct !== undefined ? formatPct(stuff.criticalRecallPct, 0) : '—'}</td>
                 <td>
-                  <span className="hs-tag hs-tag-fail">
-                    {formatPct(stuff.temporalPoisoningPct, 0)} poisoned
-                  </span>
+                  {hasBench && stuff.temporalPoisoningPct !== undefined ? (
+                    <span className={`hs-tag ${Number(stuff.temporalPoisoningPct) > 0 ? 'hs-tag-fail' : 'hs-tag-win'}`}>
+                      {formatPct(stuff.temporalPoisoningPct, 0)} poisoned
+                    </span>
+                  ) : (
+                    <span className="hs-tag">—</span>
+                  )}
                 </td>
-                <td>{formatNum(stuff.meanTokens)} tokens</td>
+                <td>{hasBench && stuff.meanTokens !== undefined ? `${formatNum(stuff.meanTokens)} tokens` : '—'}</td>
               </tr>
 
               <tr>
@@ -122,17 +130,25 @@ export function BenchmarksTab({
                   <div className="hs-pane-meta">Text embedding cosine similarity</div>
                 </td>
                 <td>
-                  <span className="hs-tag hs-tag-fail">
-                    {formatPct(vec.passRatePct ?? 12.5, 1)}
-                  </span>
+                  {hasBench && vec.passRatePct !== undefined ? (
+                    <span className={`hs-tag ${Number(vec.passRatePct) < 100 ? 'hs-tag-fail' : 'hs-tag-win'}`}>
+                      {formatPct(vec.passRatePct, 1)}
+                    </span>
+                  ) : (
+                    <span className="hs-tag">—</span>
+                  )}
                 </td>
-                <td>{formatPct(vec.criticalRecallPct, 1)}</td>
+                <td>{hasBench && vec.criticalRecallPct !== undefined ? formatPct(vec.criticalRecallPct, 1) : '—'}</td>
                 <td>
-                  <span className="hs-tag hs-tag-fail">
-                    {formatPct(vec.temporalPoisoningPct, 0)} poisoned
-                  </span>
+                  {hasBench && vec.temporalPoisoningPct !== undefined ? (
+                    <span className={`hs-tag ${Number(vec.temporalPoisoningPct) > 0 ? 'hs-tag-fail' : 'hs-tag-win'}`}>
+                      {formatPct(vec.temporalPoisoningPct, 0)} poisoned
+                    </span>
+                  ) : (
+                    <span className="hs-tag">—</span>
+                  )}
                 </td>
-                <td>{formatNum(vec.meanTokens)} tokens</td>
+                <td>{hasBench && vec.meanTokens !== undefined ? `${formatNum(vec.meanTokens)} tokens` : '—'}</td>
               </tr>
 
               <tr className="hs-row-win">
@@ -141,23 +157,45 @@ export function BenchmarksTab({
                   <div className="hs-pane-meta">Dependency walk + rule lineage</div>
                 </td>
                 <td>
-                  <span className="hs-tag hs-tag-win">
-                    {formatPct(hydraArm.passRatePct ?? 100, 0)}
-                  </span>
+                  {hasBench && hydraArm.passRatePct !== undefined ? (
+                    <span className={`hs-tag ${Number(hydraArm.passRatePct) >= 100 ? 'hs-tag-win' : 'hs-tag-fail'}`}>
+                      {formatPct(hydraArm.passRatePct, 0)}
+                    </span>
+                  ) : (
+                    <span className="hs-tag">{benchLoading ? 'Pending...' : '—'}</span>
+                  )}
                 </td>
                 <td>
-                  <span className="hs-tag hs-tag-win">
-                    {formatPct(hydraArm.criticalRecallPct, 0)}
-                  </span>
+                  {hasBench && hydraArm.criticalRecallPct !== undefined ? (
+                    <span className={`hs-tag ${Number(hydraArm.criticalRecallPct) >= 100 ? 'hs-tag-win' : ''}`}>
+                      {formatPct(hydraArm.criticalRecallPct, 0)}
+                    </span>
+                  ) : (
+                    <span className="hs-tag">—</span>
+                  )}
                 </td>
                 <td>
-                  <span className="hs-tag hs-tag-win">0% (clean)</span>
+                  {hasHydraPoisonPct ? (
+                    <span className={`hs-tag ${hydraPoisonPct === 0 ? 'hs-tag-win' : 'hs-tag-fail'}`}>
+                      {hydraPoisonPct === 0 ? '0% (clean)' : `${formatPct(hydraPoisonPct, 0)} poisoned`}
+                    </span>
+                  ) : (
+                    <span className="hs-tag">—</span>
+                  )}
                 </td>
                 <td>
-                  <strong style={{ color: '#34d399' }}>{formatNum(hydraArm.meanTokens)} tokens</strong>{' '}
-                  <span style={{ color: 'var(--hs-text-muted)', fontSize: '0.76rem' }}>
-                    (-{Number(saveVsStuff).toFixed(0)}%)
-                  </span>
+                  {hasBench && hydraArm.meanTokens !== undefined ? (
+                    <>
+                      <strong style={{ color: '#34d399' }}>{formatNum(hydraArm.meanTokens)} tokens</strong>{' '}
+                      {saveVsStuff !== null && Number.isFinite(Number(saveVsStuff)) && (
+                        <span style={{ color: 'var(--hs-text-muted)', fontSize: '0.76rem' }}>
+                          (-{Number(saveVsStuff).toFixed(0)}%)
+                        </span>
+                      )}
+                    </>
+                  ) : (
+                    '—'
+                  )}
                 </td>
               </tr>
             </tbody>
@@ -224,7 +262,11 @@ export function BenchmarksTab({
                         </td>
                         <td>
                           {isTrap ? (
-                            <span className="hs-tag hs-tag-fail">Returned false matches</span>
+                            row.vectorBlockedTrap ? (
+                              <span className="hs-tag hs-tag-win">Blocked trap</span>
+                            ) : (
+                              <span className="hs-tag hs-tag-fail">Returned false matches</span>
+                            )
                           ) : row.vectorPoisoned ? (
                             <span className="hs-tag hs-tag-fail">Pulled retired rule</span>
                           ) : (row.vectorRecallPct ?? 0) < 100 ? (
@@ -236,9 +278,17 @@ export function BenchmarksTab({
                           )}
                         </td>
                         <td>
-                          <span className="hs-tag hs-tag-win">
-                            {isTrap ? 'Blocked trap (0 tok)' : `${formatPct(row.hydraRecallPct, 0)} recall`}
-                          </span>
+                          {isTrap ? (
+                            <span className={`hs-tag ${row.hydraBlockedTrap !== false ? 'hs-tag-win' : 'hs-tag-fail'}`}>
+                              {row.hydraBlockedTrap !== false ? 'Blocked trap (0 tok)' : 'Trap missed'}
+                            </span>
+                          ) : row.hydraPoisoned ? (
+                            <span className="hs-tag hs-tag-fail">Pulled retired rule</span>
+                          ) : (
+                            <span className={`hs-tag ${(row.hydraRecallPct ?? 0) >= 100 ? 'hs-tag-win' : 'hs-tag-fail'}`}>
+                              {formatPct(row.hydraRecallPct, 0)} recall
+                            </span>
+                          )}
                         </td>
                         <td>
                           <span style={{ color: 'var(--hs-text-muted)' }}>{formatNum(row.vectorTokens)}</span>
@@ -259,7 +309,9 @@ export function BenchmarksTab({
       <section className="hs-card" aria-label="64-tool continual learning benchmark">
         <div className="hs-section-head">
           <div>
-            <h2 className="hs-section-title">Continual Learning Across {cat.totalMcpTools} Agent Tools</h2>
+            <h2 className="hs-section-title">
+              Continual Learning Across {cat.totalMcpTools ?? '—'} Agent Tools
+            </h2>
             <p className="hs-section-desc">
               As an agent resolves entity names and tool chains, HydraDB stores those links so repeat tasks drop from 5 turns to 1.
             </p>
@@ -278,28 +330,46 @@ export function BenchmarksTab({
           <div className="hs-stat-card hs-stat-card-win">
             <div className="hs-stat-label">Tool Selection Accuracy (F1)</div>
             <div className="hs-stat-value hs-stat-value-win">
-              {firstEp ? formatPct(firstEp.toolF1Pct, 1) : '85.7%'} →{' '}
-              {lastEp ? formatPct(lastEp.toolF1Pct, 0) : '100%'}
+              {hasContinual
+                ? `${formatPct(firstEp?.toolF1Pct, 1)} → ${formatPct(lastEp?.toolF1Pct, 0)}`
+                : continualLoading
+                  ? 'Pending...'
+                  : '—'}
             </div>
-            <div className="hs-stat-sub">vs. {formatPct(vecF1, 0)} with static vector search</div>
+            <div className="hs-stat-sub">
+              {hasContinual ? `vs. ${formatPct(vecF1, 0)} with static vector search` : 'Awaiting continual evaluation results'}
+            </div>
           </div>
 
           <div className="hs-stat-card hs-stat-card-win">
             <div className="hs-stat-label">Agent Round-Trips</div>
             <div className="hs-stat-value hs-stat-value-win">
-              {firstEp ? Number(firstEp.meanRoundTrips).toFixed(1) : '2.5'} →{' '}
-              {lastEp ? Number(lastEp.meanRoundTrips).toFixed(1) : '1.0'} turns
+              {hasContinual
+                ? `${Number(firstEp?.meanRoundTrips).toFixed(1)} → ${Number(lastEp?.meanRoundTrips).toFixed(1)} turns`
+                : continualLoading
+                  ? 'Pending...'
+                  : '—'}
             </div>
-            <div className="hs-stat-sub">vs. 5.0 turns with static vector search</div>
+            <div className="hs-stat-sub">
+              {hasContinual && vecBase.meanRoundTrips !== undefined
+                ? `vs. ${Number(vecBase.meanRoundTrips).toFixed(1)} turns with static vector search`
+                : 'Awaiting continual evaluation results'}
+            </div>
           </div>
 
           <div className="hs-stat-card hs-stat-card-win">
             <div className="hs-stat-label">Prompt Tokens Needed</div>
             <div className="hs-stat-value hs-stat-value-win">
-              {formatNum(lastEp?.meanPromptTokens ?? 721)} tokens
+              {hasContinual && lastEp?.meanPromptTokens !== undefined
+                ? `${formatNum(lastEp.meanPromptTokens)} tokens`
+                : continualLoading
+                  ? 'Pending...'
+                  : '—'}
             </div>
             <div className="hs-stat-sub">
-              -{Number(lastEp?.tokenSavingsVsPreloadPct ?? 94.2).toFixed(1)}% vs. preloading all {cat.totalMcpTools} tools
+              {hasContinual && lastEp?.tokenSavingsVsPreloadPct !== undefined
+                ? `-${Number(lastEp.tokenSavingsVsPreloadPct).toFixed(1)}% vs. preloading all ${cat.totalMcpTools ?? '—'} tools`
+                : 'Awaiting continual evaluation results'}
             </div>
           </div>
         </div>
@@ -406,31 +476,40 @@ export function BenchmarksTab({
                 </thead>
                 <tbody>
                   <tr>
-                    <td>Preload all {cat.totalMcpTools} tools</td>
-                    <td>{formatPct(preloadF1, 1)}</td>
-                    <td>0%</td>
+                    <td>Preload all {cat.totalMcpTools ?? '—'} tools</td>
+                    <td>{hasContinual ? formatPct(preloadF1, 1) : '—'}</td>
+                    <td>{hasContinual && preloadBase.singleTurnAccuracyPct !== undefined ? formatPct(preloadBase.singleTurnAccuracyPct, 0) : '—'}</td>
                     <td>
-                      <span className="hs-tag hs-tag-fail">
-                        {formatPct(preloadBase.deprecatedToolPoisonPct, 0)}
-                      </span>
+                      {hasContinual && preloadBase.deprecatedToolPoisonPct !== undefined ? (
+                        <span className={`hs-tag ${Number(preloadBase.deprecatedToolPoisonPct) > 0 ? 'hs-tag-fail' : 'hs-tag-win'}`}>
+                          {formatPct(preloadBase.deprecatedToolPoisonPct, 0)}
+                        </span>
+                      ) : (
+                        <span className="hs-tag">—</span>
+                      )}
                     </td>
-                    <td>{Number(preloadBase.meanRoundTrips ?? 2.5).toFixed(1)}</td>
-                    <td>{formatNum(preloadBase.meanPromptTokens ?? cat.totalPreloadTokens)} tok</td>
+                    <td>{hasContinual && preloadBase.meanRoundTrips !== undefined ? Number(preloadBase.meanRoundTrips).toFixed(1) : '—'}</td>
+                    <td>{hasContinual && preloadBase.meanPromptTokens !== undefined ? `${formatNum(preloadBase.meanPromptTokens)} tok` : '—'}</td>
                   </tr>
                   <tr>
                     <td>Vector tool search</td>
-                    <td>{formatPct(vecF1, 1)}</td>
-                    <td>0%</td>
+                    <td>{hasContinual ? formatPct(vecF1, 1) : '—'}</td>
+                    <td>{hasContinual && vecBase.singleTurnAccuracyPct !== undefined ? formatPct(vecBase.singleTurnAccuracyPct, 0) : '—'}</td>
                     <td>
-                      <span className="hs-tag hs-tag-fail">
-                        {formatPct(vecBase.deprecatedToolPoisonPct, 0)}
-                      </span>
+                      {hasContinual && vecBase.deprecatedToolPoisonPct !== undefined ? (
+                        <span className={`hs-tag ${Number(vecBase.deprecatedToolPoisonPct) > 0 ? 'hs-tag-fail' : 'hs-tag-win'}`}>
+                          {formatPct(vecBase.deprecatedToolPoisonPct, 0)}
+                        </span>
+                      ) : (
+                        <span className="hs-tag">—</span>
+                      )}
                     </td>
-                    <td>{Number(vecBase.meanRoundTrips ?? 5).toFixed(1)}</td>
-                    <td>{formatNum(vecBase.meanPromptTokens)} tok</td>
+                    <td>{hasContinual && vecBase.meanRoundTrips !== undefined ? Number(vecBase.meanRoundTrips).toFixed(1) : '—'}</td>
+                    <td>{hasContinual && vecBase.meanPromptTokens !== undefined ? `${formatNum(vecBase.meanPromptTokens)} tok` : '—'}</td>
                   </tr>
                   {epochs.map((ep, idx) => {
                     const isLast = idx === epochs.length - 1;
+                    const epPoison = ep.deprecatedToolPoisonPct ?? ep.toolPoisoningPct;
                     return (
                       <tr key={ep.epoch} className={isLast ? 'hs-row-win' : ''}>
                         <td>
@@ -443,10 +522,16 @@ export function BenchmarksTab({
                         </td>
                         <td>{formatPct(ep.singleTurnAccuracyPct, 0)}</td>
                         <td>
-                          <span className="hs-tag hs-tag-win">0%</span>
+                          {epPoison !== undefined ? (
+                            <span className={`hs-tag ${Number(epPoison) === 0 ? 'hs-tag-win' : 'hs-tag-fail'}`}>
+                              {formatPct(epPoison, 0)}
+                            </span>
+                          ) : (
+                            <span className="hs-tag">—</span>
+                          )}
                         </td>
-                        <td>{Number(ep.meanRoundTrips ?? 1).toFixed(1)}</td>
-                        <td>{formatNum(ep.meanPromptTokens)} tok</td>
+                        <td>{ep.meanRoundTrips !== undefined ? Number(ep.meanRoundTrips).toFixed(1) : '—'}</td>
+                        <td>{ep.meanPromptTokens !== undefined ? `${formatNum(ep.meanPromptTokens)} tok` : '—'}</td>
                       </tr>
                     );
                   })}
@@ -465,7 +550,11 @@ export function BenchmarksTab({
           aria-expanded={showStressTest}
           onClick={() => setShowStressTest((v) => !v)}
         >
-          <span>Live HydraDB Throughput Test (64 concurrent OpenCypher queries)</span>
+          <span>
+            {loadTestResult?.simulated || loadTestResult?.mode === 'edge_snapshot'
+              ? 'HydraDB Throughput Snapshot (edge estimate)'
+              : 'Live HydraDB Throughput Test (64 concurrent OpenCypher queries)'}
+          </span>
           <span>{showStressTest ? 'Hide ▴' : 'Show ▾'}</span>
         </button>
 
@@ -473,7 +562,9 @@ export function BenchmarksTab({
           <div className="hs-disclosure-body">
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '1rem', flexWrap: 'wrap' }}>
               <p className="hs-section-desc" style={{ margin: 0 }}>
-                Runs 64 concurrent graph reads and writes across 8 parallel workers to measure HydraDB latency.
+                {loadTestResult?.simulated || loadTestResult?.mode === 'edge_snapshot'
+                  ? 'Edge mode runs a local sequential check and displays captured snapshot metrics rather than live parallel workers.'
+                  : 'Runs 64 concurrent graph reads and writes across 8 parallel workers to measure HydraDB latency.'}
               </p>
               <button
                 type="button"
@@ -518,7 +609,11 @@ export function BenchmarksTab({
                 <div className="hs-stat-card">
                   <div className="hs-stat-label">Tail Latency (P99)</div>
                   <div className="hs-stat-value">{Number(loadTestResult.p99Ms ?? 0).toFixed(1)}ms</div>
-                  <div className="hs-stat-sub">8 concurrent workers</div>
+                  <div className="hs-stat-sub">
+                    {loadTestResult.simulated || loadTestResult.mode === 'edge_snapshot'
+                      ? `Edge snapshot estimate (${loadTestResult.actualConcurrency ?? 1} sequential worker)`
+                      : `${loadTestResult.concurrency ?? 8} concurrent workers`}
+                  </div>
                 </div>
               </div>
             )}

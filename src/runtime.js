@@ -89,11 +89,39 @@ export async function createHydraScopeRuntime(options = {}) {
     let workspaceSnapshot = null;
     let workspaceWatcher = null;
     let watcherGeneration = 0;
+    let watchStartCancelSeq = 0;
+    let activeGraphRevision = 0;
     let lastDelta = null;
     let lastBrickOntologySnapshot = null;
     let lastBrickOntologyNamespace = null;
     let lastBrickOntologyMergeIntoRepo = true;
     let customDecisionMutations = [];
+
+    function resolveActiveNamespace() {
+        return lastBrickOntologySnapshot && lastBrickOntologyNamespace
+            ? lastBrickOntologyNamespace
+            : activeGraph?.namespace || runtimeNamespace;
+    }
+
+    function recordSyncResult(syncRes, fallbackLabel = 'HydraDB snapshot sync failed') {
+        if (syncRes?.ok) {
+            lastSync = syncRes.data;
+            return null;
+        }
+        const errMsg = String(syncRes?.error?.message || fallbackLabel);
+        lastSync = {
+            liveSynced: false,
+            mode: 'sync_failed',
+            error: errMsg
+        };
+        return errMsg;
+    }
+
+    function clearBrickOntologyState() {
+        lastBrickOntologySnapshot = null;
+        lastBrickOntologyNamespace = null;
+        lastBrickOntologyMergeIntoRepo = true;
+    }
 
     function getWatchStatus() {
         if (!workspaceWatcher) {
@@ -267,9 +295,7 @@ export async function createHydraScopeRuntime(options = {}) {
             nodes: activeGraph.nodes,
             edges: activeGraph.edges
         });
-        if (syncRes.ok) {
-            lastSync = syncRes.data;
-        }
+        recordSyncResult(syncRes);
     }
 
     let vectorIndex = await buildVectorIndex(activeGraph, {
@@ -293,6 +319,9 @@ export async function createHydraScopeRuntime(options = {}) {
         const graphSnap = activeGraph;
         const scenariosSnap = activeScenarios;
         const vecSnap = vectorIndex;
+        const syncSnap = lastSync;
+        const deltaSnap = lastDelta;
+        const watchSnap = getWatchStatus();
 
         const healthRes = await hydraClient.healthz();
         const hydraHealth = healthRes.ok
@@ -325,9 +354,9 @@ export async function createHydraScopeRuntime(options = {}) {
             edgeCount: graphSnap.edges.length,
             embeddingBackend: vecSnap.embeddingBackend,
             hydraHealth,
-            lastSync,
-            lastDelta,
-            watcher: getWatchStatus(),
+            lastSync: syncSnap,
+            lastDelta: deltaSnap,
+            watcher: watchSnap,
             scenarios: scenariosSnap.map((s) => ({
                 id: s.id,
                 category: s.category,
@@ -430,41 +459,97 @@ export async function createHydraScopeRuntime(options = {}) {
         effectiveAt
     } = {}) {
         return withMutationLock(async () => {
-            const res = await supersedeDecisionInGraph(activeGraph, {
+            const stagedActive = structuredClone(activeGraph);
+            const res = await supersedeDecisionInGraph(stagedActive, {
                 oldId,
                 newId,
                 title,
                 content,
                 governsIds,
                 effectiveAt,
-                hydraClient
+                hydraClient: null
             });
             if (!res.ok) return scrubSensitiveStrings(res);
 
-            customDecisionMutations.push({
+            const stagedBase = structuredClone(baseRepoGraph);
+            const baseRes = await supersedeDecisionInGraph(stagedBase, {
                 oldId,
-                newId: res.data?.newNode?.id || newId,
-                title: res.data?.newNode?.title || title,
+                newId,
+                title,
                 content,
-                governsIds: Array.isArray(governsIds) ? [...governsIds] : [],
-                effectiveAt: res.data?.effectiveAt || effectiveAt
+                governsIds,
+                effectiveAt,
+                hydraClient: null
             });
 
-            vectorIndex = await buildVectorIndex(activeGraph, {
+            const nextVectorIndex = await buildVectorIndex(stagedActive, {
                 preferOllama,
                 ollamaHost: options.ollamaEmbedHost ?? config.ollamaEmbedHost,
                 model: options.embedModel ?? config.embedModel
             });
-            baseRepoGraph = activeGraph;
+
+            const resolvedNewId = res.data?.newNode?.id || newId;
+            const resolvedTitle = res.data?.newNode?.title || title;
+            const resolvedEffectiveAt = res.data?.effectiveAt || effectiveAt;
+
+            if (hydraClient.isConfigured()) {
+                const fullRetiredNode = stagedActive.nodes.find((n) => n.id === res.data?.retiredNode?.id);
+                const nodesToWrite = [fullRetiredNode, res.data?.newNode].filter(Boolean);
+                const edgesToWrite = Array.isArray(res.data?.addedEdges) ? res.data.addedEdges : [];
+                try {
+                    const syncRes = await hydraClient.syncGraphSnapshot({
+                        nodes: nodesToWrite,
+                        edges: edgesToWrite
+                    });
+                    recordSyncResult(syncRes, 'HydraDB supersede sync failed');
+                    const payload = syncRes?.data && typeof syncRes.data === 'object' ? syncRes.data : syncRes;
+                    res.data.hydraSync = {
+                        liveSynced: Boolean(syncRes?.ok !== false && (payload?.liveSynced ?? true)),
+                        mode: payload?.mode || (syncRes?.ok ? 'hydradb-v0.4.0' : 'sync_failed'),
+                        nodesWritten: payload?.nodesWritten ?? nodesToWrite.length,
+                        edgesWritten: payload?.edgesWritten ?? edgesToWrite.length,
+                        latencyMs: Number(payload?.latencyMs ?? 0),
+                        ...(!syncRes?.ok ? { fallbackReason: String(syncRes?.error?.message || 'HydraDB sync failed') } : {})
+                    };
+                } catch (err) {
+                    const msg = String(err?.message || 'HydraDB supersede sync failed');
+                    lastSync = { liveSynced: false, mode: 'sync_failed', error: msg };
+                    res.data.hydraSync = {
+                        liveSynced: false,
+                        mode: 'fallback-mirror',
+                        latencyMs: 0,
+                        fallbackReason: msg
+                    };
+                }
+            }
+
+            customDecisionMutations.push({
+                oldId,
+                newId: resolvedNewId,
+                title: resolvedTitle,
+                content,
+                governsIds: Array.isArray(governsIds) ? [...governsIds] : [],
+                effectiveAt: resolvedEffectiveAt
+            });
+
+            baseRepoGraph = baseRes.ok ? stagedBase : baseRepoGraph;
+            activeGraph = stagedActive;
+            vectorIndex = nextVectorIndex;
+            activeGraphRevision += 1;
+
             if (selfGraphAdapter) {
-                const resolvedNewId = res.data?.newNode?.id || newId;
                 const addedGoverns = (res.data?.addedEdges || []).filter((e) => e.type === 'GOVERNS' && e.to && e.to !== resolvedNewId);
-                for (const edge of addedGoverns) {
-                    await selfGraphAdapter.recordActiveRule({
-                        targetLogicalId: edge.to,
-                        decisionLogicalId: resolvedNewId,
-                        title: res.data?.newNode?.title || title,
-                        effectiveAt: res.data?.effectiveAt || effectiveAt || null
+                if (addedGoverns.length > 0) {
+                    await withSelfGraphLock(async () => {
+                        if (!selfGraphAdapter) return;
+                        for (const edge of addedGoverns) {
+                            await selfGraphAdapter.recordActiveRule({
+                                targetLogicalId: edge.to,
+                                decisionLogicalId: resolvedNewId,
+                                title: resolvedTitle,
+                                effectiveAt: resolvedEffectiveAt || null
+                            });
+                        }
                     });
                 }
             }
@@ -573,7 +658,7 @@ export async function createHydraScopeRuntime(options = {}) {
                 upsertEdges: activeDiff.addedEdges,
                 removeNodeIds: activeDiff.removedNodeIds,
                 removeNodes,
-                namespace: lastBrickOntologyNamespace || runtimeNamespace
+                namespace: resolveActiveNamespace()
             });
             if (syncRes.ok) {
                 lastSync = syncRes.data;
@@ -581,12 +666,7 @@ export async function createHydraScopeRuntime(options = {}) {
                     syncError = String(syncRes.data.fallbackReason);
                 }
             } else {
-                syncError = String(syncRes.error?.message || 'HydraDB delta sync failed');
-                lastSync = {
-                    liveSynced: false,
-                    mode: 'sync_failed',
-                    error: syncError
-                };
+                syncError = recordSyncResult(syncRes, 'HydraDB delta sync failed');
             }
         }
 
@@ -606,6 +686,7 @@ export async function createHydraScopeRuntime(options = {}) {
                 ? BENCHMARK_SCENARIOS.slice()
                 : buildDynamicScenariosForGraph(nextActiveGraph);
         vectorIndex = nextVectorIndex;
+        activeGraphRevision += 1;
 
         lastDelta = {
             mode,
@@ -658,43 +739,40 @@ export async function createHydraScopeRuntime(options = {}) {
         targetDir,
         { allowExternalPaths = false, debounceMs = 250, maxFiles } = {}
     ) {
-        const detached = detachWatchingSync();
-        if (detached) {
-            await detached.stop();
-        }
-        return withMutationLock(async () => {
-            if (maxFiles !== undefined) {
-                const parsedMax = Number(maxFiles);
-                if (
-                    maxFiles === null ||
-                    typeof maxFiles === 'boolean' ||
-                    typeof maxFiles === 'object' ||
-                    !Number.isInteger(parsedMax) ||
-                    parsedMax < 1 ||
-                    parsedMax > 4000
-                ) {
-                    return errorEnvelope(
-                        'INVALID_MAX_FILES',
-                        'maxFiles must be an integer between 1 and 4000.',
-                        null,
-                        'hydrascope.ingest_dir'
-                    );
-                }
-            }
-            const cleanTarget = String(targetDir || '').trim();
-            if (!cleanTarget) {
+        if (maxFiles !== undefined) {
+            const parsedMax = Number(maxFiles);
+            if (
+                maxFiles === null ||
+                typeof maxFiles === 'boolean' ||
+                typeof maxFiles === 'object' ||
+                !Number.isInteger(parsedMax) ||
+                parsedMax < 1 ||
+                parsedMax > 4000
+            ) {
                 return errorEnvelope(
-                    'INVALID_TARGET_DIR',
-                    'A non-empty target directory path is required to start watching.',
+                    'INVALID_MAX_FILES',
+                    'maxFiles must be an integer between 1 and 4000.',
                     null,
-                    'hydrascope.watch'
+                    'hydrascope.ingest_dir'
                 );
             }
-            const resolved = resolveContainedDirectory(cleanTarget, allowExternalPaths);
-            if (!resolved.ok) return resolved.error;
+        }
+        const cleanTarget = String(targetDir || '').trim();
+        if (!cleanTarget) {
+            return errorEnvelope(
+                'INVALID_TARGET_DIR',
+                'A non-empty target directory path is required to start watching.',
+                null,
+                'hydrascope.watch'
+            );
+        }
+        const resolved = resolveContainedDirectory(cleanTarget, allowExternalPaths);
+        if (!resolved.ok) return resolved.error;
 
-            detachWatchingSync();
+        const myCancelSeq = watchStartCancelSeq;
+        let detachedToStop = null;
 
+        const result = await withMutationLock(async () => {
             if (!workspaceSnapshot || workspaceSnapshot.resolvedRoot !== resolved.realTarget) {
                 const snapRes = createWorkspaceSnapshot(resolved.realTarget, {
                     rejectSymlinkRoot: !allowExternalPaths,
@@ -704,29 +782,43 @@ export async function createHydraScopeRuntime(options = {}) {
                 if (!snapRes.ok) {
                     return scrubSensitiveStrings(snapRes);
                 }
-                workspaceSnapshot = snapRes.data.snapshot;
-                customDecisionMutations = [];
                 const nextGraph = autoHtml(snapRes.data.graph, resolved.realTarget);
                 if (hydraClient.isConfigured()) {
                     const syncRes = await hydraClient.syncGraphSnapshot({
                         nodes: nextGraph.nodes,
-                        edges: nextGraph.edges
+                        edges: nextGraph.edges,
+                        namespace: runtimeNamespace
                     });
-                    if (syncRes.ok) lastSync = syncRes.data;
+                    recordSyncResult(syncRes);
                 }
-                vectorIndex = await buildVectorIndex(nextGraph, {
+                const nextVectorIndex = await buildVectorIndex(nextGraph, {
                     preferOllama,
                     ollamaHost: options.ollamaEmbedHost ?? config.ollamaEmbedHost,
                     model: options.embedModel ?? config.embedModel
                 });
+                workspaceSnapshot = snapRes.data.snapshot;
+                customDecisionMutations = [];
+                lastDelta = null;
+                clearBrickOntologyState();
                 baseRepoGraph = nextGraph;
                 activeGraph = nextGraph;
+                vectorIndex = nextVectorIndex;
                 activeScenarios =
                     nextGraph.workspaceName === 'fintech-core'
                         ? BENCHMARK_SCENARIOS.slice()
                         : buildDynamicScenariosForGraph(nextGraph);
+                activeGraphRevision += 1;
             }
 
+            if (myCancelSeq !== watchStartCancelSeq) {
+                return scrubSensitiveStrings(
+                    okEnvelope('hydrascope.watch', 'Workspace watcher startup cancelled by stop request.', {
+                        watcher: getWatchStatus()
+                    })
+                );
+            }
+
+            detachedToStop = detachWatchingSync();
             const status = startWatcherForTarget(resolved.realTarget, debounceMs);
             return scrubSensitiveStrings(
                 okEnvelope(
@@ -736,9 +828,15 @@ export async function createHydraScopeRuntime(options = {}) {
                 )
             );
         });
+
+        if (detachedToStop) {
+            await detachedToStop.stop();
+        }
+        return result;
     }
 
     async function stopWatching() {
+        watchStartCancelSeq += 1;
         const detached = detachWatchingSync();
         if (detached) {
             await detached.stop();
@@ -805,12 +903,13 @@ export async function createHydraScopeRuntime(options = {}) {
                     const index = await buildVectorIndex(next, { preferOllama: false });
                     if (hydraClient.isConfigured()) {
                         const synced = await hydraClient.syncGraphSnapshot({ nodes: next.nodes, edges: next.edges });
-                        if (synced.ok) lastSync = synced.data;
+                        recordSyncResult(synced);
                     }
                     baseRepoGraph = graph;
                     activeGraph = next;
                     vectorIndex = index;
                     activeScenarios = buildDynamicScenariosForGraph(next);
+                    activeGraphRevision += 1;
                     return okEnvelope('hydrascope.ingest_html', 'Indexed HTML surfaces',
                         { nodeCount: next.nodes.length, edgeCount: next.edges.length });
                 }
@@ -827,44 +926,31 @@ export async function createHydraScopeRuntime(options = {}) {
         targetDir,
         { allowExternalPaths = false, maxFiles, watch = false, debounceMs = 250, changedPaths, deletedPaths } = {}
     ) {
-        const cleanTargetOuter = String(targetDir || '').trim();
-        const isDeltaAttempt =
-            (Array.isArray(changedPaths) && changedPaths.length > 0) ||
-            (Array.isArray(deletedPaths) && deletedPaths.length > 0);
-        if (!cleanTargetOuter || cleanTargetOuter === 'reset' || !isDeltaAttempt) {
-            const detachedOuter = detachWatchingSync();
-            if (detachedOuter) {
-                await detachedOuter.stop();
+        if (maxFiles !== undefined) {
+            const parsedMax = Number(maxFiles);
+            if (
+                maxFiles === null ||
+                typeof maxFiles === 'boolean' ||
+                typeof maxFiles === 'object' ||
+                !Number.isInteger(parsedMax) ||
+                parsedMax < 1 ||
+                parsedMax > 4000
+            ) {
+                return errorEnvelope(
+                    'INVALID_MAX_FILES',
+                    'maxFiles must be an integer between 1 and 4000.',
+                    null,
+                    'hydrascope.ingest_dir'
+                );
             }
         }
-        return withMutationLock(async () => {
-            if (maxFiles !== undefined) {
-                const parsedMax = Number(maxFiles);
-                if (
-                    maxFiles === null ||
-                    typeof maxFiles === 'boolean' ||
-                    typeof maxFiles === 'object' ||
-                    !Number.isInteger(parsedMax) ||
-                    parsedMax < 1 ||
-                    parsedMax > 4000
-                ) {
-                    return errorEnvelope(
-                        'INVALID_MAX_FILES',
-                        'maxFiles must be an integer between 1 and 4000.',
-                        null,
-                        'hydrascope.ingest_dir'
-                    );
-                }
-            }
-            const cleanTarget = String(targetDir || '').trim();
-            if (!cleanTarget || cleanTarget === 'reset') {
-                detachWatchingSync();
-                workspaceSnapshot = null;
-                lastDelta = null;
-                lastBrickOntologySnapshot = null;
-                lastBrickOntologyNamespace = null;
-                customDecisionMutations = [];
 
+        const cleanTarget = String(targetDir || '').trim();
+        const myCancelSeq = watchStartCancelSeq;
+        let detachedToStop = null;
+
+        if (!cleanTarget || cleanTarget === 'reset') {
+            const resetResult = await withMutationLock(async () => {
                 const nextGraph = compileArtifactsToGraph(FINTECH_BENCHMARK_CORPUS, {
                     workspaceName: 'fintech-core'
                 });
@@ -872,19 +958,27 @@ export async function createHydraScopeRuntime(options = {}) {
                 if (hydraClient.isConfigured()) {
                     const syncRes = await hydraClient.syncGraphSnapshot({
                         nodes: nextGraph.nodes,
-                        edges: nextGraph.edges
+                        edges: nextGraph.edges,
+                        namespace: runtimeNamespace
                     });
-                    if (syncRes.ok) lastSync = syncRes.data;
+                    recordSyncResult(syncRes);
                 }
                 const nextVectorIndex = await buildVectorIndex(nextGraph, {
                     preferOllama,
                     ollamaHost: options.ollamaEmbedHost ?? config.ollamaEmbedHost,
                     model: options.embedModel ?? config.embedModel
                 });
+
+                detachedToStop = detachWatchingSync();
+                workspaceSnapshot = null;
+                lastDelta = null;
+                clearBrickOntologyState();
+                customDecisionMutations = [];
                 activeGraph = nextGraph;
                 baseRepoGraph = nextGraph;
                 activeScenarios = nextScenarios;
                 vectorIndex = nextVectorIndex;
+                activeGraphRevision += 1;
 
                 return okEnvelope('hydrascope.ingest_dir', 'Reset workspace to 18-artifact FinTech benchmark graph.', {
                     ...(activeGraph.htmlDiscoveryErrors ? { htmlDiscoveryErrors: activeGraph.htmlDiscoveryErrors } : {}),
@@ -894,21 +988,28 @@ export async function createHydraScopeRuntime(options = {}) {
                     totalRepoTokens: activeGraph.totalRepoTokens,
                     watcher: getWatchStatus()
                 });
+            });
+            if (detachedToStop) {
+                await detachedToStop.stop();
             }
+            return resetResult;
+        }
 
-            const resolved = resolveContainedDirectory(cleanTarget, allowExternalPaths);
-            if (!resolved.ok) return resolved.error;
-            const { realRoot, realTarget } = resolved;
+        const resolved = resolveContainedDirectory(cleanTarget, allowExternalPaths);
+        if (!resolved.ok) return resolved.error;
+        const { realRoot, realTarget } = resolved;
 
-            const hasDeltaArgs =
-                (Array.isArray(changedPaths) && changedPaths.length > 0) ||
-                (Array.isArray(deletedPaths) && deletedPaths.length > 0);
+        const hasDeltaArgs =
+            (Array.isArray(changedPaths) && changedPaths.length > 0) ||
+            (Array.isArray(deletedPaths) && deletedPaths.length > 0);
+
+        const result = await withMutationLock(async () => {
             if (hasDeltaArgs && workspaceSnapshot && workspaceSnapshot.resolvedRoot === realTarget) {
                 const deltaRes = await executeDeltaLocked({
                     changedPaths: Array.isArray(changedPaths) ? changedPaths : [],
                     deletedPaths: Array.isArray(deletedPaths) ? deletedPaths : []
                 });
-                if (watch && !getWatchStatus().active) {
+                if (watch && !getWatchStatus().active && myCancelSeq === watchStartCancelSeq) {
                     startWatcherForTarget(realTarget, debounceMs);
                 }
                 if (deltaRes.ok) {
@@ -926,10 +1027,6 @@ export async function createHydraScopeRuntime(options = {}) {
                 return deltaRes;
             }
 
-            detachWatchingSync();
-            customDecisionMutations = [];
-            lastDelta = null;
-
             const snapRes = createWorkspaceSnapshot(realTarget, {
                 rejectSymlinkRoot: !allowExternalPaths,
                 workspaceRoot: realRoot,
@@ -943,7 +1040,6 @@ export async function createHydraScopeRuntime(options = {}) {
                 workspaceSnapshot?.resolvedRoot === realTarget && Array.isArray(baseRepoGraph.manualHtmlPaths)
                     ? baseRepoGraph.manualHtmlPaths
                     : [];
-            workspaceSnapshot = snapRes.data.snapshot;
             const nextGraph = autoHtml(snapRes.data.graph, realTarget, prevManualHtmlPaths);
             const nextScenarios =
                 nextGraph.workspaceName === 'fintech-core'
@@ -953,9 +1049,10 @@ export async function createHydraScopeRuntime(options = {}) {
             if (hydraClient.isConfigured()) {
                 const syncRes = await hydraClient.syncGraphSnapshot({
                     nodes: nextGraph.nodes,
-                    edges: nextGraph.edges
+                    edges: nextGraph.edges,
+                    namespace: runtimeNamespace
                 });
-                if (syncRes.ok) lastSync = syncRes.data;
+                recordSyncResult(syncRes);
             }
             const nextVectorIndex = await buildVectorIndex(nextGraph, {
                 preferOllama,
@@ -963,12 +1060,18 @@ export async function createHydraScopeRuntime(options = {}) {
                 model: options.embedModel ?? config.embedModel
             });
 
+            detachedToStop = detachWatchingSync();
+            workspaceSnapshot = snapRes.data.snapshot;
+            customDecisionMutations = [];
+            lastDelta = null;
+            clearBrickOntologyState();
             activeGraph = nextGraph;
             baseRepoGraph = nextGraph;
             activeScenarios = nextScenarios;
             vectorIndex = nextVectorIndex;
+            activeGraphRevision += 1;
 
-            if (watch) {
+            if (watch && myCancelSeq === watchStartCancelSeq) {
                 startWatcherForTarget(realTarget, debounceMs);
             }
 
@@ -985,48 +1088,128 @@ export async function createHydraScopeRuntime(options = {}) {
                 }
             );
         });
+
+        if (detachedToStop) {
+            await detachedToStop.stop();
+        }
+        return result;
     }
 
     let selfGraphAdapter = null;
+    let selfGraphInitPromise = null;
     let selfGraphSyncedGraph = null;
+    let selfGraphSyncedRevision = -1;
+    let selfGraphGeneration = 0;
+    let selfGraphSyncChain = Promise.resolve();
 
-    async function ensureSelfGraphAdapter() {
-        if (!selfGraphAdapter) {
-            const boltUri = options.selfGraphBoltUri ?? config.hydraBoltUri;
-            selfGraphAdapter = await createHydraScopeSelfGraphAdapter({
-                backend: options.selfGraphBackend || config.selfGraphBackend || (boltUri ? 'hydradb' : 'kuzu'),
-                kuzuPath: options.selfGraphKuzuPath || config.selfGraphKuzuPath || null,
-                boltUri: boltUri || null,
-                boltToken: options.selfGraphBoltToken ?? config.hydraToken ?? null,
-                namespace: options.hydraNamespace ?? config.hydraNamespace
+    function withSelfGraphLock(fn) {
+        const next = selfGraphSyncChain.then(fn, fn);
+        selfGraphSyncChain = next.then(
+            () => undefined,
+            () => undefined
+        );
+        return next;
+    }
+
+    async function getOrInitSelfGraphAdapter() {
+        if (selfGraphAdapter) return selfGraphAdapter;
+        if (!selfGraphInitPromise) {
+            const myGen = selfGraphGeneration;
+            const initPromise = (async () => {
+                const boltUri = options.selfGraphBoltUri ?? config.hydraBoltUri;
+                const adapter = await createHydraScopeSelfGraphAdapter({
+                    backend: options.selfGraphBackend || config.selfGraphBackend || (boltUri ? 'hydradb' : 'kuzu'),
+                    kuzuPath: options.selfGraphKuzuPath || config.selfGraphKuzuPath || null,
+                    boltUri: boltUri || null,
+                    boltToken: options.selfGraphBoltToken ?? config.hydraToken ?? null,
+                    namespace: options.hydraNamespace ?? config.hydraNamespace
+                });
+                if (myGen !== selfGraphGeneration) {
+                    await adapter.close();
+                    throw new Error('SelfGraph adapter closed during initialization.');
+                }
+                selfGraphAdapter = adapter;
+                return adapter;
+            })().catch((err) => {
+                if (selfGraphInitPromise === initPromise) {
+                    selfGraphInitPromise = null;
+                }
+                throw err;
             });
+            selfGraphInitPromise = initPromise;
         }
-        if (selfGraphSyncedGraph !== activeGraph) {
-            await selfGraphAdapter.syncHydraScopeGraph(activeGraph);
-            selfGraphSyncedGraph = activeGraph;
+        return selfGraphInitPromise;
+    }
+
+    async function syncSelfGraphIfNeededLocked(adapter) {
+        const maxRetries = 3;
+        for (let attempt = 0; attempt < maxRetries; attempt += 1) {
+            const graphToSync = activeGraph;
+            const baseToSync = baseRepoGraph;
+            const revisionToSync = activeGraphRevision;
+            const namespaceToSync = resolveActiveNamespace();
+            if (selfGraphSyncedGraph === graphToSync && selfGraphSyncedRevision === revisionToSync) {
+                return {
+                    graph: graphToSync,
+                    baseRepoGraph: baseToSync,
+                    revision: revisionToSync,
+                    namespace: namespaceToSync
+                };
+            }
+            await adapter.syncHydraScopeGraph(graphToSync);
+            if (selfGraphAdapter !== adapter) {
+                throw new Error('SelfGraph adapter was closed during synchronization.');
+            }
+            selfGraphSyncedGraph = graphToSync;
+            selfGraphSyncedRevision = revisionToSync;
+            if (activeGraph === graphToSync && activeGraphRevision === revisionToSync) {
+                return {
+                    graph: graphToSync,
+                    baseRepoGraph: baseToSync,
+                    revision: revisionToSync,
+                    namespace: namespaceToSync
+                };
+            }
         }
-        return selfGraphAdapter;
+        return {
+            graph: selfGraphSyncedGraph,
+            baseRepoGraph,
+            revision: selfGraphSyncedRevision,
+            namespace: resolveActiveNamespace()
+        };
     }
 
     async function selfGraphStatus() {
-        const adapter = await ensureSelfGraphAdapter();
-        return adapter.getStatus();
+        return withSelfGraphLock(async () => {
+            const adapter = await getOrInitSelfGraphAdapter();
+            await syncSelfGraphIfNeededLocked(adapter);
+            return adapter.getStatus();
+        });
     }
 
     async function selfGraphRetrieve({ query, asOf = null, knownAt = null, budgetTokens = 900, depth = 3, strategy = 'ppr' } = {}) {
-        const adapter = await ensureSelfGraphAdapter();
-        return adapter.retrievePpr({ query, asOf, knownAt, budgetTokens, depth, strategy });
+        return withSelfGraphLock(async () => {
+            const adapter = await getOrInitSelfGraphAdapter();
+            await syncSelfGraphIfNeededLocked(adapter);
+            return adapter.retrievePpr({ query, asOf, knownAt, budgetTokens, depth, strategy });
+        });
     }
 
     async function selfGraphDiff({ since, until = null } = {}) {
-        const adapter = await ensureSelfGraphAdapter();
-        return adapter.diffWindow({ since, until });
+        return withSelfGraphLock(async () => {
+            const adapter = await getOrInitSelfGraphAdapter();
+            await syncSelfGraphIfNeededLocked(adapter);
+            return adapter.diffWindow({ since, until });
+        });
     }
 
     async function closeSelfGraph() {
+        selfGraphGeneration += 1;
         const current = selfGraphAdapter;
         selfGraphAdapter = null;
+        selfGraphInitPromise = null;
         selfGraphSyncedGraph = null;
+        selfGraphSyncedRevision = -1;
         if (current) {
             await current.close();
         }
@@ -1035,19 +1218,34 @@ export async function createHydraScopeRuntime(options = {}) {
     function ingestBrickOntology(snapshot = {}, { mergeIntoActiveRepo = true, namespace } = {}) {
         return withMutationLock(async () => {
             const targetNamespace = namespace || runtimeNamespace;
+            const targetWorkspaceName = mergeIntoActiveRepo
+                ? activeGraph?.workspaceName || 'brick-exchange-ontology'
+                : snapshot?.workspaceName || 'brick-exchange-ontology';
             const compiled = compileExchangeSnapshotToHydraGraph(snapshot, {
-                workspaceName: activeGraph?.workspaceName || 'brick-exchange-ontology',
+                workspaceName: targetWorkspaceName,
                 namespace: targetNamespace
             });
             if (!compiled.ok) return scrubSensitiveStrings(compiled);
 
             let nextGraph = compiled.data;
+            let nextScenarios = buildDynamicScenariosForGraph(nextGraph);
             if (mergeIntoActiveRepo && baseRepoGraph) {
                 const merged = mergeOntologyIntoRepoGraph(baseRepoGraph, compiled.data, {
                     namespace: targetNamespace
                 });
                 if (!merged.ok) return scrubSensitiveStrings(merged);
                 nextGraph = merged.data;
+                for (const mut of customDecisionMutations) {
+                    const mutRes = await supersedeDecisionInGraph(nextGraph, {
+                        ...mut,
+                        hydraClient: null
+                    });
+                    if (!mutRes.ok) continue;
+                }
+                nextScenarios =
+                    nextGraph.workspaceName === 'fintech-core'
+                        ? BENCHMARK_SCENARIOS.slice()
+                        : activeScenarios;
             }
 
             if (hydraClient.isConfigured()) {
@@ -1056,10 +1254,10 @@ export async function createHydraScopeRuntime(options = {}) {
                     edges: nextGraph.edges,
                     namespace: targetNamespace
                 });
-                if (syncRes.ok) lastSync = syncRes.data;
+                recordSyncResult(syncRes);
             }
 
-            vectorIndex = await buildVectorIndex(nextGraph, {
+            const nextVectorIndex = await buildVectorIndex(nextGraph, {
                 preferOllama,
                 ollamaHost: options.ollamaEmbedHost ?? config.ollamaEmbedHost,
                 model: options.embedModel ?? config.embedModel
@@ -1068,6 +1266,9 @@ export async function createHydraScopeRuntime(options = {}) {
             lastBrickOntologyNamespace = targetNamespace;
             lastBrickOntologyMergeIntoRepo = Boolean(mergeIntoActiveRepo);
             activeGraph = nextGraph;
+            activeScenarios = nextScenarios;
+            vectorIndex = nextVectorIndex;
+            activeGraphRevision += 1;
 
             return scrubSensitiveStrings(
                 okEnvelope(
@@ -1096,11 +1297,13 @@ export async function createHydraScopeRuntime(options = {}) {
         maxHops = 2,
         namespace
     } = {}) {
+        const graphSnap = activeGraph;
+        const baseSnap = baseRepoGraph;
         const targetNamespace =
-            namespace || (!snapshot && activeGraph?.namespace ? activeGraph.namespace : runtimeNamespace);
+            namespace || (!snapshot && graphSnap?.namespace ? graphSnap.namespace : runtimeNamespace);
         const res = await syncAndQueryBrickOntology({
-            snapshot: snapshot || activeGraph,
-            baseRepoGraph: mergeIntoActiveRepo ? baseRepoGraph : null,
+            snapshot: snapshot || graphSnap,
+            baseRepoGraph: mergeIntoActiveRepo ? baseSnap : null,
             query,
             targetStack,
             targetChannel,
@@ -1112,6 +1315,78 @@ export async function createHydraScopeRuntime(options = {}) {
             syncToHydra: false
         });
         return scrubSensitiveStrings(res);
+    }
+
+    async function traverseWithOntology({
+        query,
+        asOf = null,
+        knownAt = null,
+        tokenBudget = 900,
+        maxHops = 3,
+        engine = 'hydradb',
+        targetStack = null,
+        targetChannel = null,
+        requiredPorts = [],
+        mergeIntoActiveRepo = true,
+        namespace
+    } = {}) {
+        const useSelfGraph = String(engine || '').trim().toLowerCase() === 'selfgraph';
+        let view;
+        let travRes;
+        if (useSelfGraph) {
+            const sgOutcome = await withSelfGraphLock(async () => {
+                const adapter = await getOrInitSelfGraphAdapter();
+                const synced = await syncSelfGraphIfNeededLocked(adapter);
+                const r = await adapter.retrievePpr({
+                    query,
+                    asOf,
+                    knownAt,
+                    budgetTokens: tokenBudget,
+                    depth: maxHops,
+                    strategy: 'ppr'
+                });
+                return { synced, res: r };
+            });
+            view = sgOutcome.synced;
+            travRes = scrubSensitiveStrings(sgOutcome.res);
+        } else {
+            view = {
+                graph: activeGraph,
+                baseRepoGraph,
+                revision: activeGraphRevision,
+                namespace: resolveActiveNamespace()
+            };
+            travRes = scrubSensitiveStrings(
+                await traverseStructuralContext(view.graph, {
+                    query,
+                    asOf,
+                    tokenBudget,
+                    maxHops,
+                    hydraClient
+                })
+            );
+        }
+
+        if (!travRes.ok) {
+            return { traversal: travRes, ontology: null, graphRevision: view.revision };
+        }
+
+        const ontRes = scrubSensitiveStrings(
+            await syncAndQueryBrickOntology({
+                snapshot: view.graph,
+                baseRepoGraph: mergeIntoActiveRepo ? view.baseRepoGraph : null,
+                query,
+                targetStack,
+                targetChannel,
+                requiredPorts,
+                asOf,
+                maxHops: Math.min(2, maxHops),
+                hydraClient,
+                namespace: namespace || view.namespace,
+                syncToHydra: false
+            })
+        );
+        return { traversal: travRes, ontology: ontRes, graphRevision: view.revision };
     }
 
     async function syncMetricGraph(input = {}, { verifyMetricKeys = [] } = {}) {
@@ -1162,9 +1437,11 @@ export async function createHydraScopeRuntime(options = {}) {
 
     return Object.freeze({
         getGraph: () => scrubSensitiveStrings(activeGraph),
+        getGraphRevision: () => activeGraphRevision,
         getState,
         checkAnswerable,
         traverse,
+        traverseWithOntology,
         compare,
         runBenchmark,
         runContinualEval,

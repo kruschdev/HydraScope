@@ -299,10 +299,14 @@ export default function CompareTab({
     return { primaryPresets: primary, extraPresets: extra };
   }, [scenarios]);
 
-  const activeScenario = useMemo(
-    () => scenarios.find((s) => s.id === selectedScenarioId) || null,
-    [scenarios, selectedScenarioId]
-  );
+  const activeScenario = useMemo(() => {
+    if (!selectedScenarioId) return null;
+    const found = scenarios.find((s) => s.id === selectedScenarioId) || null;
+    if (!found) return null;
+    const trimmedInput = String(queryInput || '').trim();
+    if (trimmedInput && trimmedInput !== String(found.query || '').trim()) return null;
+    return found;
+  }, [scenarios, selectedScenarioId, queryInput]);
 
   const vectorData = arenaResult?.vector || {};
   const hydraData = arenaResult?.hydra || {};

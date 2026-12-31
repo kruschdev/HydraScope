@@ -397,6 +397,13 @@ export async function buildServer({
                     ctx.sendJson(400, errorEnvelope('QUERY_REQUIRED', 'Field "query" is required.', null, 'hydrascope.selfgraph_retrieve'));
                     return;
                 }
+                if (prompt.length > MAX_QUERY_CHARS) {
+                    ctx.sendJson(
+                        400,
+                        errorEnvelope('QUERY_TOO_LONG', `Field "query" exceeds ${MAX_QUERY_CHARS} characters.`, null, 'hydrascope.selfgraph_retrieve')
+                    );
+                    return;
+                }
                 recordBoundedEvent(`selfgraph:retrieve:${prompt.slice(0, 48)}`);
                 const res = await runtime.selfGraphRetrieve({
                     query: prompt,

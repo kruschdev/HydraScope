@@ -141,4 +141,15 @@ test('hydrascope metrics + SSE stream smoke flow', async (t) => {
     assert.ok(pairKeys.includes('acmedav:acmedev:hamming_1'));
     assert.ok(pairKeys.includes('hydradb:hydradb_cluster:containment'));
     assert.ok(!pairKeys.some((k) => k.includes('3060') || k.includes('3070')));
+
+    // /api/selfgraph/retrieve enforces MAX_QUERY_CHARS (HTTP 400 QUERY_TOO_LONG)
+    const longSelfGraphRes = await fetch(`${baseUrl}/api/selfgraph/retrieve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: 'a'.repeat(1005) })
+    });
+    assert.equal(longSelfGraphRes.status, 400);
+    const longSelfGraphBody = await longSelfGraphRes.json();
+    assert.equal(longSelfGraphBody.ok, false);
+    assert.equal(longSelfGraphBody.error?.code, 'QUERY_TOO_LONG');
 });

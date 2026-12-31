@@ -18,7 +18,12 @@ function roundVec(vec) {
 
 const fintechGraph = compileArtifactsToGraph(FINTECH_BENCHMARK_CORPUS, { workspaceName: 'fintech-core' });
 const selfSrcCompiled = compileDirectoryToGraph(path.join(ROOT_DIR, 'src'), { workspaceName: 'hydrascope-src' });
-const selfSrcGraph = selfSrcCompiled.ok ? selfSrcCompiled.data : fintechGraph;
+if (!selfSrcCompiled.ok) {
+    throw new Error(
+        `Failed to compile ./src for edge snapshot: ${selfSrcCompiled.error?.code || 'COMPILE_ERROR'} ${selfSrcCompiled.error?.message || ''}`.trim()
+    );
+}
+const selfSrcGraph = selfSrcCompiled.data;
 
 let fintechVectors1024 = null;
 const queryVectors1024 = Object.create(null);

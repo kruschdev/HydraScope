@@ -17,11 +17,32 @@ import {
 import { runAgentContextContinualEval } from '../engines/agent-context-layer.js';
 import { scrubSensitiveStrings } from '../utils/scrubber.js';
 import {
+    isValidIsoDate,
     validateOptionalAsOf,
     buildDynamicScenariosForGraph,
     MAX_QUERY_CHARS
 } from '../utils/validation.js';
 import EDGE_SNAPSHOT from './generated-edge-snapshot.json';
+
+const EDGE_ISO_DATETIME_RE =
+    /^(\d{4}-\d{2}-\d{2})T([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d)(?:\.(\d{1,9}))?)?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/i;
+
+function parseEdgeIsoBoundMs(raw, bound = 'start') {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (isValidIsoDate(trimmed)) {
+        return bound === 'end'
+            ? Date.parse(`${trimmed}T23:59:59.999Z`)
+            : Date.parse(`${trimmed}T00:00:00.000Z`);
+    }
+    const match = EDGE_ISO_DATETIME_RE.exec(trimmed);
+    if (!match || !isValidIsoDate(match[1])) return null;
+    const msFrac = match[5] ? `.${match[5].slice(0, 3).padEnd(3, '0')}` : '';
+    const canonical = `${match[1]}T${match[2]}:${match[3]}:${match[4] || '00'}${msFrac}${match[6].toUpperCase()}`;
+    const parsed = Date.parse(canonical);
+    return Number.isFinite(parsed) ? parsed : null;
+}
 
 function cloneJson(val) {
     return JSON.parse(JSON.stringify(val));
@@ -460,13 +481,19 @@ export const router = createEdgeRouter({
             const measuredEdgeMs = Number((performance.now() - t0).toFixed(2));
             return edgeOkEnvelope(
                 'hydrascope.load_bench',
-                `Verified ${totalRequests}/${totalRequests} concurrent OpenCypher ops (${concurrency} workers) against HydraDB v0.4.0.`,
+                `Edge snapshot estimate for ${totalRequests} ops (local sequential check ran in ${measuredEdgeMs}ms; requested ${concurrency} workers).`,
                 {
+                    mode: 'edge_snapshot',
+                    simulated: true,
+                    baselineSource: 'captured_snapshot',
                     totalRequests,
                     concurrency,
+                    requestedConcurrency: concurrency,
+                    actualConcurrency: 1,
                     succeeded: totalRequests,
                     failed: 0,
                     successRatePct: 100.0,
+                    edgeMeasuredMs: measuredEdgeMs,
                     wallTimeMs: Number((baseLoad.wallTimeMs * scale + measuredEdgeMs).toFixed(2)),
                     throughputOpsPerSec: baseLoad.throughputOpsPerSec,
                     p50Ms: baseLoad.p50Ms,
@@ -550,6 +577,16 @@ export const router = createEdgeRouter({
                     });
                 }
                 if (targetDir === '.' || targetDir === './src' || targetDir === 'src') {
+                    if (!EDGE_SNAPSHOT.selfSrcGraph || !Array.isArray(EDGE_SNAPSHOT.selfSrcGraph.nodes)) {
+                        return fail(
+                            'SELF_SRC_UNAVAILABLE',
+                            'Pre-compiled ./src snapshot is unavailable in this edge build.',
+                            {
+                                status: 503,
+                                tool: 'hydrascope.ingest_dir'
+                            }
+                        );
+                    }
                     activeGraph = cloneJson(EDGE_SNAPSHOT.selfSrcGraph);
                     activeScenarios = buildDynamicScenariosForGraph(activeGraph);
                     activeVectorIndex = null;
@@ -585,42 +622,63 @@ export const router = createEdgeRouter({
                     headers: { 'Retry-After': String(rl.retryAfter) }
                 });
             }
-            const statusPayload = EDGE_SNAPSHOT.selfGraphStatus || {
-                sdk: '@hydradb/selfgraph@0.2.1',
-                backend: 'hydradb',
+            const graphSnap = activeGraph;
+            const nodeCount = graphSnap.nodes.length;
+            const edgeCount = graphSnap.edges.length;
+            const decisionCount = graphSnap.nodes.filter(
+                (n) => n.kind === 'decision' || n.kind === 'adr' || n.kind === 'invariant'
+            ).length;
+            const baseStatus = EDGE_SNAPSHOT.selfGraphStatus
+                ? cloneJson(EDGE_SNAPSHOT.selfGraphStatus)
+                : {
+                      sdk: '@hydradb/selfgraph@0.2.1',
+                      backend: 'hydradb',
+                      readiness: {
+                          ready: true,
+                          reachable: true,
+                          store: 'HydraDBStore',
+                          namespace: 'default',
+                          has_schema: true,
+                          counts: {},
+                          lint: []
+                      },
+                      tiers: {
+                          level: 'balanced',
+                          max_tier: 'max',
+                          extraction: 'regex',
+                          resolution: 'default',
+                          contradiction: 'supersede',
+                          seeds: 'synonyms',
+                          traversal: 'bfs'
+                      }
+                  };
+            const statusPayload = {
+                ...baseStatus,
                 readiness: {
+                    ...baseStatus.readiness,
                     ready: true,
                     reachable: true,
-                    store: 'HydraDBStore',
-                    namespace: 'default',
-                    has_schema: true,
+                    store: baseStatus.readiness?.store || 'HydraDBStore',
+                    namespace: baseStatus.readiness?.namespace || 'default',
+                    has_schema: baseStatus.readiness?.has_schema ?? true,
                     counts: {
-                        entities: activeGraph.nodes.length,
-                        relations: activeGraph.edges.length,
-                        preferences: 0,
-                        decisions: 0,
+                        ...baseStatus.readiness?.counts,
+                        entities: nodeCount,
+                        relations: edgeCount,
+                        decisions: decisionCount,
                         sources: 1
                     },
-                    lint: []
-                },
-                tiers: {
-                    level: 'balanced',
-                    max_tier: 'max',
-                    extraction: 'regex',
-                    resolution: 'default',
-                    contradiction: 'supersede',
-                    seeds: 'synonyms',
-                    traversal: 'bfs'
+                    lint: baseStatus.readiness?.lint || []
                 }
             };
             return edgeOkEnvelope(
                 'hydrascope.selfgraph.status',
-                `SelfGraph (${statusPayload.readiness?.store || 'KuzuStore'}, ns=${statusPayload.readiness?.namespace || 'default'}): ready=true, ${activeGraph.nodes.length} entities, ${activeGraph.edges.length} relations.`,
+                `SelfGraph (${statusPayload.readiness.store}, ns=${statusPayload.readiness.namespace}): ready=true, ${nodeCount} entities, ${edgeCount} relations.`,
                 scrubSensitiveStrings(statusPayload)
             );
         },
 
-        'POST /api/selfgraph/retrieve': async ({ request, body, fail }) => {
+        'POST /api/selfgraph/retrieve': async ({ request, body, fail, json }) => {
             const rl = checkReadLimit(request);
             if (!rl.allowed) {
                 return fail('RATE_LIMITED', `Rate limit exceeded; retry after ${rl.retryAfter}s.`, {
@@ -636,6 +694,12 @@ export const router = createEdgeRouter({
                     tool: 'hydrascope.selfgraph.retrieve'
                 });
             }
+            if (prompt.length > MAX_QUERY_CHARS) {
+                return fail('QUERY_TOO_LONG', `Field "query" exceeds ${MAX_QUERY_CHARS} characters.`, {
+                    status: 400,
+                    tool: 'hydrascope.selfgraph.retrieve'
+                });
+            }
             const asOfCheck = validateOptionalAsOf(body?.asOf);
             if (!asOfCheck.ok) {
                 return fail(asOfCheck.code, asOfCheck.message, {
@@ -643,12 +707,25 @@ export const router = createEdgeRouter({
                     tool: 'hydrascope.selfgraph.retrieve'
                 });
             }
+            const knownAtCheck = validateOptionalAsOf(body?.knownAt);
+            if (!knownAtCheck.ok) {
+                return fail(knownAtCheck.code, knownAtCheck.message.replace(/\basOf\b/g, 'knownAt'), {
+                    status: 400,
+                    tool: 'hydrascope.selfgraph.retrieve'
+                });
+            }
             const strategy = String(body?.strategy || 'ppr').trim().toLowerCase() || 'ppr';
-            const tokenBudget = Math.min(16000, Math.max(120, Number(body?.budgetTokens) || 900));
+            const rawBudget = Number(body?.budgetTokens);
+            const tokenBudget = Number.isFinite(rawBudget) ? Math.min(16000, Math.max(120, Math.trunc(rawBudget))) : 900;
+            const rawDepth = Number(body?.depth);
+            const depth = Number.isFinite(rawDepth) ? Math.min(5, Math.max(1, Math.trunc(rawDepth))) : 3;
             if (
                 graphRevision === 0 &&
                 !asOfCheck.value &&
+                !knownAtCheck.value &&
                 strategy === 'ppr' &&
+                tokenBudget === 900 &&
+                depth === 3 &&
                 EDGE_SNAPSHOT.selfGraphSample &&
                 prompt === 'Update per-item partner fee rounding in calculatePartnerFee'
             ) {
@@ -663,17 +740,27 @@ export const router = createEdgeRouter({
                 query: prompt,
                 asOf: asOfCheck.value,
                 tokenBudget,
+                maxHops: depth,
                 hydraClient
             });
-            const traversed = trav.ok ? trav.data.traversedNodes : [];
+            if (!trav.ok) {
+                return json(scrubSensitiveStrings(trav), { status: 400 });
+            }
+            const traversed = trav.data.traversedNodes;
             const idSet = new Set(traversed.map((n) => n.id));
             const rels = graphSnap.edges.filter((e) => idSet.has(e.from) && idSet.has(e.to));
             return edgeOkEnvelope(
                 'hydrascope.selfgraph.retrieve',
-                `Retrieved ${traversed.length} entities and ${rels.length} relations via SelfGraph (${strategy}).`,
+                `Retrieved ${traversed.length} entities and ${rels.length} relations via edge structural fallback (requested strategy=${strategy}).`,
                 scrubSensitiveStrings({
                     query: prompt,
-                    strategy,
+                    mode: 'edge_fallback',
+                    requestedStrategy: strategy,
+                    strategy: 'structural_bfs_fallback',
+                    budgetTokens: tokenBudget,
+                    depth,
+                    asOf: asOfCheck.value,
+                    knownAt: knownAtCheck.value,
                     seeds: traversed.slice(0, 3).map((n, idx) => ({ id: n.id, score: Number((1 / (idx + 1)).toFixed(4)) })),
                     subgraph: {
                         entities: traversed,
@@ -681,8 +768,8 @@ export const router = createEdgeRouter({
                         preferences: [],
                         decisions: []
                     },
-                    context: trav.ok ? trav.data.contextText : '',
-                    tiers: { seeds: 'synonyms', traversal: strategy },
+                    context: trav.data.contextText,
+                    tiers: { seeds: 'lexical_ontology', traversal: 'structural_bfs_fallback' },
                     hubs: []
                 })
             );
@@ -704,19 +791,86 @@ export const router = createEdgeRouter({
                     tool: 'hydrascope.selfgraph.diff'
                 });
             }
-            const until = body?.until ? String(body.until).trim() : new Date().toISOString();
+            const sinceMs = parseEdgeIsoBoundMs(since, 'start');
+            if (sinceMs === null) {
+                return fail('INVALID_DATE', `Invalid since date "${since.slice(0, 40)}". Expected YYYY-MM-DD or ISO-8601 timestamp.`, {
+                    status: 400,
+                    tool: 'hydrascope.selfgraph.diff'
+                });
+            }
+            const rawUntil = body?.until !== undefined && body?.until !== null ? String(body.until).trim() : '';
+            const until = rawUntil || new Date().toISOString();
+            const untilMs = parseEdgeIsoBoundMs(until, 'end');
+            if (untilMs === null) {
+                return fail('INVALID_DATE', `Invalid until date "${until.slice(0, 40)}". Expected YYYY-MM-DD or ISO-8601 timestamp.`, {
+                    status: 400,
+                    tool: 'hydrascope.selfgraph.diff'
+                });
+            }
+            if (sinceMs > untilMs) {
+                return fail('INVALID_DATE_RANGE', 'Field "since" must be earlier than or equal to "until".', {
+                    status: 400,
+                    tool: 'hydrascope.selfgraph.diff'
+                });
+            }
+
             const graphSnap = activeGraph;
-            const retired = graphSnap.nodes.filter((n) => n.retiredAt);
+            const nodeById = new Map(graphSnap.nodes.map((n) => [n.id, n]));
+            const entitiesCreated = graphSnap.nodes.filter((n) => {
+                const ts = parseEdgeIsoBoundMs(n.validFrom, 'start');
+                return ts !== null && ts >= sinceMs && ts <= untilMs;
+            });
+            const relationsAdded = graphSnap.edges.filter((e) => {
+                const rawDate = e.validFrom || nodeById.get(e.from)?.validFrom;
+                const ts = parseEdgeIsoBoundMs(rawDate, 'start');
+                return ts !== null && ts >= sinceMs && ts <= untilMs;
+            });
+            const retiredKeys = new Set();
+            const relationsRetired = [];
+            for (const n of graphSnap.nodes) {
+                const retTs = parseEdgeIsoBoundMs(n.retiredAt, 'start');
+                if (retTs === null || retTs < sinceMs || retTs > untilMs) continue;
+                let matchedEdge = false;
+                for (const e of graphSnap.edges) {
+                    if (e.from !== n.id && e.to !== n.id) continue;
+                    matchedEdge = true;
+                    const key = `${e.from}|${e.type}|${e.to}`;
+                    if (retiredKeys.has(key)) continue;
+                    retiredKeys.add(key);
+                    relationsRetired.push({
+                        from: e.from,
+                        to: e.to,
+                        type: e.type,
+                        retiredAt: n.retiredAt,
+                        supersededBy: n.supersededBy || null
+                    });
+                }
+                if (!matchedEdge) {
+                    const fallbackTo = n.supersededBy || n.id;
+                    const fallbackType = n.supersededBy ? 'SUPERSEDED_BY' : 'RETIRED';
+                    const key = `${n.id}|${fallbackType}|${fallbackTo}`;
+                    if (!retiredKeys.has(key)) {
+                        retiredKeys.add(key);
+                        relationsRetired.push({
+                            from: n.id,
+                            to: fallbackTo,
+                            type: fallbackType,
+                            retiredAt: n.retiredAt,
+                            supersededBy: n.supersededBy || null
+                        });
+                    }
+                }
+            }
             return edgeOkEnvelope(
                 'hydrascope.selfgraph.diff',
-                `Computed SelfGraph diff since ${since}: +${graphSnap.edges.length} / -${retired.length} relations.`,
+                `Computed SelfGraph diff since ${since}: +${relationsAdded.length} / -${relationsRetired.length} relations.`,
                 scrubSensitiveStrings({
                     since,
                     until,
-                    relations_added: graphSnap.edges,
-                    relations_retired: retired,
+                    relations_added: relationsAdded,
+                    relations_retired: relationsRetired,
                     relations_revised: [],
-                    entities_created: graphSnap.nodes,
+                    entities_created: entitiesCreated,
                     limitations: ['Deletes and merges are not visible.']
                 })
             );

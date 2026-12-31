@@ -30,6 +30,7 @@ import {
 import { HYDRASCOPE_MCP_TOOLS, createHydraScopeMcp } from '../src/mcp/hydrascope-mcp.js';
 import { createHydraScopeRuntime } from '../src/runtime.js';
 import { buildServer } from '../src/server.js';
+import { cli } from '../bin/hydrascope.js';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(THIS_DIR, '..');
@@ -550,4 +551,327 @@ test('runtime.getGraph scrubs sensitive tokens/private hosts and returns an isol
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+});
+
+test('R01 Lens 3 runtime: ontology/namespace isolation, standalone scenarios, atomic supersede, watcher safety, and sync_failed', async (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hs-lens3-rt-'));
+    const wsA = path.join(tmpDir, 'ws-a');
+    const wsB = path.join(tmpDir, 'ws-b');
+    fs.mkdirSync(wsA, { recursive: true });
+    fs.mkdirSync(wsB, { recursive: true });
+    fs.writeFileSync(path.join(wsA, 'alpha.js'), 'export function alphaFn() { return 1; }\n');
+    fs.writeFileSync(path.join(wsB, 'beta.js'), 'export function betaFn() { return 2; }\n');
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    let shouldFailSync = false;
+    const syncedNamespaces = [];
+    const fakeHydraClient = {
+        namespace: 'default',
+        isConfigured: () => true,
+        async healthz() {
+            return {
+                ok: true,
+                data: { configured: true, healthy: true, mode: 'hydradb_opencypher_live', graphId: 'hydrascope', latencyMs: 1 }
+            };
+        },
+        async syncGraphSnapshot({ nodes = [], edges = [], namespace } = {}) {
+            syncedNamespaces.push(namespace || 'default');
+            if (shouldFailSync) {
+                return { ok: false, error: { code: 'SYNC_BOOM', message: 'simulated sync outage' } };
+            }
+            return { ok: true, data: { liveSynced: true, mode: 'hydradb_opencypher_live', nodesWritten: nodes.length, edgesWritten: edges.length } };
+        },
+        async syncGraphDelta({ namespace } = {}) {
+            syncedNamespaces.push(namespace || 'default');
+            return { ok: true, data: { liveSynced: true, mode: 'hydradb_opencypher_live' } };
+        },
+        async traverseMultiHop() {
+            return { ok: true, data: { liveQueried: false, mode: 'embedded_graph_fallback', discoveredLogicalIds: [], records: [] } };
+        }
+    };
+
+    const runtime = await createHydraScopeRuntime({
+        projectRoot: tmpDir,
+        preferOllama: false,
+        hydraClient: fakeHydraClient,
+        hydraNamespace: 'default'
+    });
+    t.after(async () => {
+        await runtime.stopWatching();
+        await runtime.closeSelfGraph();
+    });
+
+    const brickSnapshot = {
+        bricks: [
+            {
+                id: 'brick:sample-guard',
+                name: 'sample-guard',
+                version: '1.0.0',
+                stack: 'node-esm',
+                sha256: 'a'.repeat(64),
+                consumes: ['webhook_envelope'],
+                produces: ['audit_record'],
+                channels: ['webhook:stripe'],
+                governs: ['file:src/webhooks/stripe-handler.ts']
+            }
+        ]
+    };
+
+    // 1. Standalone ontology ingestion recomputes scenarios instead of keeping FinTech scenarios
+    const standaloneRes = await runtime.ingestBrickOntology(brickSnapshot, {
+        mergeIntoActiveRepo: false,
+        namespace: 'custom-ont-ns'
+    });
+    assert.equal(standaloneRes.ok, true);
+    const standaloneState = await runtime.getState();
+    assert.notEqual(standaloneState.data.workspaceName, 'fintech-core');
+    assert.ok(!standaloneState.data.scenarios.some((s) => s.id === 'S1'));
+
+    // 2. Reset clears ontology namespace & standalone graph back to FinTech
+    const resetAfterStandalone = await runtime.ingestDirectory('reset');
+    assert.equal(resetAfterStandalone.ok, true);
+    const revAfterReset = runtime.getGraphRevision();
+
+    // 3. Merge brick ontology into repo graph, then supersede ADR-014 — brick nodes stay out of baseRepoGraph
+    const mergedRes = await runtime.ingestBrickOntology(brickSnapshot, {
+        mergeIntoActiveRepo: true,
+        namespace: 'merged-ont-ns'
+    });
+    assert.equal(mergedRes.ok, true);
+    const revAfterMerge = runtime.getGraphRevision();
+    assert.ok(revAfterMerge > revAfterReset);
+
+    const supRes = await runtime.supersedeDecision({
+        oldId: 'adr:ADR-014',
+        newId: 'adr:ADR-025',
+        title: 'ADR-025: Dual Signature Verification',
+        content: 'Require both Ed25519 and HMAC signatures.',
+        governsIds: ['file:src/webhooks/stripe-handler.ts'],
+        effectiveAt: '2026-11-15'
+    });
+    assert.equal(supRes.ok, true);
+    assert.ok(runtime.getGraphRevision() > revAfterMerge);
+
+    // Failed supersede leaves revision untouched
+    const revBeforeBadSup = runtime.getGraphRevision();
+    const badSup = await runtime.supersedeDecision({
+        oldId: 'adr:ADR-014',
+        newId: 'adr:ADR-026',
+        title: 'Duplicate retire',
+        content: 'Already retired.',
+        effectiveAt: '2026-11-15'
+    });
+    assert.equal(badSup.ok, false);
+    assert.equal(runtime.getGraphRevision(), revBeforeBadSup);
+
+    // 4. Unified traverseWithOntology returns a matching workspace revision
+    const combined = await runtime.traverseWithOntology({
+        query: 'Update stripe webhook verification',
+        tokenBudget: 900,
+        maxHops: 2
+    });
+    assert.equal(combined.traversal.ok, true);
+    assert.equal(combined.ontology.ok, true);
+    assert.equal(combined.graphRevision, runtime.getGraphRevision());
+
+    // 5. Full ingest of wsA with failed sync clears stale liveSynced:true and clears ontology namespace
+    shouldFailSync = true;
+    const ingA = await runtime.ingestDirectory(wsA, { watch: true });
+    assert.equal(ingA.ok, true);
+    const stateA = await runtime.getState();
+    assert.equal(stateA.data.workspaceName, 'ws-a');
+    assert.equal(stateA.data.lastSync.liveSynced, false);
+    assert.equal(stateA.data.lastSync.mode, 'sync_failed');
+    assert.equal(stateA.data.nodes.some((n) => n.kind === 'brick'), false);
+    assert.equal(stateA.data.watcher.active, true);
+
+    // 6. Rejected ingestDirectory (outside workspace / invalid maxFiles) leaves active watcher intact
+    const badMax = await runtime.ingestDirectory(wsB, { maxFiles: 0 });
+    assert.equal(badMax.ok, false);
+    assert.equal(badMax.error.code, 'INVALID_MAX_FILES');
+    assert.equal(runtime.getWatchStatus().active, true);
+    assert.equal(runtime.getGraph().workspaceName, 'ws-a');
+
+    const badOutside = await runtime.ingestDirectory('/etc');
+    assert.equal(badOutside.ok, false);
+    assert.equal(badOutside.error.code, 'PATH_OUTSIDE_WORKSPACE');
+    assert.equal(runtime.getWatchStatus().active, true);
+    assert.equal(runtime.getGraph().workspaceName, 'ws-a');
+
+    // 7. startWatching switching workspace clears prior ontology state and lastDelta
+    shouldFailSync = false;
+    const watchB = await runtime.startWatching(wsB);
+    assert.equal(watchB.ok, true);
+    assert.equal(runtime.getGraph().workspaceName, 'ws-b');
+    const stateB = await runtime.getState();
+    assert.equal(stateB.data.lastDelta, null);
+    assert.equal(stateB.data.nodes.some((n) => n.kind === 'brick'), false);
+    assert.equal(syncedNamespaces[syncedNamespaces.length - 1], 'default');
+});
+
+test('R01 Lens 3 MCP & CLI: knownAt forwarding, clamping, ontology error surfacing, and CLI watch+json safety', async (t) => {
+    assert.equal(HYDRASCOPE_MCP_TOOLS.length, 6);
+    const traverseTool = HYDRASCOPE_MCP_TOOLS.find((tool) => tool.name === 'hydrascope_traverse_context');
+    assert.ok(traverseTool?.inputSchema?.properties?.knownAt);
+
+    let capturedSelfGraphArgs = null;
+    let capturedTraverseArgs = null;
+    let capturedOntArgs = null;
+    const mockRuntime = {
+        async selfGraphRetrieve(args) {
+            capturedSelfGraphArgs = args;
+            return { ok: true, summary: 'sg ok', data: { ok: true } };
+        },
+        async traverse(args) {
+            capturedTraverseArgs = args;
+            return { ok: true, summary: 'trav ok', data: { traversedNodes: [] } };
+        },
+        async queryBrickOntology(args) {
+            capturedOntArgs = args;
+            return { ok: false, error: { code: 'ONT_DOWN', message: 'ontology unavailable' } };
+        }
+    };
+
+    const mcp = await createHydraScopeMcp({ runtime: mockRuntime, connect: false });
+    const sgRes = await mcp.callTool({
+        params: {
+            name: 'hydrascope_traverse_context',
+            arguments: {
+                query: 'calculatePartnerFee',
+                engine: 'selfgraph',
+                asOf: '2026-03-01',
+                knownAt: '2026-03-15T12:00:00Z',
+                maxHops: -5,
+                tokenBudget: -200
+            }
+        }
+    });
+    assert.equal(sgRes.isError, undefined);
+    assert.equal(capturedSelfGraphArgs.knownAt, '2026-03-15T12:00:00Z');
+    assert.equal(capturedSelfGraphArgs.depth, 1);
+    assert.equal(capturedSelfGraphArgs.budgetTokens, 120);
+
+    const ontFailRes = await mcp.callTool({
+        params: {
+            name: 'hydrascope_traverse_context',
+            arguments: {
+                query: 'stripe webhook',
+                maxHops: 99,
+                tokenBudget: 999999,
+                includeBrickOntology: true
+            }
+        }
+    });
+    assert.equal(ontFailRes.isError, undefined);
+    assert.equal(capturedTraverseArgs.maxHops, 4);
+    assert.equal(capturedTraverseArgs.tokenBudget, 16000);
+    assert.equal(capturedOntArgs.maxHops, 2);
+    const parsedOntFail = JSON.parse(ontFailRes.content[0].text);
+    assert.equal(parsedOntFail.data.brickOntologyError.code, 'ONT_DOWN');
+    assert.match(parsedOntFail.summary, /Warning: brick ontology query failed/);
+
+    // CLI rejects `ingest reset --watch --json` cleanly without waiting or polluting stdout
+    const out = [];
+    const cliRes = await cli.run(['ingest', 'reset', '--watch', '--json'], {
+        stdout: (line) => out.push(line),
+        stderr: () => {}
+    });
+    assert.notEqual(cliRes.exitCode, 0);
+    assert.ok(out.every((line) => !line.includes('Watching ')));
+    const parsedCli = JSON.parse(out.join('\n'));
+    assert.equal(parsedCli.ok, false);
+    assert.equal(parsedCli.error?.code, 'INVALID_WATCH_TARGET');
+
+    // Edge worker regression suite (runs against built client/dist/_worker.js when available)
+    const workerPath = path.join(PROJECT_ROOT, 'client', 'dist', '_worker.js');
+    if (fs.existsSync(workerPath)) {
+        const edgeMod = await import(`file://${workerPath}?v=${Date.now()}`);
+        const worker = edgeMod.default;
+        const env = { ASSETS: { fetch: async () => new Response('ok', { status: 200 }) } };
+        const postJson = async (route, body) => {
+            const resp = await worker.fetch(
+                new Request(`https://example.test${route}`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': '203.0.113.10' },
+                    body: JSON.stringify(body)
+                }),
+                env
+            );
+            return { status: resp.status, json: await resp.json() };
+        };
+        const getJson = async (route) => {
+            const resp = await worker.fetch(
+                new Request(`https://example.test${route}`, {
+                    method: 'GET',
+                    headers: { 'cf-connecting-ip': '203.0.113.10' }
+                }),
+                env
+            );
+            return { status: resp.status, json: await resp.json() };
+        };
+
+        // MAX_QUERY_CHARS enforced on /api/selfgraph/retrieve
+        const tooLong = await postJson('/api/selfgraph/retrieve', { query: 'x'.repeat(1005) });
+        assert.equal(tooLong.status, 400);
+        assert.equal(tooLong.json.error?.code, 'QUERY_TOO_LONG');
+
+        // Different budgetTokens/depth/knownAt bypass cached selfGraphSample and report edge_fallback honestly
+        const customSg = await postJson('/api/selfgraph/retrieve', {
+            query: 'Update per-item partner fee rounding in calculatePartnerFee',
+            strategy: 'ppr',
+            budgetTokens: 450,
+            depth: 2,
+            knownAt: '2026-06-01'
+        });
+        assert.equal(customSg.status, 200);
+        assert.equal(customSg.json.data.mode, 'edge_fallback');
+        assert.equal(customSg.json.data.depth, 2);
+        assert.equal(customSg.json.data.budgetTokens, 450);
+        assert.equal(customSg.json.data.knownAt, '2026-06-01');
+
+        const badKnownAt = await postJson('/api/selfgraph/retrieve', {
+            query: 'calculatePartnerFee',
+            knownAt: 'not-a-date'
+        });
+        assert.equal(badKnownAt.status, 400);
+        assert.equal(badKnownAt.json.error?.code, 'INVALID_DATE');
+
+        // /api/selfgraph/diff validates ISO dates, range, filters strictly, and emits relation records in relations_retired
+        const badDiff = await postJson('/api/selfgraph/diff', { since: 'not-a-date' });
+        assert.equal(badDiff.status, 400);
+        assert.equal(badDiff.json.error?.code, 'INVALID_DATE');
+
+        const revDiff = await postJson('/api/selfgraph/diff', { since: '2026-09-01', until: '2026-01-01' });
+        assert.equal(revDiff.status, 400);
+        assert.equal(revDiff.json.error?.code, 'INVALID_DATE_RANGE');
+
+        const narrowedDiff = await postJson('/api/selfgraph/diff', { since: '2026-05-01', until: '2026-12-31' });
+        assert.equal(narrowedDiff.status, 200);
+        assert.ok(Array.isArray(narrowedDiff.json.data.relations_retired));
+        for (const rel of narrowedDiff.json.data.relations_retired) {
+            assert.equal(typeof rel.from, 'string');
+            assert.equal(typeof rel.to, 'string');
+            assert.equal(typeof rel.type, 'string');
+            assert.equal('content' in rel, false);
+        }
+
+        // /api/benchmark/load honestly flags edge snapshot simulation
+        const edgeLoad = await postJson('/api/benchmark/load', { totalRequests: 16, concurrency: 4 });
+        assert.equal(edgeLoad.status, 200);
+        assert.equal(edgeLoad.json.data.mode, 'edge_snapshot');
+        assert.equal(edgeLoad.json.data.simulated, true);
+        assert.equal(edgeLoad.json.data.actualConcurrency, 1);
+
+        // /api/selfgraph/status updates dynamically when switching to ./src
+        const initialStatus = await getJson('/api/selfgraph/status');
+        assert.equal(initialStatus.status, 200);
+        const switchSrc = await postJson('/api/workspace/ingest-dir', { targetDir: './src' });
+        assert.equal(switchSrc.status, 200);
+        const srcStatus = await getJson('/api/selfgraph/status');
+        assert.equal(srcStatus.status, 200);
+        assert.equal(srcStatus.json.data.readiness.counts.entities, switchSrc.json.data.nodeCount);
+        assert.equal(srcStatus.json.data.readiness.counts.relations, switchSrc.json.data.edgeCount);
+        await postJson('/api/workspace/ingest-dir', { targetDir: 'reset' });
+    }
+    t.diagnostic('Completed Lens 3 MCP, CLI, and edge-worker checks');
 });
