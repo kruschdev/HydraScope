@@ -97,7 +97,9 @@ export function HydraScopeCockpit() {
     scenarioId: ''
   });
   const benchAbortRef = useRef(null);
+  const benchReqIdRef = useRef(0);
   const continualAbortRef = useRef(null);
+  const continualReqIdRef = useRef(0);
   const loadTestAbortRef = useRef(null);
   const supersedeAbortRef = useRef(null);
   const supersedeReqIdRef = useRef(0);
@@ -186,12 +188,15 @@ export function HydraScopeCockpit() {
 
   const runArenaComparison = useCallback(
     async ({ query, asOf, budget, k, scenarioId, externalSignal, preserveError = false }) => {
+      if (externalSignal?.aborted) return;
       const trimmed = String(query || '').trim();
       if (!trimmed) return;
 
       const cleanAsOf = asOf && String(asOf).trim() ? String(asOf).trim() : null;
       if (cleanAsOf && !isValidIsoDate(cleanAsOf)) {
-        setGlobalError(`Invalid date "${cleanAsOf}". Use YYYY-MM-DD format.`);
+        if (!preserveError) {
+          setGlobalError(`Invalid date "${cleanAsOf}". Use YYYY-MM-DD format.`);
+        }
         return;
       }
 
@@ -209,7 +214,6 @@ export function HydraScopeCockpit() {
 
       const onExternalAbort = () => controller.abort();
       if (externalSignal) {
-        if (externalSignal.aborted) return;
         externalSignal.addEventListener('abort', onExternalAbort, { once: true });
       }
 
@@ -234,7 +238,7 @@ export function HydraScopeCockpit() {
         }
       } catch (err) {
         if (controller.signal.aborted || err?.name === 'AbortError') return;
-        if (reqId === arenaReqIdRef.current) {
+        if (!preserveError && reqId === arenaReqIdRef.current) {
           setGlobalError(err?.message || 'Comparison request failed.');
         }
       } finally {
@@ -248,13 +252,14 @@ export function HydraScopeCockpit() {
   );
 
   const runLiveBenchmark = useCallback(async (externalSignal, { preserveError = false } = {}) => {
+    if (externalSignal?.aborted) return;
     benchAbortRef.current?.abort();
+    const reqId = ++benchReqIdRef.current;
     const controller = new AbortController();
     benchAbortRef.current = controller;
 
     const onExternalAbort = () => controller.abort();
     if (externalSignal) {
-      if (externalSignal.aborted) return;
       externalSignal.addEventListener('abort', onExternalAbort, { once: true });
     }
 
@@ -267,27 +272,31 @@ export function HydraScopeCockpit() {
         signal: controller.signal,
         timeoutMs: 30000
       });
-      if (!controller.signal.aborted) {
+      if (!controller.signal.aborted && reqId === benchReqIdRef.current) {
         setBenchResult(unwrapPayload(raw));
-        setBenchLoading(false);
       }
     } catch (err) {
       if (controller.signal.aborted || err?.name === 'AbortError') return;
-      setGlobalError(err?.message || 'Benchmark run failed.');
-      setBenchLoading(false);
+      if (!preserveError && reqId === benchReqIdRef.current) {
+        setGlobalError(err?.message || 'Benchmark run failed.');
+      }
     } finally {
       if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+      if (reqId === benchReqIdRef.current) {
+        setBenchLoading(false);
+      }
     }
   }, []);
 
   const runContinualLoop = useCallback(async (externalSignal, { preserveError = false } = {}) => {
+    if (externalSignal?.aborted) return null;
     continualAbortRef.current?.abort();
+    const reqId = ++continualReqIdRef.current;
     const controller = new AbortController();
     continualAbortRef.current = controller;
 
     const onExternalAbort = () => controller.abort();
     if (externalSignal) {
-      if (externalSignal.aborted) return null;
       externalSignal.addEventListener('abort', onExternalAbort, { once: true });
     }
 
@@ -300,20 +309,23 @@ export function HydraScopeCockpit() {
         signal: controller.signal,
         timeoutMs: 30000
       });
-      if (!controller.signal.aborted) {
+      if (!controller.signal.aborted && reqId === continualReqIdRef.current) {
         const parsed = unwrapPayload(raw);
         setContinualResult(parsed);
-        setContinualLoading(false);
         return parsed;
       }
       return null;
     } catch (err) {
       if (controller.signal.aborted || err?.name === 'AbortError') return null;
-      setGlobalError(err?.message || 'Continual evaluation failed.');
-      setContinualLoading(false);
+      if (!preserveError && reqId === continualReqIdRef.current) {
+        setGlobalError(err?.message || 'Continual evaluation failed.');
+      }
       return null;
     } finally {
       if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+      if (reqId === continualReqIdRef.current) {
+        setContinualLoading(false);
+      }
     }
   }, []);
 
@@ -406,6 +418,48 @@ export function HydraScopeCockpit() {
       return bootstrapTasks;
     },
     [runArenaComparison, runContinualLoop, runLiveBenchmark, syncDefaultSupersedeTarget]
+  );
+
+  const applyPostIngestWorkspaceState = useCallback(
+    (refreshed, { externalSignal, preserveError = false, k = topK } = {}) => {
+      initializedRef.current = true;
+
+      syncDefaultSupersedeTarget(refreshed, { resetDraft: true });
+      setArenaResult(null);
+      setBenchResult(null);
+
+      const nextFirstScenario =
+        Array.isArray(refreshed?.scenarios) && refreshed.scenarios.length > 0
+          ? refreshed.scenarios[0]
+          : null;
+      const fallbackNode = refreshed?.nodes?.[0];
+      const nextQuery =
+        nextFirstScenario?.query ||
+        (fallbackNode
+          ? `What downstream modules and callers are impacted if I modify ${fallbackNode.title || fallbackNode.id}?`
+          : '');
+      const nextAsOf = nextFirstScenario?.asOf || '';
+      const nextBudget = nextFirstScenario?.tokenBudget || 900;
+
+      setSelectedScenarioId(nextFirstScenario?.id || '');
+      setQueryInput(nextQuery);
+      setAsOfInput(nextAsOf);
+      setTokenBudget(nextBudget);
+
+      if (nextQuery) {
+        runArenaComparison({
+          query: nextQuery,
+          asOf: nextAsOf,
+          budget: nextBudget,
+          k,
+          scenarioId: nextFirstScenario?.id || '',
+          externalSignal,
+          preserveError
+        });
+      }
+      runLiveBenchmark(externalSignal, { preserveError });
+    },
+    [runArenaComparison, runLiveBenchmark, syncDefaultSupersedeTarget, topK]
   );
 
   useEffect(() => {
@@ -723,6 +777,15 @@ export function HydraScopeCockpit() {
         return;
       }
       ingestCommitted = true;
+      arenaAbortRef.current?.abort();
+      arenaReqIdRef.current += 1;
+      benchAbortRef.current?.abort();
+      benchReqIdRef.current += 1;
+      continualAbortRef.current?.abort();
+      continualReqIdRef.current += 1;
+      setArenaLoading(false);
+      setBenchLoading(false);
+      setContinualLoading(false);
       workspaceStateStaleRef.current = true;
       setWorkspaceStateStale(true);
       hasWorkspaceStateRef.current = false;
@@ -738,46 +801,13 @@ export function HydraScopeCockpit() {
       ) {
         return;
       }
-      initializedRef.current = true;
-
-      syncDefaultSupersedeTarget(refreshed, { resetDraft: true });
-      setArenaResult(null);
-      setBenchResult(null);
-
-      const nextFirstScenario =
-        Array.isArray(refreshed?.scenarios) && refreshed.scenarios.length > 0
-          ? refreshed.scenarios[0]
-          : null;
-      const fallbackNode = refreshed?.nodes?.[0];
-      const nextQuery =
-        nextFirstScenario?.query ||
-        (fallbackNode
-          ? `What downstream modules and callers are impacted if I modify ${fallbackNode.title || fallbackNode.id}?`
-          : '');
-      const nextAsOf = nextFirstScenario?.asOf || '';
-      const nextBudget = nextFirstScenario?.tokenBudget || 900;
-
-      setSelectedScenarioId(nextFirstScenario?.id || '');
-      setQueryInput(nextQuery);
-      setAsOfInput(nextAsOf);
-      setTokenBudget(nextBudget);
+      applyPostIngestWorkspaceState(refreshed, { preserveError: false, k: topK });
 
       setIngestStatus({
         workspaceName: refreshed?.workspaceName || ingestData?.workspaceName || normalizedDir || 'workspace',
         nodeCount: refreshed?.nodeCount ?? ingestData?.nodeCount ?? 0,
         edgeCount: refreshed?.edgeCount ?? ingestData?.edgeCount ?? 0
       });
-
-      if (nextQuery) {
-        runArenaComparison({
-          query: nextQuery,
-          asOf: nextAsOf,
-          budget: nextBudget,
-          k: topK,
-          scenarioId: nextFirstScenario?.id || ''
-        });
-      }
-      runLiveBenchmark();
     } catch (err) {
       if (controller.signal.aborted || err?.name === 'AbortError') return;
       if (reqId === ingestReqIdRef.current && myWorkspaceGen === workspaceGenRef.current) {
@@ -792,6 +822,7 @@ export function HydraScopeCockpit() {
         } else {
           setGlobalError(err?.message || 'Directory compilation failed.');
           if (!initializedRef.current || !hasWorkspaceStateRef.current || workspaceStateStaleRef.current) {
+            const wasStale = workspaceStateStaleRef.current;
             try {
               const recovered = await reloadWorkspaceState(controller.signal, myWorkspaceGen);
               if (
@@ -800,7 +831,15 @@ export function HydraScopeCockpit() {
                 reqId === ingestReqIdRef.current &&
                 myWorkspaceGen === workspaceGenRef.current
               ) {
-                hydrateInitialWorkspace(recovered, controller.signal, { preserveError: true });
+                if (wasStale) {
+                  applyPostIngestWorkspaceState(recovered, {
+                    externalSignal: controller.signal,
+                    preserveError: true,
+                    k: topK
+                  });
+                } else {
+                  hydrateInitialWorkspace(recovered, controller.signal, { preserveError: true });
+                }
               }
             } catch {
               // Preserve original ingestion error while remaining unhydrated/stale.
@@ -904,6 +943,7 @@ export function HydraScopeCockpit() {
             }}
             asOfInput={asOfInput}
             setAsOfInput={(nextAsOf) => {
+              userEditedQueryRef.current = true;
               draftRevRef.current += 1;
               setAsOfInput(nextAsOf);
             }}

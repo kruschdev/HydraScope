@@ -1451,3 +1451,64 @@ test('R03 Lens 3 runtime: standalone supersedeDecision guard and cancelled start
     assert.ok(vecIdx !== -1 && cancelIdx !== -1 && syncIdx !== -1);
     assert.ok(vecIdx < cancelIdx && cancelIdx < syncIdx, 'Expected cancellation check between buildVectorIndex and syncGraphSnapshot');
 });
+
+test('R04 Lens 3 cockpit: commit aborts in-flight requests, stale recovery resets draft & panels, loading clears in finally, and asOf edits survive recovery', () => {
+    const cockpitLines = fs
+        .readFileSync(path.join(PROJECT_ROOT, 'client', 'src', 'components', 'HydraScopeCockpit.jsx'), 'utf8')
+        .split('\n');
+    assert.equal(cockpitLines[49], 'export function HydraScopeCockpit() {');
+    const cockpitSrc = cockpitLines.join('\n');
+
+    // Finding 1: abort & invalidate arena, benchmark, and continual requests on ingest commit
+    assert.match(cockpitSrc, /const benchReqIdRef = useRef\(0\);/);
+    assert.match(cockpitSrc, /const continualReqIdRef = useRef\(0\);/);
+    assert.match(
+        cockpitSrc,
+        /ingestCommitted = true;\s*arenaAbortRef\.current\?\.abort\(\);\s*arenaReqIdRef\.current \+= 1;\s*benchAbortRef\.current\?\.abort\(\);\s*benchReqIdRef\.current \+= 1;\s*continualAbortRef\.current\?\.abort\(\);\s*continualReqIdRef\.current \+= 1;\s*setArenaLoading\(false\);\s*setBenchLoading\(false\);\s*setContinualLoading\(false\);/
+    );
+
+    // Finding 2: capture wasStale before reloadWorkspaceState and run shared post-ingest reset helper
+    assert.match(
+        cockpitSrc,
+        /const wasStale = workspaceStateStaleRef\.current;\s*try \{\s*const recovered = await reloadWorkspaceState\(controller\.signal, myWorkspaceGen\);/
+    );
+    assert.match(
+        cockpitSrc,
+        /if \(wasStale\) \{\s*applyPostIngestWorkspaceState\(recovered, \{\s*externalSignal: controller\.signal,\s*preserveError: true,\s*k: topK\s*\}\);\s*\} else \{\s*hydrateInitialWorkspace\(recovered, controller\.signal, \{ preserveError: true \}\);\s*\}/
+    );
+    const helperIdx = cockpitSrc.indexOf('const applyPostIngestWorkspaceState = useCallback(');
+    assert.ok(helperIdx !== -1);
+    const helperBody = cockpitSrc.slice(helperIdx, helperIdx + 1600);
+    assert.match(helperBody, /syncDefaultSupersedeTarget\(refreshed, \{ resetDraft: true \}\);/);
+    assert.match(helperBody, /runArenaComparison\(\{[\s\S]*?externalSignal,\s*preserveError/);
+    assert.match(helperBody, /runLiveBenchmark\(externalSignal, \{ preserveError \}\);/);
+
+    // Finding 3: runLiveBenchmark and runContinualLoop clear loading flags in finally when owning reqId, and honor preserveError
+    const benchIdx = cockpitSrc.indexOf('const runLiveBenchmark = useCallback(');
+    const continualIdx = cockpitSrc.indexOf('const runContinualLoop = useCallback(');
+    const loadTestIdx = cockpitSrc.indexOf('const runConcurrentLoadTest = useCallback(');
+    assert.ok(benchIdx !== -1 && continualIdx !== -1 && loadTestIdx !== -1);
+    const benchBody = cockpitSrc.slice(benchIdx, continualIdx);
+    const continualBody = cockpitSrc.slice(continualIdx, loadTestIdx);
+    assert.match(benchBody, /const reqId = \+\+benchReqIdRef\.current;/);
+    assert.match(benchBody, /if \(!controller\.signal\.aborted && reqId === benchReqIdRef\.current\) \{\s*setBenchResult\(unwrapPayload\(raw\)\);\s*\}/);
+    assert.match(benchBody, /if \(!preserveError && reqId === benchReqIdRef\.current\) \{\s*setGlobalError\(/);
+    assert.match(benchBody, /finally \{[\s\S]*?if \(reqId === benchReqIdRef\.current\) \{\s*setBenchLoading\(false\);\s*\}/);
+    assert.match(continualBody, /const reqId = \+\+continualReqIdRef\.current;/);
+    assert.match(continualBody, /if \(!controller\.signal\.aborted && reqId === continualReqIdRef\.current\) \{\s*const parsed = unwrapPayload\(raw\);\s*setContinualResult\(parsed\);/);
+    assert.match(continualBody, /if \(!preserveError && reqId === continualReqIdRef\.current\) \{\s*setGlobalError\(/);
+    assert.match(continualBody, /finally \{[\s\S]*?if \(reqId === continualReqIdRef\.current\) \{\s*setContinualLoading\(false\);\s*\}/);
+
+    // Arena also honors preserveError in catch/validation and checks externalSignal.aborted before aborting prior req
+    const arenaIdx = cockpitSrc.indexOf('const runArenaComparison = useCallback(');
+    assert.ok(arenaIdx !== -1);
+    const arenaBody = cockpitSrc.slice(arenaIdx, benchIdx);
+    assert.match(arenaBody, /if \(!preserveError && reqId === arenaReqIdRef\.current\) \{\s*setGlobalError\(/);
+    assert.match(arenaBody, /if \(externalSignal\?\.aborted\) return;/);
+
+    // Finding 4: editing #hs-asof-input marks userEditedQueryRef so recovery preserves custom date
+    assert.match(
+        cockpitSrc,
+        /setAsOfInput=\{\(nextAsOf\) => \{\s*userEditedQueryRef\.current = true;\s*draftRevRef\.current \+= 1;\s*setAsOfInput\(nextAsOf\);\s*\}\}/
+    );
+});
