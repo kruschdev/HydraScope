@@ -844,7 +844,6 @@ export const router = createEdgeRouter({
             for (const n of graphSnap.nodes) {
                 const retTs = parseEdgeIsoBoundMs(n.retiredAt, 'start');
                 if (retTs === null || retTs < sinceMs || retTs > untilMs) continue;
-                let matchedEdge = false;
                 for (const e of graphSnap.edges) {
                     if (e.from !== n.id && e.to !== n.id) continue;
                     // Never emit :SUPERSEDES / :SUPERSEDED_BY lineage edges as retired relations.
@@ -852,7 +851,6 @@ export const router = createEdgeRouter({
                     // Skip newer incoming edges created at or after this node's retirement.
                     const fromTs = parseEdgeIsoBoundMs(e.validFrom || nodeById.get(e.from)?.validFrom, 'start');
                     if (e.from !== n.id && fromTs !== null && fromTs >= retTs) continue;
-                    matchedEdge = true;
                     const key = `${e.from}|${e.type}|${e.to}`;
                     if (retiredKeys.has(key)) continue;
                     retiredKeys.add(key);
@@ -863,21 +861,6 @@ export const router = createEdgeRouter({
                         retiredAt: n.retiredAt,
                         supersededBy: n.supersededBy || null
                     });
-                }
-                if (!matchedEdge) {
-                    const fallbackTo = n.supersededBy || n.id;
-                    const fallbackType = n.supersededBy ? 'SUPERSEDED_BY' : 'RETIRED';
-                    const key = `${n.id}|${fallbackType}|${fallbackTo}`;
-                    if (!retiredKeys.has(key)) {
-                        retiredKeys.add(key);
-                        relationsRetired.push({
-                            from: n.id,
-                            to: fallbackTo,
-                            type: fallbackType,
-                            retiredAt: n.retiredAt,
-                            supersededBy: n.supersededBy || null
-                        });
-                    }
                 }
             }
             return edgeOkEnvelope(

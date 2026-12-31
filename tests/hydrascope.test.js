@@ -1121,7 +1121,7 @@ test('R02 Lens 3 edge-worker & cockpit: diff lineage exclusion, readiness preser
     const esbuildEntry = path.join(PROJECT_ROOT, 'client', 'node_modules', 'esbuild', 'lib', 'main.js');
     const tmpBuildDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hs-r02-edgebuild-'));
     t.after(() => fs.rmSync(tmpBuildDir, { recursive: true, force: true }));
-    const buildEdgeWorker = async (outfile, { overrideSnapshot = null } = {}) => {
+    const buildEdgeWorker = async (outfile, snapshotPayload) => {
         const esbuildMod = await import(`file://${esbuildEntry}`);
         const esbuild = esbuildMod.default || esbuildMod;
         await esbuild.build({
@@ -1142,26 +1142,53 @@ test('R02 Lens 3 edge-worker & cockpit: diff lineage exclusion, readiness preser
                         build.onResolve({ filter: /hydradb-client\.js$/ }, () => ({
                             path: path.join(PROJECT_ROOT, 'src', 'edge', 'edge-shims-hydradb.js')
                         }));
-                        if (overrideSnapshot) {
-                            build.onLoad({ filter: /generated-edge-snapshot\.json$/ }, () => ({
-                                contents: JSON.stringify(overrideSnapshot),
-                                loader: 'json'
-                            }));
-                        }
+                        build.onResolve({ filter: /generated-edge-snapshot\.json$/ }, () => ({
+                            path: 'virtual:generated-edge-snapshot.json',
+                            namespace: 'mock-edge-snapshot'
+                        }));
+                        build.onLoad({ filter: /.*/, namespace: 'mock-edge-snapshot' }, () => ({
+                            contents: JSON.stringify(snapshotPayload),
+                            loader: 'json'
+                        }));
                     }
                 }
             ]
         });
     };
 
-    let workerPath = path.join(PROJECT_ROOT, 'client', 'dist', '_worker.js');
-    if (!fs.existsSync(workerPath)) {
-        assert.ok(fs.existsSync(esbuildEntry), 'Expected esbuild in client/node_modules');
-        workerPath = path.join(tmpBuildDir, '_worker.js');
-        await buildEdgeWorker(workerPath);
-    }
-    assert.ok(fs.existsSync(workerPath), 'Expected edge worker bundle to exist or build cleanly');
-    // Finding #8: POST /api/selfgraph/diff must not emit newly added :SUPERSEDES edges in relations_retired
+    // R03 Finding #7: build edge worker from an inline deterministic snapshot fixture (never depends on untracked generated-edge-snapshot.json)
+    assert.ok(fs.existsSync(esbuildEntry), 'Expected esbuild in client/node_modules');
+    const baseSnapshot = {
+        capturedAt: '2026-12-30T00:00:00.000Z',
+        initialEpoch: 789,
+        fintechGraph: compileArtifactsToGraph(FINTECH_BENCHMARK_CORPUS, { workspaceName: 'fintech-core' }),
+        selfGraphStatus: {
+            sdk: '@hydradb/selfgraph@0.2.1',
+            backend: 'hydradb',
+            readiness: {
+                ready: true,
+                reachable: true,
+                store: 'HydraDBStore',
+                namespace: 'default',
+                has_schema: true,
+                counts: { entities: 18, relations: 14, decisions: 3, sources: 1 },
+                lint: []
+            },
+            tiers: {
+                level: 'balanced',
+                max_tier: 'max',
+                extraction: 'regex',
+                resolution: 'default',
+                contradiction: 'supersede',
+                seeds: 'synonyms',
+                traversal: 'bfs'
+            }
+        }
+    };
+    const workerPath = path.join(tmpBuildDir, '_worker.js');
+    await buildEdgeWorker(workerPath, baseSnapshot);
+    assert.ok(fs.existsSync(workerPath), 'Expected edge worker bundle to build cleanly from inline snapshot');
+    // Finding #8 + R03 Finding #3: POST /api/selfgraph/diff must not emit newly added :SUPERSEDES or synthetic :SUPERSEDED_BY edges in relations_retired
     const edgeMod = await import(`file://${workerPath}?r02=${Date.now()}`);
     const worker = edgeMod.default;
     const env = { ASSETS: { fetch: async () => new Response('ok', { status: 200 }) } };
@@ -1195,7 +1222,9 @@ test('R02 Lens 3 edge-worker & cockpit: diff lineage exclusion, readiness preser
         )
     );
     assert.equal(
-        diff.json.data.relations_retired.some((e) => e.type === 'SUPERSEDES' || e.from === 'adr:ADR-025'),
+        diff.json.data.relations_retired.some(
+            (e) => e.type === 'SUPERSEDES' || e.type === 'SUPERSEDED_BY' || e.from === 'adr:ADR-025'
+        ),
         false
     );
     assert.ok(
@@ -1205,22 +1234,64 @@ test('R02 Lens 3 edge-worker & cockpit: diff lineage exclusion, readiness preser
     );
     await postJson('/api/workspace/ingest-dir', { targetDir: 'reset' });
 
-    // Finding #9: GET /api/selfgraph/status preserves ready:false / reachable:false from snapshot
-    assert.ok(fs.existsSync(esbuildEntry), 'Expected esbuild in client/node_modules');
-    const baseSnapshot = JSON.parse(
-        fs.readFileSync(path.join(PROJECT_ROOT, 'src', 'edge', 'generated-edge-snapshot.json'), 'utf8')
+    // R03 Finding #3: retired node with only lineage edges must not synthesize fake SUPERSEDED_BY retirement
+    const lineageOnlySnapshot = structuredClone(baseSnapshot);
+    lineageOnlySnapshot.fintechGraph = {
+        workspaceName: 'lineage-only-ws',
+        totalRepoTokens: 100,
+        nodes: [
+            {
+                id: 'adr:ADR-090',
+                kind: 'decision',
+                title: 'ADR-090: Old Rule',
+                content: 'Old.',
+                validFrom: '2026-01-01',
+                retiredAt: '2026-11-10',
+                isCurrent: false,
+                supersededBy: 'adr:ADR-091',
+                tokenCount: 50
+            },
+            {
+                id: 'adr:ADR-091',
+                kind: 'decision',
+                title: 'ADR-091: New Rule',
+                content: 'New.',
+                validFrom: '2026-11-10',
+                isCurrent: true,
+                tokenCount: 50
+            }
+        ],
+        edges: [
+            { from: 'adr:ADR-091', to: 'adr:ADR-090', type: 'SUPERSEDES', validFrom: '2026-11-10' }
+        ]
+    };
+    const lineagePath = path.join(tmpBuildDir, 'worker-lineage.mjs');
+    await buildEdgeWorker(lineagePath, lineageOnlySnapshot);
+    const lineageMod = await import(`file://${lineagePath}?r03l=${Date.now()}`);
+    const lineageDiffResp = await lineageMod.default.fetch(
+        new Request('https://example.test/api/selfgraph/diff', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': '203.0.113.44' },
+            body: JSON.stringify({ since: '2026-11-01', until: '2026-12-31' })
+        }),
+        env
     );
+    assert.equal(lineageDiffResp.status, 200);
+    const lineageDiffJson = await lineageDiffResp.json();
+    assert.deepEqual(lineageDiffJson.data.relations_retired, []);
+
+    // Finding #9: GET /api/selfgraph/status preserves ready:false / reachable:false from inline fixture
     const unreadySnapshot = structuredClone(baseSnapshot);
     unreadySnapshot.selfGraphStatus = {
         ...unreadySnapshot.selfGraphStatus,
         readiness: {
-            ...unreadySnapshot.selfGraphStatus?.readiness,
+            ...unreadySnapshot.selfGraphStatus.readiness,
             ready: false,
             reachable: false
         }
     };
     const patchedPath = path.join(tmpBuildDir, 'worker-unready.mjs');
-    await buildEdgeWorker(patchedPath, { overrideSnapshot: unreadySnapshot });
+    await buildEdgeWorker(patchedPath, unreadySnapshot);
     const unreadyMod = await import(`file://${patchedPath}?r02u=${Date.now()}`);
     const unreadyResp = await unreadyMod.default.fetch(
         new Request('https://example.test/api/selfgraph/status', {
@@ -1237,7 +1308,7 @@ test('R02 Lens 3 edge-worker & cockpit: diff lineage exclusion, readiness preser
     assert.ok(unreadyJson.data.readiness.counts.entities > 0);
     assert.ok(unreadyJson.data.readiness.counts.relations > 0);
 
-    // Findings #10, #11, #12 + line 50 anchor in React cockpit
+    // Findings #10, #11, #12 + R03 Findings #4, #5, #6 + line 50 anchor in React cockpit
     const cockpitLines = fs
         .readFileSync(path.join(PROJECT_ROOT, 'client', 'src', 'components', 'HydraScopeCockpit.jsx'), 'utf8')
         .split('\n');
@@ -1247,11 +1318,136 @@ test('R02 Lens 3 edge-worker & cockpit: diff lineage exclusion, readiness preser
     assert.match(cockpitSrc, /const draftRevRef = useRef\(0\);/);
     assert.match(cockpitSrc, /draftRevRef\.current \+= 1;/);
     assert.match(cockpitSrc, /const myWorkspaceGen = \+\+workspaceGenRef\.current;/);
-    assert.match(cockpitSrc, /if \(ingestLoading \|\| ingestInFlightRef\.current\) return;/);
+    assert.match(cockpitSrc, /if \(ingestLoading \|\| ingestInFlightRef\.current \|\| workspaceStateStaleRef\.current\) return;/);
+    assert.match(cockpitSrc, /ingestCommitted = true;/);
+    assert.match(cockpitSrc, /workspaceStateStaleRef\.current = true;/);
+    assert.match(cockpitSrc, /hydrateInitialWorkspace\(recovered, controller\.signal, \{ preserveError: true \}\)/);
+    assert.match(cockpitSrc, /setAsOfInput=\{\(nextAsOf\) => \{[\s\S]*?draftRevRef\.current \+= 1;[\s\S]*?setAsOfInput\(nextAsOf\);/);
+    assert.match(cockpitSrc, /draftMatchesLatestCompare/);
 
     const tabsSrc = fs.readFileSync(
         path.join(PROJECT_ROOT, 'client', 'src', 'components', 'BenchmarksAndStudioTabs.jsx'),
         'utf8'
     );
     assert.match(tabsSrc, /disabled=\{supersedeLoading \|\| ingestLoading\}/);
+});
+
+test('R03 Lens 3 runtime: standalone supersedeDecision guard and cancelled startWatching skips HydraDB sync', async (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hs-r03-lens3-rt-'));
+    const wsA = path.join(tmpDir, 'ws-a');
+    const wsB = path.join(tmpDir, 'ws-b');
+    fs.mkdirSync(wsA, { recursive: true });
+    fs.mkdirSync(wsB, { recursive: true });
+    fs.writeFileSync(path.join(wsA, 'alpha.js'), 'export function alphaService() { return 1; }\n');
+    fs.writeFileSync(path.join(wsB, 'beta.js'), 'export function betaService() { return 2; }\n');
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const syncCalls = [];
+    const fakeHydraClient = {
+        namespace: 'default',
+        isConfigured: () => true,
+        async healthz() {
+            return {
+                ok: true,
+                data: { configured: true, healthy: true, mode: 'hydradb_opencypher_live', graphId: 'hydrascope', latencyMs: 1 }
+            };
+        },
+        async syncGraphSnapshot({ nodes = [], edges = [], namespace } = {}) {
+            syncCalls.push({
+                namespace,
+                nodeIds: nodes.map((n) => n.id),
+                edgeCount: edges.length
+            });
+            return {
+                ok: true,
+                data: { liveSynced: true, mode: 'hydradb_opencypher_live', nodesWritten: nodes.length, edgesWritten: edges.length }
+            };
+        },
+        async traverseMultiHop() {
+            return { ok: true, data: { liveQueried: false, mode: 'embedded_graph_fallback', discoveredLogicalIds: [], records: [] } };
+        }
+    };
+
+    const runtime = await createHydraScopeRuntime({
+        projectRoot: tmpDir,
+        preferOllama: false,
+        hydraClient: fakeHydraClient,
+        hydraNamespace: 'default'
+    });
+    t.after(async () => {
+        await runtime.stopWatching();
+        await runtime.closeSelfGraph();
+    });
+
+    // R03 Finding #1: supersedeDecision must fail closed in standalone brick ontology mode without mutating baseRepoGraph/customDecisionMutations
+    const brickSnapshot = {
+        workspaceName: 'standalone-r03-ws',
+        bricks: [
+            {
+                id: 'brick:r03-guard',
+                name: 'r03-guard',
+                version: '1.0.0',
+                stack: 'node-esm',
+                sha256: 'c'.repeat(64),
+                consumes: ['req_env'],
+                produces: ['res_audit'],
+                channels: ['http:r03'],
+                governs: ['file:src/webhooks/stripe-handler.ts']
+            }
+        ]
+    };
+    const standalone = await runtime.ingestBrickOntology(brickSnapshot, {
+        mergeIntoActiveRepo: false,
+        namespace: 'standalone-r03-ns'
+    });
+    assert.equal(standalone.ok, true);
+    syncCalls.length = 0;
+
+    const blockedSup = await runtime.supersedeDecision({
+        oldId: 'adr:ADR-014',
+        newId: 'adr:ADR-030',
+        title: 'ADR-030: Should Be Blocked',
+        content: 'Must not leak into baseRepoGraph or customDecisionMutations.',
+        governsIds: ['file:src/webhooks/stripe-handler.ts'],
+        effectiveAt: '2026-11-20'
+    });
+    assert.equal(blockedSup.ok, false);
+    assert.equal(blockedSup.error?.code, 'STANDALONE_ONTOLOGY_ACTIVE');
+    assert.equal(syncCalls.length, 0);
+
+    // Returning to merged mode must not contain ADR-030 in repo graph or replayed mutations
+    const backMerged = await runtime.ingestBrickOntology(brickSnapshot, {
+        mergeIntoActiveRepo: true,
+        namespace: 'merged-r03-ns'
+    });
+    assert.equal(backMerged.ok, true);
+    assert.equal(
+        runtime.getGraph().nodes.some((n) => n.id === 'adr:ADR-030'),
+        false
+    );
+
+    // R03 Finding #2: startWatching(wsB) cancelled before sync must not call hydraClient.syncGraphSnapshot for wsB
+    const ingA = await runtime.ingestDirectory(wsA);
+    assert.equal(ingA.ok, true);
+    syncCalls.length = 0;
+
+    const watchBPromise = runtime.startWatching(wsB);
+    await runtime.stopWatching();
+    const watchBRes = await watchBPromise;
+    assert.equal(watchBRes.ok, true);
+    assert.match(watchBRes.summary, /cancelled/i);
+    assert.equal(runtime.getGraph().workspaceName, 'ws-a');
+    assert.equal(runtime.getWatchStatus().active, false);
+    assert.equal(syncCalls.length, 0);
+
+    // Also verify buildVectorIndex runs before hydraClient.syncGraphSnapshot inside startWatching
+    const runtimeSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'src', 'runtime.js'), 'utf8');
+    const watchStartIdx = runtimeSrc.indexOf('async function startWatching(');
+    assert.ok(watchStartIdx !== -1);
+    const watchBody = runtimeSrc.slice(watchStartIdx, watchStartIdx + 3500);
+    const vecIdx = watchBody.indexOf('await buildVectorIndex(nextGraph');
+    const cancelIdx = watchBody.indexOf('if (myCancelSeq !== watchStartCancelSeq)', vecIdx);
+    const syncIdx = watchBody.indexOf('await hydraClient.syncGraphSnapshot(', vecIdx);
+    assert.ok(vecIdx !== -1 && cancelIdx !== -1 && syncIdx !== -1);
+    assert.ok(vecIdx < cancelIdx && cancelIdx < syncIdx, 'Expected cancellation check between buildVectorIndex and syncGraphSnapshot');
 });

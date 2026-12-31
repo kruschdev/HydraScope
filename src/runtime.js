@@ -470,6 +470,14 @@ export async function createHydraScopeRuntime(options = {}) {
         effectiveAt
     } = {}) {
         return withMutationLock(async () => {
+            if (isStandaloneOntologyActive()) {
+                return errorEnvelope(
+                    'STANDALONE_ONTOLOGY_ACTIVE',
+                    'Cannot supersede repository decisions while standalone brick ontology mode is active.',
+                    null,
+                    'hydrascope.supersede'
+                );
+            }
             const stagedActive = structuredClone(activeGraph);
             const res = await supersedeDecisionInGraph(stagedActive, {
                 oldId,
@@ -823,6 +831,18 @@ export async function createHydraScopeRuntime(options = {}) {
                     return scrubSensitiveStrings(snapRes);
                 }
                 const nextGraph = autoHtml(snapRes.data.graph, resolved.realTarget);
+                const nextVectorIndex = await buildVectorIndex(nextGraph, {
+                    preferOllama,
+                    ollamaHost: options.ollamaEmbedHost ?? config.ollamaEmbedHost,
+                    model: options.embedModel ?? config.embedModel
+                });
+                if (myCancelSeq !== watchStartCancelSeq) {
+                    return scrubSensitiveStrings(
+                        okEnvelope('hydrascope.watch', 'Workspace watcher startup cancelled by stop request.', {
+                            watcher: getWatchStatus()
+                        })
+                    );
+                }
                 let nextSync = null;
                 if (hydraClient.isConfigured()) {
                     const syncRes = await hydraClient.syncGraphSnapshot({
@@ -832,11 +852,6 @@ export async function createHydraScopeRuntime(options = {}) {
                     });
                     nextSync = buildSyncResult(syncRes).sync;
                 }
-                const nextVectorIndex = await buildVectorIndex(nextGraph, {
-                    preferOllama,
-                    ollamaHost: options.ollamaEmbedHost ?? config.ollamaEmbedHost,
-                    model: options.embedModel ?? config.embedModel
-                });
                 stagedWorkspace = {
                     snapshot: snapRes.data.snapshot,
                     graph: nextGraph,
