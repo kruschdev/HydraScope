@@ -732,6 +732,14 @@ export function createHydraOpenCypherClient(options = {}) {
                 propEntries.push('summary: $summary');
                 parameters.summary = summaryText;
             }
+            const validFromText =
+                typeof rawNode.validFrom === 'string' && rawNode.validFrom.trim()
+                    ? rawNode.validFrom.trim()
+                    : '';
+            if (validFromText) {
+                propEntries.push('validFrom: $validFrom');
+                parameters.validFrom = validFromText;
+            }
             const retiredAtText =
                 typeof rawNode.retiredAt === 'string' && rawNode.retiredAt.trim()
                     ? rawNode.retiredAt.trim()
@@ -1571,6 +1579,14 @@ export function createHydraOpenCypherClient(options = {}) {
             if (summaryText) {
                 propEntries.push('summary: $summary');
                 parameters.summary = summaryText;
+            }
+            const validFromText =
+                typeof rawNode.validFrom === 'string' && rawNode.validFrom.trim()
+                    ? rawNode.validFrom.trim()
+                    : '';
+            if (validFromText) {
+                propEntries.push('validFrom: $validFrom');
+                parameters.validFrom = validFromText;
             }
             const retiredAtText =
                 typeof rawNode.retiredAt === 'string' && rawNode.retiredAt.trim()

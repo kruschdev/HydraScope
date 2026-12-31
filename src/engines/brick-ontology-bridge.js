@@ -714,11 +714,19 @@ export function compileExchangeSnapshotToHydraGraph(
             return null;
         }
 
+        const nodeOrgSlug =
+            typeof raw.orgId === 'string' && raw.orgId.trim()
+                ? normalizeEntitySlug(raw.orgId, 'org').toLowerCase()
+                : '';
         const candidateSupersededBy = raw.supersededBy
             ? scrubSensitiveText(String(raw.supersededBy).trim())
             : null;
         if (candidateSupersededBy) {
-            pendingSupersedes.push({ newerId: candidateSupersededBy, olderRef: cleanId });
+            pendingSupersedes.push({
+                newerId: candidateSupersededBy,
+                olderRef: cleanId,
+                orgId: nodeOrgSlug || undefined,
+            });
         }
         const isCurrent =
             typeof raw.isCurrent === 'boolean'
@@ -1748,6 +1756,7 @@ export function mergeOntologyIntoRepoGraph(repoGraph, ontologyGraph, { namespace
     /** @type {Map<string, any>} */
     const mergedEdgesByKey = new Map();
 
+    const todayUtc = new Date().toISOString().slice(0, 10);
     const cloneNode = (rawNode) => {
         if (!isPlainObject(rawNode) || typeof rawNode.id !== 'string' || !rawNode.id.trim()) return null;
         const cleanId = scrubSensitiveText(rawNode.id.trim());
@@ -1760,6 +1769,10 @@ export function mergeOntologyIntoRepoGraph(repoGraph, ontologyGraph, { namespace
             normalizedValidFrom && rawNormalizedRetiredAt && rawNormalizedRetiredAt < normalizedValidFrom
                 ? normalizedValidFrom
                 : rawNormalizedRetiredAt;
+        const isCurrent =
+            cloned.isCurrent === false
+                ? false
+                : !normalizedRetiredAt || normalizedRetiredAt > todayUtc;
         return {
             ...cloned,
             id: cleanId,
@@ -1771,7 +1784,7 @@ export function mergeOntologyIntoRepoGraph(repoGraph, ontologyGraph, { namespace
             tokens: Number(cloned.tokens) > 0 ? Number(cloned.tokens) : estimateTokens(content),
             validFrom: normalizedValidFrom,
             retiredAt: normalizedRetiredAt,
-            isCurrent: cloned.isCurrent !== false && !normalizedRetiredAt,
+            isCurrent,
             supersededBy: cloned.supersededBy || null,
         };
     };

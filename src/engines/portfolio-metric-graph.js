@@ -227,10 +227,16 @@ function evaluateDerivedMetricsTopologically(baseValues, derivedDefs = []) {
         const current = queue.shift();
         order.push(current);
         const def = defByKey.get(current);
-        const computeView = Object.create(null);
+        const computeView = {};
         const resolvedEntries = Object.entries(resolved);
         for (const [resolvedKey, resolvedVal] of resolvedEntries) {
-            computeView[resolvedKey] = cloneMetricValue(resolvedVal);
+            if (FORBIDDEN_OBJECT_KEYS.has(resolvedKey)) continue;
+            Object.defineProperty(computeView, resolvedKey, {
+                value: cloneMetricValue(resolvedVal),
+                enumerable: true,
+                configurable: true,
+                writable: true
+            });
         }
         for (const [resolvedKey, resolvedVal] of resolvedEntries) {
             const resolvedCanon = canonicalMetricKey(resolvedKey);
@@ -240,14 +246,24 @@ function evaluateDerivedMetricsTopologically(baseValues, derivedDefs = []) {
                 !FORBIDDEN_OBJECT_KEYS.has(resolvedCanon) &&
                 !Object.hasOwn(computeView, resolvedCanon)
             ) {
-                computeView[resolvedCanon] = cloneMetricValue(resolvedVal);
+                Object.defineProperty(computeView, resolvedCanon, {
+                    value: cloneMetricValue(resolvedVal),
+                    enumerable: false,
+                    configurable: true,
+                    writable: false
+                });
             }
             if (
                 resolvedPrefixed &&
                 !FORBIDDEN_OBJECT_KEYS.has(resolvedPrefixed) &&
                 !Object.hasOwn(computeView, resolvedPrefixed)
             ) {
-                computeView[resolvedPrefixed] = cloneMetricValue(resolvedVal);
+                Object.defineProperty(computeView, resolvedPrefixed, {
+                    value: cloneMetricValue(resolvedVal),
+                    enumerable: false,
+                    configurable: true,
+                    writable: false
+                });
             }
         }
         resolved[current] = cloneMetricValue(def.compute(computeView));

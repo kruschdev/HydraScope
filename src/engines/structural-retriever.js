@@ -1751,6 +1751,9 @@ export async function supersedeDecisionInGraph(
             const syncRes = await hydraClient.syncGraphSnapshot({
                 nodes: [oldNode, newNode],
                 edges: newEdges,
+                ...(typeof graph?.namespace === 'string' && graph.namespace.trim()
+                    ? { namespace: graph.namespace.trim() }
+                    : {}),
             });
             const payload = syncRes?.data && typeof syncRes.data === 'object' ? syncRes.data : syncRes;
             hydraSync = {

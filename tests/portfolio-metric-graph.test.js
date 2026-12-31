@@ -447,3 +447,39 @@ test('5. R02 regressions: symmetric prefix ledger lookup, consistent ISO timesta
     assert.equal(partialRes.data.obsoleteEdgeFailures.length, 1);
     assert.equal(partialRes.data.errorCode, 'HYDRADB_QUERY_ERROR');
 });
+
+test('R03 regression: computeView preserves plain prototype and non-enumerable aliases', () => {
+    let observedKeys = [];
+    let observedValues = [];
+    let hasOwnHits = false;
+    let hasOwnPrefixedMisses = false;
+    let aliasSum = 0;
+
+    const compiled = compileMetricPropagationGraph({
+        baseMetrics: { 'metric:hits': 7, misses: 3 },
+        derivedDefinitions: [
+            {
+                key: 'total_events',
+                dependsOn: ['hits', 'metric:misses'],
+                compute: (v) => {
+                    observedKeys = Object.keys(v).sort();
+                    observedValues = Object.values(v).sort((a, b) => a - b);
+                    hasOwnHits = v.hasOwnProperty('hits');
+                    hasOwnPrefixedMisses = v.hasOwnProperty('metric:misses');
+                    aliasSum = Number(v.hits) + Number(v['metric:misses']);
+                    return aliasSum;
+                }
+            }
+        ]
+    });
+
+    assert.equal(compiled.ok, true);
+    assert.equal(compiled.data.resolvedValues.total_events, 10);
+    assert.equal(aliasSum, 10);
+    assert.deepEqual(observedKeys, ['metric:hits', 'misses']);
+    assert.deepEqual(observedValues, [3, 7]);
+    assert.equal(hasOwnHits, true);
+    assert.equal(hasOwnPrefixedMisses, true);
+    assert.equal(Object.hasOwn(compiled.data.resolvedValues, 'hits'), false);
+    assert.equal(Object.hasOwn(compiled.data.resolvedValues, 'metric:misses'), false);
+});

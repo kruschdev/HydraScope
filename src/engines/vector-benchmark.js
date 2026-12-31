@@ -569,19 +569,21 @@ export async function queryVectorTopK(
 }
 
 /**
- * Normalize ID comparison so both exact IDs (`adr:ADR-014`) and bare IDs (`ADR-014`) match symmetrically.
+ * Resolve `targetId` (exact, unique case-fold, or unique bare ID) against the complete graph node universe.
  */
-function matchesLogicalId(selectedIds, targetId) {
-    if (!targetId) return false;
+function resolveLogicalIdInUniverse(universeIds, targetId) {
+    if (!targetId || !universeIds) return null;
     const cleanTarget = String(targetId).trim();
-    if (selectedIds.has(cleanTarget)) return true;
+    if (!cleanTarget) return null;
+    if (universeIds.has(cleanTarget)) return cleanTarget;
     const targetIsFileQualified = /^file:/i.test(cleanTarget);
     const lowerTarget = cleanTarget.toLowerCase();
     const targetQualified = /^[a-z_]+:/i.test(cleanTarget);
     const bareTarget = cleanTarget.replace(/^[a-z_]+:/i, '').toLowerCase();
     const caseFoldMatches = [];
     const bareMatches = [];
-    for (const sid of selectedIds) {
+    const iter = universeIds instanceof Map ? universeIds.keys() : universeIds;
+    for (const sid of iter) {
         const sidIsFileQualified = /^file:/i.test(sid);
         if (targetIsFileQualified || sidIsFileQualified) {
             if (targetIsFileQualified && sidIsFileQualified) {
@@ -611,9 +613,19 @@ function matchesLogicalId(selectedIds, targetId) {
         }
     }
     if (caseFoldMatches.length > 0) {
-        return caseFoldMatches.length === 1;
+        return caseFoldMatches.length === 1 ? caseFoldMatches[0] : null;
     }
-    return bareMatches.length === 1;
+    return bareMatches.length === 1 ? bareMatches[0] : null;
+}
+
+/**
+ * Normalize ID comparison against the complete graph node index before checking arm membership.
+ */
+function matchesLogicalId(selectedIds, targetId, universeIds = selectedIds) {
+    if (!targetId) return false;
+    const resolvedId = resolveLogicalIdInUniverse(universeIds, targetId);
+    if (!resolvedId) return false;
+    return selectedIds.has(resolvedId);
 }
 
 /**
@@ -729,15 +741,16 @@ function scoreScenarioArm({
     const requiredIds = Array.isArray(scenario.requiredNodeIds) ? scenario.requiredNodeIds : [];
     const forbiddenIds = Array.isArray(scenario.forbiddenPoisonNodeIds) ? scenario.forbiddenPoisonNodeIds : [];
 
-    const hitRequiredIds = requiredIds.filter((reqId) => matchesLogicalId(selectedSet, reqId));
-    const missingRequiredIds = requiredIds.filter((reqId) => !matchesLogicalId(selectedSet, reqId));
+    const universeIds = nodeById instanceof Map && nodeById.size > 0 ? nodeById : selectedSet;
+    const hitRequiredIds = requiredIds.filter((reqId) => matchesLogicalId(selectedSet, reqId, universeIds));
+    const missingRequiredIds = requiredIds.filter((reqId) => !matchesLogicalId(selectedSet, reqId, universeIds));
     const criticalRecall = error
         ? 0
         : !expectAnswerable || requiredIds.length === 0
           ? 1
           : Number((hitRequiredIds.length / requiredIds.length).toFixed(4));
 
-    const hitForbiddenIds = forbiddenIds.filter((badId) => matchesLogicalId(selectedSet, badId));
+    const hitForbiddenIds = forbiddenIds.filter((badId) => matchesLogicalId(selectedSet, badId, universeIds));
     if (hitForbiddenIds.length === 0 && scenario.category === 'temporal_supersession') {
         for (const id of selectedNodeIds) {
             const node = nodeById.get(id);

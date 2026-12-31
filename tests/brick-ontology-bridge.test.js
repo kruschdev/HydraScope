@@ -1761,3 +1761,198 @@ test('11. R02 regressions: int64 precision, namespace propagation, future/emerge
         await new Promise((resolve) => mockEmbedServer.close(resolve));
     }
 });
+
+test('R03 regression: namespace forwarding, validFrom persistence, future retirement merge, cross-org supersededBy, and full-graph benchmark ambiguity', async () => {
+    const { isNodeActiveAt } = await import('../src/engines/structural-retriever.js');
+    const { runBenchmarkSuite } = await import('../src/engines/vector-benchmark.js');
+
+    // #1: supersedeDecisionInGraph forwards graph.namespace into hydraClient.syncGraphSnapshot
+    let capturedSyncPayload = null;
+    const nsHydraClient = {
+        isConfigured: () => true,
+        async syncGraphSnapshot(payload) {
+            capturedSyncPayload = payload;
+            return { ok: true, data: { liveSynced: true, mode: 'hydradb-v0.4.0', nodesWritten: payload.nodes.length, edgesWritten: payload.edges.length } };
+        },
+    };
+    const nsGraph = {
+        namespace: '  tenant-ns-r03  ',
+        nodes: [
+            { id: 'adr:ADR-100', kind: 'adr', title: 'ADR-100', content: 'old rule', validFrom: '2025-01-01', retiredAt: null, isCurrent: true, tokens: 4 },
+            { id: 'file:src/rule.js', kind: 'code', title: 'rule', content: 'rule impl', tokens: 4, isCurrent: true },
+        ],
+        edges: [],
+    };
+    const supRes = await supersedeDecisionInGraph(nsGraph, {
+        oldId: 'adr:ADR-100',
+        newId: 'adr:ADR-101',
+        title: 'ADR-101',
+        content: 'scheduled future rule',
+        effectiveAt: '2099-01-01',
+        governsIds: ['file:src/rule.js'],
+        hydraClient: nsHydraClient,
+    });
+    assert.equal(supRes.ok, true);
+    assert.equal(capturedSyncPayload?.namespace, 'tenant-ns-r03');
+    assert.equal(supRes.data.hydraSync.liveSynced, true);
+
+    // #3: mergeOntologyIntoRepoGraph preserves isCurrent: true for scheduled future retiredAt ('2099-01-01')
+    const mergedSched = mergeOntologyIntoRepoGraph(nsGraph, {
+        namespace: 'tenant-ns-r03-ont',
+        nodes: [
+            { id: 'brick:past-retired@1', kind: 'brick', title: 'Past', content: 'old', retiredAt: '2020-01-01', isCurrent: true },
+            { id: 'brick:explicit-revoked@1', kind: 'brick', title: 'Revoked', content: 'revoked', retiredAt: '2099-01-01', isCurrent: false },
+        ],
+        edges: [],
+    });
+    assert.equal(mergedSched.ok, true);
+    const mergedAdr100 = mergedSched.data.nodes.find((n) => n.id === 'adr:ADR-100');
+    const mergedPast = mergedSched.data.nodes.find((n) => n.id === 'brick:past-retired@1');
+    const mergedRevoked = mergedSched.data.nodes.find((n) => n.id === 'brick:explicit-revoked@1');
+    assert.equal(mergedAdr100.isCurrent, true);
+    assert.equal(mergedAdr100.retiredAt, '2099-01-01');
+    assert.equal(isNodeActiveAt(mergedAdr100, null), true);
+    assert.equal(isNodeActiveAt(mergedAdr100, '2099-01-01'), false);
+    assert.equal(mergedPast.isCurrent, false);
+    assert.equal(mergedRevoked.isCurrent, false);
+
+    // #4: syncGraphSnapshot & syncGraphDelta both serialize validFrom into Cypher MERGE props + parameters
+    const capturedQueries = [];
+    const liveClient = createHydraOpenCypherClient({
+        baseUrl: 'https://hydradb-test.example.com:8443',
+        token: 'hs-mock-token-r03-validfrom',
+        namespace: 'r03-validfrom-ns',
+        lookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
+        fetchImpl: async (url, init = {}) => {
+            const parsed = new URL(String(url));
+            if (parsed.pathname === '/healthz') {
+                return new Response(JSON.stringify({ status: 'ok' }), {
+                    status: 200,
+                    headers: { 'content-type': 'application/json' },
+                });
+            }
+            const body = init.body ? JSON.parse(String(init.body)) : {};
+            capturedQueries.push(body);
+            return new Response(JSON.stringify({ ok: true, results: [], records: [], data: [] }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+            });
+        },
+    });
+    const snapSync = await liveClient.syncGraphSnapshot({
+        namespace: 'r03-validfrom-ns',
+        nodes: [
+            { id: 'adr:ADR-200', kind: 'adr', title: 'Scheduled ADR', path: 'docs/adr/200.md', validFrom: '2099-03-01', isCurrent: true },
+        ],
+        edges: [],
+    });
+    assert.equal(snapSync.ok, true);
+    assert.equal(snapSync.data.liveSynced, true);
+    const snapNodeCalls = capturedQueries.filter((q) => JSON.stringify(q).includes('ADR-200'));
+    assert.ok(snapNodeCalls.length > 0);
+    const snapStr = JSON.stringify(snapNodeCalls[0]);
+    assert.ok(snapStr.includes('validFrom: $validFrom'), `Expected validFrom in snapshot Cypher: ${snapStr}`);
+    assert.ok(snapStr.includes('2099-03-01'), `Expected validFrom param value in snapshot: ${snapStr}`);
+
+    capturedQueries.length = 0;
+    const deltaSync = await liveClient.syncGraphDelta({
+        namespace: 'r03-validfrom-ns',
+        upsertNodes: [
+            { id: 'adr:ADR-201', kind: 'adr', title: 'Delta ADR', path: 'docs/adr/201.md', validFrom: '2099-04-01', isCurrent: true },
+        ],
+        upsertEdges: [],
+        removeNodeIds: [],
+    });
+    assert.equal(deltaSync.ok, true);
+    assert.equal(deltaSync.data.liveSynced, true);
+    const deltaNodeCalls = capturedQueries.filter((q) => JSON.stringify(q).includes('ADR-201'));
+    assert.ok(deltaNodeCalls.length > 0);
+    const deltaStr = JSON.stringify(deltaNodeCalls[0]);
+    assert.ok(deltaStr.includes('validFrom: $validFrom'), `Expected validFrom in delta Cypher: ${deltaStr}`);
+    assert.ok(deltaStr.includes('2099-04-01'), `Expected validFrom param value in delta: ${deltaStr}`);
+
+    // #5: upsertNode forwards orgId for raw.supersededBy under cross-org collision
+    const HASH_A = 'c'.repeat(64);
+    const HASH_B = 'd'.repeat(64);
+    const crossOrgSupersededBy = compileExchangeSnapshotToHydraGraph({
+        nodes: [
+            {
+                id: `brick:fee-kit@${HASH_A}~alpha`,
+                kind: 'brick',
+                orgId: 'alpha',
+                validFrom: '2026-01-01',
+                isCurrent: true,
+                supersededBy: `brick:fee-kit@${HASH_B}`,
+            },
+            {
+                id: `brick:fee-kit@${HASH_B}~alpha`,
+                kind: 'brick',
+                orgId: 'alpha',
+                validFrom: '2026-06-01',
+                isCurrent: true,
+            },
+            {
+                id: `brick:fee-kit@${HASH_B}~beta`,
+                kind: 'brick',
+                orgId: 'beta',
+                validFrom: '2026-06-01',
+                isCurrent: true,
+            },
+        ],
+        bricks: [
+            { brickId: 'fee-kit', sourceHash: HASH_A, orgId: 'alpha', ontology: { validFrom: '2026-01-01', stacks: ['node-esm'] } },
+            { brickId: 'fee-kit', sourceHash: HASH_B, orgId: 'alpha', ontology: { validFrom: '2026-06-01', stacks: ['node-esm'] } },
+            { brickId: 'fee-kit', sourceHash: HASH_B, orgId: 'beta', ontology: { validFrom: '2026-06-01', stacks: ['node-esm'] } },
+        ],
+    });
+    assert.equal(crossOrgSupersededBy.ok, true);
+    const alphaOld = crossOrgSupersededBy.data.nodes.find((n) => n.id === `brick:fee-kit@${HASH_A}~alpha`);
+    const alphaNew = crossOrgSupersededBy.data.nodes.find((n) => n.id === `brick:fee-kit@${HASH_B}~alpha`);
+    const betaNew = crossOrgSupersededBy.data.nodes.find((n) => n.id === `brick:fee-kit@${HASH_B}~beta`);
+    assert.ok(alphaOld && alphaNew && betaNew);
+    assert.equal(alphaOld.isCurrent, false);
+    assert.equal(alphaOld.supersededBy, alphaNew.id);
+    assert.equal(betaNew.isCurrent, true);
+    assert.ok(
+        crossOrgSupersededBy.data.edges.some(
+            (e) => e.from === alphaNew.id && e.to === alphaOld.id && e.type === 'SUPERSEDES'
+        )
+    );
+
+    // #6: Benchmark case-fold ambiguity evaluated against full graph index BEFORE arm membership
+    const ambigGraph = {
+        namespace: 'r03-ambig-bench',
+        nodes: [
+            { id: 'fn:Charge', kind: 'symbol', title: 'Charge', content: 'rarecapitaltoken charge class handler', tokens: 6, isCurrent: true },
+            { id: 'fn:charge', kind: 'symbol', title: 'charge', content: 'uniquelowerquery billing debit function', tokens: 6, isCurrent: true },
+        ],
+        edges: [],
+    };
+    const ambigBench = await runBenchmarkSuite({
+        graph: ambigGraph,
+        scenarios: [
+            {
+                id: 'exact-upper-required',
+                category: 'multi_hop_impact',
+                query: 'uniquelowerquery',
+                expectAnswerable: true,
+                requiredNodeIds: ['fn:Charge'],
+            },
+            {
+                id: 'ambiguous-case-required',
+                category: 'multi_hop_impact',
+                query: 'uniquelowerquery',
+                expectAnswerable: true,
+                requiredNodeIds: ['fn:CHARGE'],
+            },
+        ],
+    });
+    assert.equal(ambigBench.ok, true);
+    const [upperRes, ambigRes] = ambigBench.data.scenarioResults;
+    assert.deepEqual(upperRes.hydraScope.selectedNodeIds, ['fn:charge']);
+    assert.equal(upperRes.hydraScope.criticalRecall, 0);
+    assert.equal(upperRes.fullStuffing.criticalRecall, 1);
+    assert.deepEqual(ambigRes.hydraScope.selectedNodeIds, ['fn:charge']);
+    assert.equal(ambigRes.hydraScope.criticalRecall, 0);
+    assert.equal(ambigRes.fullStuffing.criticalRecall, 0);
+});
